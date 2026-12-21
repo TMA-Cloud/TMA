@@ -28,7 +28,7 @@ pub fn blur(image: &ColorImage) -> ColorImage {
 
 /// Average each `factor` by `factor` block into one pixel.
 fn shrink(image: &ColorImage, factor: usize) -> Pixels {
-    let [w, h] = image.size;
+    let [w, h] = image.resolution();
     let (sw, sh) = (w.div_ceil(factor).max(1), h.div_ceil(factor).max(1));
     let mut px = Vec::with_capacity(sw * sh);
     for sy in 0..sh {
@@ -37,7 +37,7 @@ fn shrink(image: &ColorImage, factor: usize) -> Pixels {
             let mut count = 0;
             for y in sy * factor..((sy + 1) * factor).min(h) {
                 for x in sx * factor..((sx + 1) * factor).min(w) {
-                    add(&mut sum, image.pixels[y * w + x].to_array());
+                    add(&mut sum, image.pixels()[y * w + x].to_array());
                     count += 1;
                 }
             }
@@ -91,14 +91,14 @@ mod tests {
     #[test]
     fn shrinks_by_the_factor_and_keeps_flat_colour() {
         let flat = blur(&image(100, 37, |_, _| 90));
-        assert_eq!(flat.size, [25, 10]);
-        assert!(flat.pixels.iter().all(|p| p.to_array() == [90, 90, 90, 255]));
+        assert_eq!(flat.resolution(), [25, 10]);
+        assert!(flat.pixels().iter().all(|p| p.to_array() == [90, 90, 90, 255]));
     }
 
     #[test]
     fn a_hard_edge_turns_into_a_ramp() {
         let edge = blur(&image(120, 8, |x, _| if x < 60 { 0 } else { 255 }));
-        let row: Vec<u8> = edge.pixels[..edge.size[0]].iter().map(|p| p.r()).collect();
+        let row: Vec<u8> = edge.pixels()[..edge.width()].iter().map(|p| p.r()).collect();
         assert_eq!(row[0], 0);
         assert_eq!(row[row.len() - 1], 255);
         assert!(row.windows(2).all(|w| w[0] <= w[1]), "the ramp only rises: {row:?}");

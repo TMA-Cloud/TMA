@@ -72,7 +72,7 @@ pub(super) fn grid(main: &mut Main, ui: &mut Ui, t: &Tokens, desktop: bool, acti
                             rect.center_top() + Vec2::new(0.0, 36.0),
                             Vec2::new(rect.width() - 24.0, 52.0),
                         );
-                        let shown = super::thumbs::fit(area, texture.size_vec2());
+                        let shown = super::thumbs::fit(area, texture.resolution_vec2());
                         let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
                         ui.painter().image(texture.id(), shown, uv, crate::theme::NO_TINT);
                     } else if item.is_folder() {

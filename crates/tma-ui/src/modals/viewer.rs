@@ -127,7 +127,7 @@ pub(super) fn viewer_overlay(
             (viewer.zoom, viewer.pan, viewer.zoomed) = (1.0, Vec2::ZERO, viewer.index);
         }
         if let Some(texture) = viewer.textures.get(&item.id) {
-            let size = texture.size_vec2();
+            let size = texture.resolution_vec2();
             let fit = (stage.width() / size.x).min(stage.height() / size.y).min(1.0);
             let input = ui.interact(stage, egui::Id::unique("viewer-stage"), egui::Sense::click_and_drag());
             let focus = input.hover_pos().map(|p| p - stage.center()).unwrap_or(Vec2::ZERO);
