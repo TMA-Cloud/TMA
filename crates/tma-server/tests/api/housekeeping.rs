@@ -149,3 +149,36 @@ async fn actions_are_audited() {
     let leaks = "SELECT COUNT(*) FROM audit_log WHERE audit_log::text LIKE '%a-wrong-password%'";
     assert_eq!(server.count(leaks).await, 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn work_that_cannot_be_queued_may_be_sent_again() {
+    let Some((server, admin)) = Server::with_storage("queue_down").await else { return };
+    let kept = put(&admin, "kept.txt", "kept", None).await.id;
+    let trashed = put(&admin, "trashed.txt", "trashed", None).await.id;
+    admin.trash(std::slice::from_ref(&trashed)).await.unwrap();
+    // A tree this large is moved to the trash by the worker.
+    let large = admin.create_folder("Large", None).await.unwrap().id;
+    server
+        .sql(&format!(
+            "INSERT INTO files (id, name, type, user_id, parent_id)
+             SELECT 'large' || n, 'large' || n, 'folder', user_id, id FROM files, generate_series(1, 1000) n
+              WHERE id = '{large}'"
+        ))
+        .await;
+    server.sql("ALTER TABLE job_queue ADD CONSTRAINT queue_down CHECK (false) NOT VALID").await;
+
+    let requests = [
+        ("POST", "/api/files/copy", json!({ "ids": [kept] })),
+        ("POST", "/api/files/delete", json!({ "ids": [large] })),
+        ("POST", "/api/files/trash/delete", json!({ "ids": [trashed] })),
+        ("POST", "/api/files/trash/empty", json!({})),
+        ("GET", "/api/user/orphans", Value::Null),
+        ("POST", "/api/user/orphans/delete", json!({ "fileIds": [kept] })),
+    ];
+    for (method, path, body) in requests {
+        let (status, answer) = server.call(Some(&admin), method, path, body).await;
+        assert_eq!((status, answer["error"].as_str()), (503, Some("JOB_NOT_QUEUED")), "{path}: {answer}");
+    }
+    server.sql("ALTER TABLE job_queue DROP CONSTRAINT queue_down").await;
+    admin.copy_items(std::slice::from_ref(&kept), None).await.unwrap();
+}

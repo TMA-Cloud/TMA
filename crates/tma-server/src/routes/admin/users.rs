@@ -152,7 +152,8 @@ pub async fn orphans(
     let job = state
         .jobs
         .send(queues::ORPHANS, json!({ "task": "scan", "graceMinutes": grace, "requestedBy": auth.user_id }), None, 0)
-        .await?;
+        .await
+        .map_err(ApiError::not_queued)?;
     state.audit.log(
         &ctx,
         Event::new("admin.orphans.scan")
@@ -190,7 +191,7 @@ pub async fn delete_orphans(
     }
     let grace = body.get("graceMinutes").and_then(Value::as_i64);
     let data = json!({ "task": "delete", "storageKeys": keys, "fileIds": ids, "graceMinutes": grace, "requestedBy": auth.user_id });
-    let job = state.jobs.send(queues::ORPHANS, data, None, 0).await?;
+    let job = state.jobs.send(queues::ORPHANS, data, None, 0).await.map_err(ApiError::not_queued)?;
     state.audit.log(&ctx, Event::new("admin.orphans.delete").resource("file", None).meta(json!({ "graceMinutes": grace, "requestedStorage": keys.len(), "requestedDatabase": ids.len(), "jobId": job })));
     Ok((StatusCode::ACCEPTED, Json(json!({ "jobId": job, "status": "created" }))).into_response())
 }

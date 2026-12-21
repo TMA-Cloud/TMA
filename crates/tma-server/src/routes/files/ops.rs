@@ -60,7 +60,7 @@ async fn queue_tree(
     text: &str,
 ) -> ApiResult<Response> {
     let body = json!({ "task": task, "ids": ids, "userId": owner });
-    let job = state.jobs.send(queues::FILE_OPERATIONS, body, Some(owner), 0).await?;
+    let job = state.jobs.send(queues::FILE_OPERATIONS, body, Some(owner), 0).await.map_err(ApiError::not_queued)?;
     state.audit.log(ctx, bulk_audit(event, items, json!({ "treeCount": tree })));
     Ok(queued(job, text))
 }
@@ -124,7 +124,8 @@ pub async fn copy(
     let (ids, target, items, folder_name) = paste_context(&state, &auth, &body).await?;
     // Copying a tree may need many server-side object copies: the request only hands it over.
     let data = json!({ "task": "copy", "ids": ids, "userId": auth.owner_id, "parentId": target, "targetFolderName": folder_name });
-    let job = state.jobs.send(queues::FILE_OPERATIONS, data, Some(&auth.owner_id), 0).await?;
+    let job =
+        state.jobs.send(queues::FILE_OPERATIONS, data, Some(&auth.owner_id), 0).await.map_err(ApiError::not_queued)?;
     state.audit.log(
         &ctx,
         bulk_audit(
@@ -349,7 +350,8 @@ pub async fn delete_forever(
             Some(&auth.owner_id),
             0,
         )
-        .await?;
+        .await
+        .map_err(ApiError::not_queued)?;
     state.audit.log(&ctx, bulk_audit("file.delete.permanent.queued", &items, json!({ "treeCount": tree })));
     Ok(queued(job, "Permanent deletion queued."))
 }
@@ -368,7 +370,8 @@ pub async fn empty_trash(State(state): State<AppState>, ctx: ReqCtx, auth: AuthU
             Some(&auth.owner_id),
             0,
         )
-        .await?;
+        .await
+        .map_err(ApiError::not_queued)?;
     state.audit.log(
         &ctx,
         Event::new("file.delete.permanent.queued")

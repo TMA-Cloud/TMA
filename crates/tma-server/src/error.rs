@@ -83,6 +83,12 @@ impl ApiError {
         Self::new(StatusCode::PAYLOAD_TOO_LARGE, message).code("STORAGE_LIMIT_EXCEEDED")
     }
 
+    /// A job that could not be queued: nothing was started, so the same request may be sent again.
+    pub fn not_queued(err: impl std::fmt::Display) -> Self {
+        tracing::error!(error = %format_args!("{err:#}"), "Could not queue a background job");
+        Self::unavailable("The server could not start this right now. Please try again.").code("JOB_NOT_QUEUED")
+    }
+
     /// An unexpected failure: logged in full, reported generically.
     pub fn internal(err: impl std::fmt::Display) -> Self {
         tracing::error!(error = %err, "Error in request handler");
