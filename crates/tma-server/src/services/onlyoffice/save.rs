@@ -180,12 +180,10 @@ pub async fn save_document(
 
     // Redirects are refused so an allowed host cannot bounce the fetch inward;
     // the read timeout stops a stalled body holding the save open forever.
-    let client = reqwest::Client::builder()
+    let client = super::document_server_client(state)
         .redirect(reqwest::redirect::Policy::none())
         .dns_resolver(Arc::new(PublicOnly { trusted: host_of(onlyoffice_url) }))
-        .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(60))
-        .tls_danger_accept_invalid_certs(!state.config.onlyoffice_reject_unauthorized)
         .build()?;
     let response = client.get(url).send().await?;
     if response.status() != reqwest::StatusCode::OK {

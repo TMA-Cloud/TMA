@@ -6,6 +6,8 @@ mod save;
 
 pub use save::{SaveOutcome, is_allowed_download_url, save_document};
 
+use std::time::Duration;
+
 use serde_json::{Value, json};
 
 use crate::auth::jwt;
@@ -182,6 +184,14 @@ pub async fn unregister_open_document(state: &AppState, key: &str) {
     }
 }
 
+/// For every request to the document server, so all of them honour `ONLYOFFICE_REJECT_UNAUTHORIZED`.
+fn document_server_client(state: &AppState) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .user_agent(concat!("tma-cloud/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(10))
+        .tls_danger_accept_invalid_certs(!state.config.onlyoffice_reject_unauthorized)
+}
+
 /// The outcome of one force-save command.
 pub enum ForceSave {
     Saved,
@@ -195,13 +205,12 @@ pub async fn force_save(state: &AppState, key: &str) -> anyhow::Result<ForceSave
     let (url, secret) = settings.onlyoffice().ok_or_else(|| anyhow::anyhow!("ONLYOFFICE URL is not configured"))?;
     let payload = json!({ "c": "forcesave", "key": key });
     let body = json!({ "token": jwt::sign_value(&secret, &payload)? });
+    let http = document_server_client(state).timeout(Duration::from_secs(5)).build()?;
     let mut response = None;
     for path in ["/command", "/coauthoring/CommandService.ashx"] {
-        let res = state
-            .http
+        let res = http
             .post(format!("{url}{path}?shardkey={}", crate::util::encode_component(key)))
             .json(&body)
-            .timeout(std::time::Duration::from_secs(5))
             .send()
             .await?;
         if res.status().as_u16() == 404 && path == "/command" {

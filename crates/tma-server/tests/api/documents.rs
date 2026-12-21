@@ -5,8 +5,9 @@ use reqwest::Method;
 use serde_json::{Value, json};
 use tma_client::{Client, Progress};
 use tma_server::auth::jwt;
+use tma_server::services::onlyoffice::{ForceSave, force_save};
 
-use crate::harness::{Server, plain_http, put, read, stub, text_file};
+use crate::harness::{Server, plain_http, put, read, self_signed_stub, stub, text_file};
 
 const SECRET: &str = "document-server-secret";
 
@@ -136,4 +137,24 @@ async fn opening_documents_follows_permissions() {
         let preflight = server.web(None, Method::OPTIONS, &path).send().await.unwrap();
         assert_eq!(preflight.headers()["access-control-allow-origin"], "*", "{path}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_self_signed_document_server_needs_the_setting() {
+    let Some((strict, admin)) = Server::with_storage("self_signed").await else { return };
+    let file = put(&admin, "letter.csv", "the first text", None).await.id;
+    let documents =
+        self_signed_stub(vec![("/command", r#"{"error":0}"#.into()), ("/edited", "the edited text".into())]).await;
+    admin.save_onlyoffice_config(&documents, Some(SECRET)).await.unwrap();
+    let key = key_of(&admin.document_editor(&file, "light").await.unwrap());
+    let saved = json!({ "status": 6, "key": key, "url": format!("{documents}/edited") });
+
+    assert!(force_save(&strict.state, &key).await.is_err());
+    callback(&strict, SECRET, saved.clone()).await;
+    assert_eq!(read(&admin, &file).await, "the first text");
+
+    let lenient = strict.accepting_self_signed().await;
+    assert!(matches!(force_save(&lenient.state, &key).await, Ok(ForceSave::Saved)));
+    assert_eq!(callback(&lenient, SECRET, saved).await.1, json!({ "error": 0 }));
+    assert_eq!(read(&admin, &file).await, "the edited text");
 }

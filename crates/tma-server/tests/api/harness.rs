@@ -125,7 +125,7 @@ async fn fresh_database(url: &str, name: &str) -> String {
 }
 
 /// Serve `services` on a free port, with the worker in the same process.
-async fn serve(services: Services, keys: String, running: Running) -> Server {
+async fn serve(services: Services, keys: String, running: Running, reject_unauthorized: bool) -> Server {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let config = Config {
@@ -142,7 +142,7 @@ async fn serve(services: Services, keys: String, running: Running) -> Server {
             + "/versions.json",
         worker_concurrency: 4,
         web_dist_dir: None,
-        onlyoffice_reject_unauthorized: true,
+        onlyoffice_reject_unauthorized: reject_unauthorized,
         held_cursor_limit: 3,
     };
     let state = build_state_with_keyring(config, Keyring::from_text(&keys, true).unwrap(), Role::Both).await.unwrap();
@@ -170,7 +170,7 @@ impl Server {
         running._room = ROOM.acquire().await.ok();
         services.database = fresh_database(&services.database, name).await;
         services.bucket = format!("{}-{}", services.bucket, name.replace('_', "-"));
-        Some(serve(services, format!("1:{}", generate_key()), running).await)
+        Some(serve(services, format!("1:{}", generate_key()), running, true).await)
     }
 
     /// As `start`, with the first user signed up and an empty bucket connected.
@@ -183,7 +183,12 @@ impl Server {
 
     /// Another process on the same data, as after a restart.
     pub async fn restarted(&self) -> Self {
-        serve(self.services.clone(), self.keys.clone(), Running::new()).await
+        serve(self.services.clone(), self.keys.clone(), Running::new(), true).await
+    }
+
+    /// As `restarted`, with `ONLYOFFICE_REJECT_UNAUTHORIZED=false`.
+    pub async fn accepting_self_signed(&self) -> Self {
+        serve(self.services.clone(), self.keys.clone(), Running::new(), false).await
     }
 
     pub fn client(&self) -> Client {
@@ -306,17 +311,63 @@ pub fn plain_http() -> reqwest::Client {
 
 /// A tiny web server answering fixed paths, standing in for an outside service.
 pub async fn stub(pages: Vec<(&'static str, String)>) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = fixed_pages(pages);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
+
+struct Tls(tokio::net::TcpListener, tokio_rustls::TlsAcceptor);
+
+impl axum::serve::Listener for Tls {
+    type Io = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let (tcp, addr) = self.0.accept().await.unwrap();
+            // A client that refuses the certificate ends the handshake.
+            if let Ok(tls) = self.1.accept(tcp).await {
+                return (tls, addr);
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
+}
+
+/// As `stub`, over HTTPS with a certificate nobody vouches for.
+pub async fn self_signed_stub(pages: Vec<(&'static str, String)>) -> String {
+    use tokio_rustls::rustls::{ServerConfig, crypto::aws_lc_rs, pki_types::PrivatePkcs8KeyDer};
+    let made = rcgen::generate_simple_self_signed(["127.0.0.1".to_string()]).unwrap();
+    let key = PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
+    let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![made.cert.der().clone()], key.into())
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = fixed_pages(pages);
+    tokio::spawn(async move {
+        let _ = axum::serve(Tls(listener, Arc::new(config).into()), app).await;
+    });
+    format!("https://{addr}")
+}
+
+fn fixed_pages(pages: Vec<(&'static str, String)>) -> axum::Router {
     let mut app = axum::Router::new();
     for (path, body) in pages {
         let body = Arc::new(body);
         app = app.route(path, axum::routing::any(move || async move { body.as_ref().clone() }));
     }
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-    format!("http://{addr}")
+    app
 }
 
 pub fn text_file(name: &str, body: &str, dir: Option<&str>) -> UploadFile {
