@@ -46,6 +46,9 @@ fi
 second=$(printf '%s\n' "$msg" | sed -n '2p')
 [ -z "$second" ] || add 'leave a blank line between the subject and the body'
 printf '%s\n' "$msg" | grep -q '^Signed-off-by: ' || add 'missing Signed-off-by; commit with -s (git commit -s)'
+# The person committing is the author; AI tools add these trailers on their own.
+ai_trailer=$(printf '%s\n' "$msg" | grep -iE '^co-authored-by: .*(claude|anthropic|copilot|openai|chatgpt|codex|cursor|gemini|devin|aider)' || true)
+[ -z "$ai_trailer" ] || add "drop the AI co-author trailer: $ai_trailer"
 
 # Body prose, without trailers, indented code/quotes, or lines that can't be
 # wrapped (URLs, or a single long token such as a path).

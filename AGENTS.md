@@ -205,4 +205,8 @@ Drive), testing it is part of the task:
   - Keep the body short: about 20 lines at most, and 40 is the hard limit. A
     longer body usually means the commit should be split.
   - Always sign off with `git commit -s`.
+  - No AI attribution: AI agents do not add `Co-Authored-By` trailers for
+    themselves (Claude, Copilot, Codex, Cursor, Gemini and the like) or
+    "Generated with" lines, in commits or pull requests. The person who
+    commits is the author and answers for the change. `commit-msg` rejects them.
 - Version bumps get their own commit ("Bump workspace version").
