@@ -194,9 +194,21 @@ impl Window {
         }
     }
 
-    fn click_with(&mut self, text: &str, button: PointerButton, modifiers: Modifiers) {
+    /// Where `text` is once it stops moving: a dialog centres itself a frame after it changes size.
+    fn settled(&mut self, text: &str) -> Rect {
         self.see(text);
-        let at = self.find(text).unwrap_or_else(|| panic!("{text:?} is only part of a line")).center();
+        for _ in 0..60 {
+            let before = self.find(text);
+            self.frames(1);
+            if let (Some(rect), true) = (before, before == self.find(text)) {
+                return rect;
+            }
+        }
+        panic!("{text:?} keeps moving, or is only part of a line");
+    }
+
+    fn click_with(&mut self, text: &str, button: PointerButton, modifiers: Modifiers) {
+        let at = self.settled(text).center();
         self.press(at, button, modifiers);
         self.frames(8);
     }
@@ -210,7 +222,7 @@ impl Window {
     }
 
     pub fn double_click(&mut self, text: &str) {
-        let at = self.find(text).unwrap().center();
+        let at = self.settled(text).center();
         self.press(at, PointerButton::Primary, Modifiers::NONE);
         self.press(at, PointerButton::Primary, Modifiers::NONE);
         self.frames(8);
@@ -236,8 +248,7 @@ impl Window {
 
     /// Type into the field under the label `label`, replacing what it holds.
     pub fn fill(&mut self, label: &str, text: &str) {
-        self.see(label);
-        let at = self.find(label).unwrap().left_bottom() + egui::vec2(40.0, 26.0);
+        let at = self.settled(label).left_bottom() + egui::vec2(40.0, 26.0);
         self.press(at, PointerButton::Primary, Modifiers::NONE);
         self.key(Modifiers::COMMAND, Key::A);
         self.type_text(text);

@@ -4,7 +4,7 @@
 use tma_client::{Client, ListQuery, Progress, UploadOptions, View};
 use tma_core::api::{CreateSubUserRequest, SortBy, SortOrder};
 
-use crate::harness::{Server, text_file};
+use crate::harness::{Server, eventually, text_file};
 
 /// A non-ASCII extension still gets an attachment header, and stored bytes run in a sandbox.
 async fn assert_download_is_sandboxed(client: &Client) {
@@ -286,8 +286,11 @@ async fn assert_change_feed(owner: &Client, database: &str, folder: &str, file: 
     let has = |changes: &tma_core::api::Changes, id: Option<&str>| changes.folders.contains(&id.map(String::from));
     let start = owner.changes(None).await.unwrap();
     assert!(start.reset && start.folders.is_empty(), "no cursor yet: list everything");
+    // A transaction still open in another test's database holds the cursor back, and
+    // then earlier changes come again. Start once it has passed them.
+    let start = settled_cursor(owner).await;
     let made = owner.create_folder("Feed", Some(folder)).await.unwrap();
-    let after = owner.changes(Some(&start.cursor)).await.unwrap();
+    let after = owner.changes(Some(&start)).await.unwrap();
     assert!(!after.reset && has(&after, Some(folder)), "{after:?}");
     assert!(!has(&after, None), "the root did not change");
     owner.move_items(std::slice::from_ref(&made.id), None).await.unwrap();
@@ -302,8 +305,20 @@ async fn assert_change_feed(owner: &Client, database: &str, folder: &str, file: 
     sqlx::query("UPDATE file_change_floor SET xid = pg_current_xact_id()").execute(&pool).await.unwrap();
     pool.close().await;
     assert!(owner.changes(Some(&locked.cursor)).await.unwrap().reset, "pruned past the cursor: start over");
-    let fresh = owner.changes(None).await.unwrap();
-    assert!(!owner.changes(Some(&fresh.cursor)).await.unwrap().reset);
+    settled_cursor(owner).await;
+}
+
+/// A cursor with nothing after it, neither changes nor pruned history.
+async fn settled_cursor(owner: &Client) -> String {
+    let cursor = std::sync::Mutex::new(String::new());
+    eventually("the change feed settles", || async {
+        let now = owner.changes(None).await.unwrap().cursor;
+        let since = owner.changes(Some(&now)).await.unwrap();
+        *cursor.lock().unwrap() = now;
+        !since.reset && since.folders.is_empty()
+    })
+    .await;
+    cursor.into_inner().unwrap()
 }
 
 /// An upload refused before its body is read still gets its answer: the client
