@@ -140,10 +140,15 @@ async fn listen(pool: sqlx::PgPool, wakers: Wakers, mut shutdown: watch::Receive
             tokio::time::sleep(Duration::from_secs(5)).await;
             continue;
         }
+        // Jobs queued while nothing listened woke nobody, so every loop looks once.
+        let wake_all = || wakers.values().for_each(|waker| waker.notify_one());
+        wake_all();
         loop {
             tokio::select! {
-                message = listener.recv() => match message {
-                    Ok(note) => {
+                message = listener.try_recv() => match message {
+                    // The connection was lost and is back.
+                    Ok(None) => wake_all(),
+                    Ok(Some(note)) => {
                         if let Some(waker) = wakers.get(note.payload()) {
                             waker.notify_one();
                         }
