@@ -1,7 +1,9 @@
 //! Storage limits and the upload size limit, wherever bytes can come in.
 
-use serde_json::json;
+use reqwest::Method;
+use serde_json::{Value, json};
 use tma_client::{Progress, UploadOptions};
+use tma_server::services::limits;
 
 use crate::harness::{ADMIN, Server, eventually, put, read, text_file};
 
@@ -126,4 +128,33 @@ async fn uploads_wait_for_a_bucket() {
     (blank.access_key_id, blank.secret_access_key) = (None, None);
     admin.save_storage_config(&blank).await.unwrap();
     put(&admin, "now.txt", "now", None).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_rate_limit_says_when_to_come_back() {
+    let Some((server, admin)) = Server::with_storage("rate_limits").await else { return };
+    let id = admin.profile().await.unwrap().id;
+    let sign_up = json!({ "email": "new@example.test", "password": "x" });
+    let password = json!({ "oldPassword": "x", "newPassword": "y" });
+    let bucket = serde_json::to_value(server.storage_input()).unwrap();
+    for (spec, key, path, body) in [
+        (limits::AUTH, "auth:127.0.0.1:new@example.test".into(), "/api/signup", sign_up),
+        (limits::AUTH, "auth:127.0.0.1:".into(), "/api/change-password", password),
+        (limits::MFA, format!("mfa:127.0.0.1:{id}"), "/api/mfa/verify", json!({ "code": "000000" })),
+        (limits::BACKUP_CODES, format!("backup-codes:127.0.0.1:{id}"), "/api/mfa/backup-codes/regenerate", json!({})),
+        (limits::UPLOAD, format!("upload:{id}"), "/api/files/upload/check", json!({ "fileSize": 1 })),
+        (limits::STORAGE_CONFIG, format!("storage-config:{id}"), "/api/user/storage-config/test", bucket),
+    ] {
+        while server.state.limits.check(spec, &key).is_ok() {}
+        let answer = server.web(Some(&admin), Method::POST, path).json(&body).send().await.unwrap();
+        assert_eq!(answer.status().as_u16(), 429, "{path}");
+        let number = |name: &str| answer.headers().get(name).and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+        assert_eq!(number("ratelimit-limit"), Some(spec.max.into()), "{path}");
+        assert_eq!(number("ratelimit-remaining"), Some(0), "{path}");
+        let wait = number("retry-after").unwrap_or_else(|| panic!("{path} names no wait"));
+        assert!((1..=spec.window.as_secs()).contains(&wait), "{path}: {wait}");
+        assert_eq!(number("ratelimit-reset"), Some(wait), "{path}");
+        let body: Value = answer.json().await.unwrap();
+        assert_eq!(body, json!({ "message": spec.message, "error": spec.message }), "{path}");
+    }
 }

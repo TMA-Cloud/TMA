@@ -4,10 +4,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use dashmap::DashMap;
-use serde_json::json;
+
+use crate::error::ApiError;
 
 #[derive(Clone, Copy)]
 pub struct LimitSpec {
@@ -89,30 +89,21 @@ pub struct Limited {
     reset: Duration,
 }
 
-impl IntoResponse for Limited {
-    fn into_response(self) -> Response {
-        let mut headers = HeaderMap::new();
-        let secs = self.reset.as_secs().max(1);
-        if let Ok(v) = HeaderValue::from_str(&self.spec.max.to_string()) {
-            headers.insert("ratelimit-limit", v);
-        }
-        headers.insert("ratelimit-remaining", HeaderValue::from_static("0"));
-        if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {
-            headers.insert("ratelimit-reset", v.clone());
-            headers.insert("retry-after", v);
-        }
-        (
-            StatusCode::TOO_MANY_REQUESTS,
-            headers,
-            axum::Json(json!({ "error": self.spec.message, "message": self.spec.message })),
-        )
-            .into_response()
+impl From<Limited> for ApiError {
+    fn from(l: Limited) -> Self {
+        let secs = l.reset.as_secs().max(1);
+        Self::too_many(l.spec.message)
+            .with("error", l.spec.message)
+            .header("ratelimit-limit", l.spec.max)
+            .header("ratelimit-remaining", 0)
+            .header("ratelimit-reset", secs)
+            .header("retry-after", secs)
     }
 }
 
-impl From<Limited> for crate::error::ApiError {
-    fn from(l: Limited) -> Self {
-        crate::error::ApiError::too_many(l.spec.message).with("error", l.spec.message)
+impl IntoResponse for Limited {
+    fn into_response(self) -> Response {
+        ApiError::from(self).into_response()
     }
 }
 

@@ -2,8 +2,8 @@
 //! always used: `{ message, error?, ...extra }`, with full details in the logs.
 
 use axum::Json;
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::http::{HeaderName, HeaderValue, StatusCode};
+use axum::response::{AppendHeaders, IntoResponse, Response};
 use serde_json::{Map, Value, json};
 
 pub type ApiResult<T> = Result<T, ApiError>;
@@ -14,11 +14,12 @@ pub struct ApiError {
     pub message: String,
     pub code: Option<&'static str>,
     pub extra: Map<String, Value>,
+    pub headers: Vec<(HeaderName, HeaderValue)>,
 }
 
 impl ApiError {
     pub fn new(status: StatusCode, message: impl Into<String>) -> Self {
-        Self { status, message: message.into(), code: None, extra: Map::new() }
+        Self { status, message: message.into(), code: None, extra: Map::new(), headers: Vec::new() }
     }
 
     pub fn code(mut self, code: &'static str) -> Self {
@@ -28,6 +29,11 @@ impl ApiError {
 
     pub fn with(mut self, key: &str, value: impl Into<Value>) -> Self {
         self.extra.insert(key.to_string(), value.into());
+        self
+    }
+
+    pub fn header(mut self, name: &'static str, value: impl Into<HeaderValue>) -> Self {
+        self.headers.push((HeaderName::from_static(name), value.into()));
         self
     }
 
@@ -104,7 +110,7 @@ impl IntoResponse for ApiError {
             body.insert("error".into(), Value::String(code.into()));
         }
         body.extend(self.extra);
-        (self.status, Json(Value::Object(body))).into_response()
+        (self.status, AppendHeaders(self.headers), Json(Value::Object(body))).into_response()
     }
 }
 
