@@ -1,7 +1,8 @@
 //! Mount Cloud Drive against a running server and exercise it with ordinary
 //! file operations, the way apps use it. On Linux, `TMA_ADAPTER=nfs` tests the
 //! macOS NFS adapter instead of FUSE (run as root, with the NFS client installed):
-//! `TMA_URL=... TMA_EMAIL=... TMA_PASSWORD=... cargo run -p tma-drive --example mount_test`
+//! `TMA_URL=... TMA_EMAIL=... TMA_PASSWORD=... cargo run -p tma-drive --example mount_test`, against
+//! the demo (`cargo xtask demo`), whose seeded files it reads.
 //! `TMA_HOLD=<seconds>` keeps the drive mounted for trying it by hand instead.
 
 #[cfg(any(windows, unix))]
@@ -85,11 +86,21 @@ fn ops(mount_point: &str) -> Result<(), String> {
         .map(|e| e.file_name().to_string_lossy().to_string())
         .collect();
     println!("root: {}", names.join(", "));
-    if !names.iter().any(|n| n == "Finance") {
-        return Err("seeded Finance folder not listed".into());
+    // A file the demo seed (`cargo xtask demo`) puts in every account.
+    if !names.iter().any(|n| n == "Documents") {
+        return Err("seeded Documents folder not listed".into());
     }
-    let budget = std::fs::read(p("Finance\\Q3 Budget.xlsx")).map_err(|e| format!("read: {e}"))?;
-    println!("read Q3 Budget.xlsx: {} bytes", budget.len());
+    let budget = std::fs::read(p("Documents\\Budget 2026.csv")).map_err(|e| format!("read: {e}"))?;
+    let on_server = tma_client::rt::block_on(client.search("Budget 2026.csv", 10))
+        .map_err(|e| e.message)?
+        .into_iter()
+        .find(|f| f.name == "Budget 2026.csv")
+        .and_then(|f| f.size)
+        .ok_or("Budget 2026.csv is not on the server")?;
+    if budget.len() as i64 != on_server {
+        return Err(format!("read {} bytes of Budget 2026.csv, the server has {on_server}", budget.len()));
+    }
+    println!("read Budget 2026.csv: {} bytes", budget.len());
 
     // Left by a run that stopped halfway.
     let _ = std::fs::remove_dir_all(p("Drive Test"));
