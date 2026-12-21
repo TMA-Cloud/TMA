@@ -31,7 +31,7 @@ windows = { version = "0.101", features = ["Win32_Foundation", "Win32_Storage_Fi
 notify = { version = "9", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-fuser = { version = "0.20", default-features = false, optional = true }
+fuser = { version = "0.23", default-features = false, optional = true }
 libc = { version = "0.2", optional = true }
 
 [target.'cfg(unix)'.dependencies]

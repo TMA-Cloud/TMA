@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use fuser::{
-    Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, LockOwner, MountOption,
-    OpenFlags, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen,
-    ReplyStatfs, ReplyWrite, Request, TimeOrNow, WriteFlags,
+    Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo, LockOwner, Mode,
+    MountOption, OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty,
+    ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, SecurityContext, SetAttr, WriteFlags,
 };
 
 use crate::core::{Core, FsError, Handle, Node};
@@ -141,23 +141,13 @@ impl Filesystem for CloudFuse {
         &self,
         _req: &Request,
         ino: INodeNo,
-        _mode: Option<u32>,
-        _uid: Option<u32>,
-        _gid: Option<u32>,
-        size: Option<u64>,
-        _atime: Option<TimeOrNow>,
-        _mtime: Option<TimeOrNow>,
-        _ctime: Option<SystemTime>,
+        attr: SetAttr,
         fh: Option<FileHandle>,
-        _crtime: Option<SystemTime>,
-        _chgtime: Option<SystemTime>,
-        _bkuptime: Option<SystemTime>,
-        _flags: Option<fuser::BsdFileFlags>,
         _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
         let result = (|| -> Result<FileAttr, Errno> {
-            let Some(size) = size else { return self.path(ino).and_then(|p| self.entry_for(&p)) };
+            let Some(size) = attr.size else { return self.path(ino).and_then(|p| self.entry_for(&p)) };
             // A truncate without an open handle (truncate(2)) opens, resizes and saves.
             let (handle, temporary) = match fh.and_then(|fh| self.handle(fh).ok()) {
                 Some(h) => (h, false),
@@ -181,9 +171,10 @@ impl Filesystem for CloudFuse {
         _req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        _mode: u32,
-        _umask: u32,
-        _owner: fuser::Owner,
+        _mode: Mode,
+        _umask: Mode,
+        _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
         let result = self.child(parent, name).and_then(|path| {
@@ -220,7 +211,7 @@ impl Filesystem for CloudFuse {
         newparent: INodeNo,
         newname: &OsStr,
         _flags: RenameFlags,
-        _owner: Option<fuser::Owner>,
+        _owner: Option<Owner>,
         reply: ReplyEmpty,
     ) {
         let result = (|| -> Result<(), Errno> {
@@ -358,11 +349,12 @@ impl Filesystem for CloudFuse {
         _req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        _mode: u32,
-        _umask: u32,
-        _flags: i32,
+        _mode: Mode,
+        _umask: Mode,
+        _flags: OpenFlags,
         _kill_suid_gid: bool,
-        _owner: fuser::Owner,
+        _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
         let result = self.child(parent, name).and_then(|path| {
