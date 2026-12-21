@@ -1,5 +1,6 @@
 //! `cargo xtask demo`: a complete local instance with sample accounts and files,
-//! for trying the UI by hand or letting an AI agent drive it in a browser.
+//! for trying the UI by hand or letting an AI agent drive it: the web app in a
+//! browser, the desktop app through `demo ui` (see ui.rs).
 //! Postgres, Redis and an S3 bucket run in Docker (docker-compose.demo.yml); the
 //! server runs from this checkout and is seeded through its API. Each run starts
 //! from empty data and removes everything when it stops, so every test sees the
@@ -7,6 +8,7 @@
 
 mod content;
 mod seed;
+mod ui;
 
 use std::path::Path;
 use std::process::{Child, Command};
@@ -41,20 +43,23 @@ fn parse(args: &[String]) -> Option<Options> {
     Some(options)
 }
 
-const USAGE: &str = "usage: cargo xtask demo [--keep] [--port N] [--seed-only] [--desktop] | demo down";
+const USAGE: &str = "usage: cargo xtask demo [--keep] [--port N] [--seed-only] [--desktop] | demo down | demo ui ...";
 
 /// Entry point for `cargo xtask demo ...`; blocks while the server runs.
 pub fn run(args: &[String]) -> bool {
-    if args.first().map(String::as_str) == Some("down") {
-        return teardown();
+    match args.first().map(String::as_str) {
+        Some("down") => return teardown(),
+        Some("ui") => return ui::run(&args[1..]),
+        _ => {}
     }
     let Some(options) = parse(args) else {
         eprintln!("{USAGE}");
         return false;
     };
-    let url = format!("http://localhost:{}", options.port);
+    // Loopback only, by address: no firewall prompt, and no IPv6 attempt first.
+    let url = format!("http://127.0.0.1:{}", options.port);
     if options.seed_only {
-        return seed_and_report(&url) && (!options.desktop || desktop(&url).is_some());
+        return seed_and_report(&url) && (!options.desktop || desktop(&url, options.port).is_some());
     }
     // Whatever a stopped or killed run left behind goes first.
     if !options.keep && !teardown() {
@@ -75,7 +80,7 @@ pub fn run(args: &[String]) -> bool {
     let ok = wait_healthy(&url)
         && seed_and_report(&url)
         && (!options.desktop || {
-            app = desktop(&url);
+            app = desktop(&url, options.port);
             if let Some(child) = &app {
                 record(&[std::process::id(), server.id(), child.id()]);
             }
@@ -132,6 +137,7 @@ fn stop_recorded() {
         };
     }
     let _ = std::fs::remove_file(PIDS);
+    let _ = std::fs::remove_file(ui::CONTROL);
 }
 
 fn is_demo_process(pid: &str) -> bool {
@@ -151,7 +157,7 @@ fn teardown() -> bool {
     let app = app_binary();
     if cfg!(windows) && app.is_file() {
         // The demo profile unregisters only its own folder; a real drive stays.
-        let _ = Command::new(&app).arg("--forget-drive").env("TMA_CLOUD_DEMO", "http://localhost").status();
+        let _ = Command::new(&app).arg("--forget-drive").env("TMA_CLOUD_DEMO", "http://127.0.0.1").status();
     }
     compose(&["down", "-v", "--remove-orphans"])
 }
@@ -189,13 +195,14 @@ fn web_app() {
 
 fn start_server(port: u16) -> Option<Child> {
     let binary = Path::new("target/debug").join(if cfg!(windows) { "tma-server.exe" } else { "tma-server" });
-    let backend = format!("http://localhost:{port}");
+    let backend = format!("http://127.0.0.1:{port}");
     let port = port.to_string();
     let result = Command::new(&binary)
         .args(["serve", "--with-worker"])
         .envs([
             ("APP_ENV", "development"),
             ("PORT", port.as_str()),
+            ("LISTEN_ADDRESS", "127.0.0.1"),
             ("BACKEND_URL", backend.as_str()),
             ("DATABASE_URL", "postgresql://tma:tma-demo@127.0.0.1:55432/tma_demo"),
             ("REDIS_URL", "redis://127.0.0.1:56379/0"),
@@ -217,16 +224,27 @@ fn start_server(port: u16) -> Option<Child> {
 
 /// Build the desktop app and open it in its demo profile ("TMA Cloud Demo"), which keeps
 /// its own settings, saved sign-in and Cloud Drive folder apart from a real install.
-fn desktop(url: &str) -> Option<Child> {
+fn desktop(url: &str, port: u16) -> Option<Child> {
     if !super::run("cargo", &["build", "-p", "tma-cloud"]) {
         return None;
     }
     let binary = app_binary();
     // Signed in as the first user here, so the app opens on its files with no typing.
     let token = runtime().and_then(|rt| rt.block_on(seed::session(url))).unwrap_or_default();
-    match Command::new(&binary).env("TMA_CLOUD_DEMO", url).env("TMA_CLOUD_DEMO_TOKEN", &token).spawn() {
+    // Agents drive it through `demo ui`, on the next port and loopback only.
+    let control = format!("127.0.0.1:{}", port.saturating_add(1));
+    let control_token = ui::token();
+    let spawned = Command::new(&binary)
+        .env("TMA_CLOUD_DEMO", url)
+        .env("TMA_CLOUD_DEMO_TOKEN", &token)
+        .env("TMA_CLOUD_DEMO_CONTROL", &control)
+        .env("TMA_CLOUD_DEMO_CONTROL_TOKEN", &control_token)
+        .spawn();
+    match spawned {
         Ok(child) => {
+            let _ = std::fs::write(ui::CONTROL, format!("{control} {control_token}"));
             println!("Desktop app opened as \"TMA Cloud Demo\" on {url}, signed in as {}.", seed::ACCOUNTS[0].2);
+            println!("Drive it with `cargo xtask demo ui screenshot`, `click X Y`, `type TEXT`, `key NAME`.");
             Some(child)
         }
         Err(e) => {

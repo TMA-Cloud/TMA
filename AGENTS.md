@@ -218,7 +218,7 @@ The wiki is a separate repo (TMA-Cloud/Wiki), checked out next to this one. Its
 
 `cargo xtask demo` runs a real server with sample data: Postgres, Redis and a RustFS
 bucket in Docker (`docker-compose.demo.yml`), the server from this checkout at
-`http://localhost:3100`, seeded through the API (`xtask/src/demo/`). Accounts:
+`http://127.0.0.1:3100` (loopback only, so no firewall prompt), seeded through the API (`xtask/src/demo/`). Accounts:
 `admin@demo.test` (first user), `jordan@demo.test` (member, 1 GB limit),
 `editor@demo.test` and `viewer@demo.test` (sub-users of the admin with different
 permissions); the password is `demo-password`.
@@ -230,13 +230,17 @@ the task: it stops the server and the demo app, unregisters the demo's Cloud Dri
 folder, and deletes the containers and their data. Ctrl+C on the run does the same.
 `--keep` keeps the data between runs, `--seed-only` seeds a running server.
 
-- **Web app:** open `http://localhost:3100` in the browser (the `demo` entry in
+- **Web app:** open `http://127.0.0.1:3100` in the browser (the `demo` entry in
   `.claude/launch.json` starts everything).
 - **Desktop app:** add `--desktop`. It opens as "TMA Cloud Demo", already signed in as
   the admin, with its own settings, saved sign-in and Cloud Drive folder
-  (`~/TMA Cloud Demo`), so it runs beside a real install without touching it. egui
-  takes only real mouse and keyboard input, so drive it with full-screen computer use.
-  To rebuild the app, stop the demo first (`cargo xtask demo down`) and start it again.
+  (`~/TMA Cloud Demo`), so it runs beside a real install without touching it. Drive it
+  from the shell, never with computer use (whose approval prompts stop the test):
+  `cargo xtask demo ui screenshot` saves `target/demo-screenshot.png` to look at, then
+  `click X Y [right|double]`, `move X Y`, `type TEXT`, `key Enter` (or `ctrl+a`,
+  `Escape`, ...), `scroll DX DY` and `wait MS`, with X and Y in that screenshot's pixels.
+  Test Cloud Drive by reading and writing `~/TMA Cloud Demo` from the shell. To rebuild
+  the app, stop the demo first (`cargo xtask demo down`) and start it again.
 
 When a task changes anything the user sees (UI, UX, API responses shown in the UI, Cloud
 Drive), testing it is part of the task:

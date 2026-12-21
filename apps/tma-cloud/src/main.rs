@@ -22,6 +22,7 @@ mod gpu;
 mod host;
 mod notify_ui;
 mod profile;
+mod remote;
 mod shortcuts;
 #[cfg(windows)]
 mod single;
@@ -46,12 +47,17 @@ struct Shell {
     /// Until the monitor is known: whether the window has no saved place (see `window::fit`).
     fit_pending: Option<bool>,
     update: update::overlay::Overlay,
+    /// The demo profile's control for agents (see `remote`).
+    remote: Option<remote::Remote>,
 }
 
 impl eframe::App for Shell {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         // The held modifiers are known from the last frame; a Ctrl press always repaints first.
         self.keys.restore(raw_input, ctx.input(|i| i.modifiers), ctx.text_edit_focused());
+        if let Some(remote) = &mut self.remote {
+            remote.feed(ctx, raw_input);
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -62,6 +68,9 @@ impl eframe::App for Shell {
         self.reveal_window(ui.ctx(), frame, &info);
         self.placement.observe(&info);
         self.cursors.apply(ui.ctx(), frame, tma_ui::widgets::tokens(ui).dark);
+        if let Some(remote) = &mut self.remote {
+            remote.ui(ui.ctx());
+        }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -179,6 +188,8 @@ fn main() -> eframe::Result {
                 reveal: window::Reveal::default(),
                 fit_pending: (!placement.maximized).then_some(saved.is_none()),
                 update: update::overlay::Overlay::default(),
+                remote: profile::demo_control()
+                    .and_then(|(address, token)| remote::Remote::start(&cc.egui_ctx, &address, token)),
             }))
         }),
     );

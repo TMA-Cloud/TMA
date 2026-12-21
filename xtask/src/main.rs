@@ -7,8 +7,9 @@
 //!   copied code, theme colours); `--near` also matches copies that differ only in
 //!   literals, `--sizes` lists the largest files.
 //! - `cargo xtask package`: the desktop installers.
-//! - `cargo xtask demo [--reset] [--port N] [--seed-only] [--desktop] | demo down`: a local
-//!   instance seeded with sample accounts and files (see `demo/mod.rs`).
+//! - `cargo xtask demo [--keep] [--port N] [--seed-only] [--desktop] | demo down | demo ui ...`:
+//!   a local instance seeded with sample accounts and files, and a way to drive its
+//!   desktop app from a shell (see `demo/mod.rs`, `demo/ui.rs`).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod demo;
