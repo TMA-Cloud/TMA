@@ -6,7 +6,9 @@
 //! - No block of `dupes::WINDOW` or more code lines copied between places, and
 //!   no two functions with the same body (`functions::MIN_BODY` lines or more).
 //! - No dependency a crate never names (`deps`).
-//! - Interface colours only from `theme::Tokens`; no curly apostrophes.
+//! - Interface colours only from `theme::Tokens`, corner radii from its `RADIUS_*`
+//!   and text sizes on one scale; buttons and fades from `tma_ui::widgets`; no
+//!   curly apostrophes.
 
 mod deps;
 mod dupes;
@@ -25,6 +27,31 @@ const ROOTS: &[&str] = &["crates", "apps", "xtask"];
 fn is_interface(path: &Path) -> bool {
     let p = path.to_string_lossy().replace('\\', "/");
     (p.starts_with("crates/tma-ui/") || p.starts_with("apps/")) && !p.ends_with("/theme.rs")
+}
+
+/// The shared controls, the one place that may use egui's bare ones.
+fn is_widgets(path: &Path) -> bool {
+    path.to_string_lossy().replace('\\', "/").starts_with("crates/tma-ui/src/widgets/")
+}
+
+/// What an interface line gets wrong about looks and feel.
+fn looks(path: &Path, line: &lines::Line) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(colour) = text::raw_colour(line) {
+        out.push(format!("{colour}…) is a literal colour; take it from theme::Tokens"));
+    }
+    if let Some(size) = text::odd_text_size(line) {
+        out.push(format!("text size {size} is not on the scale; use the nearest of 12 13 14 16 18 20 24 28 32 40"));
+    }
+    if let Some(radius) = text::raw_radius(line) {
+        out.push(format!("corner radius {radius} is a literal; use theme::RADIUS_XS to RADIUS_XL"));
+    }
+    if !is_widgets(path)
+        && let Some(control) = text::bare_control(line)
+    {
+        out.push(format!("{control}…) is egui's own; use tma_ui::widgets, which answers hover, press and focus"));
+    }
+    out
 }
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -64,14 +91,9 @@ pub fn findings(root: &Path, ignore_literals: bool) -> Vec<String> {
             ));
         }
         for line in &code {
-            if is_interface(&rel)
-                && let Some(colour) = text::raw_colour(line)
-            {
-                out.push(format!(
-                    "{}:{}: {colour}…) is a literal colour; take it from theme::Tokens",
-                    rel.display(),
-                    line.number
-                ));
+            if is_interface(&rel) {
+                let found = looks(&rel, line);
+                out.extend(found.iter().map(|what| format!("{}:{}: {what}", rel.display(), line.number)));
             }
             if text::smart_apostrophe(line) {
                 out.push(format!("{}:{}: use the ASCII apostrophe, not U+2019", rel.display(), line.number));

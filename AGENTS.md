@@ -114,6 +114,10 @@ code: its layout, conventions and checks.
 - **Colours come from `theme::Tokens`** in `tma-ui` and the apps: `cargo xtask house`
   rejects literal colours outside `theme.rs` (use `theme::with_alpha`, `theme::mix`
   or `theme::NO_TINT`), and curly apostrophes in strings.
+- **Corners, text sizes and controls are shared too.** In `tma-ui` and the apps the
+  same check rejects a corner radius given as a number (use `theme::RADIUS_*`), a
+  text size off the scale (12 13 14 16 18 20 24 28 32 40), and egui's own buttons,
+  selectable labels and `animate_*` calls outside `tma-ui/src/widgets/`.
 - **Comments are short and explain why**, in one line rather than a paragraph.
   Don't restate the code, and don't add banner dividers.
 - **Wire format is the contract.** JSON field names come from `tma-core` types
@@ -154,6 +158,15 @@ Layers: `routes → services / models → storage / crypto / util / config`.
 - **Icons come from `icons::ph`**: Phosphor glyphs in two small fonts that hold only
   the icons listed there. After adding one, run `python scripts/subset-icons.py`; a test
   fails while any listed icon has no glyph.
+- **Controls come from `widgets`**: `Button`, `IconButton`, `menu_row`, `check`,
+  `dropdown`, `toggle_with_id`. One that draws itself calls `widgets::surface` for its background,
+  which gives it hover, press, the focus ring, the pointer and its spoken name.
+  Colour fades use `widgets::ease`; what moves or resizes uses `widgets::glide`, which
+  stands still under Reduce motion. A hand-placed icon uses `icons::glyph`.
+- **`tests/apps/feel.rs` tries every control** on the screens it walks (hover, press,
+  focus, size, name) and `contrast.rs` measures the text drawn there in both themes.
+  Add new screens and dialogs to it. A dialog takes its width from `widgets::dialog_width`,
+  so it fits a phone.
 - **Pointers come from `cursors.rs`**: the app's own artwork replaces system
   cursors (CSS on the web; Win32, X11 Render or NSCursor in the desktop app,
   while Wayland keeps the system's). Set the `egui::CursorIcon` you mean; file
