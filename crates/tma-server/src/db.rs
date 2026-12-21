@@ -42,7 +42,7 @@ include!(concat!(env!("OUT_DIR"), "/migrations.rs"));
 /// Arbitrary constant: serialises migrations across replicas starting together.
 const MIGRATION_LOCK_KEY: i64 = 7_261_900_001;
 
-/// A pool for DATABASE_URL; the URL takes every libpq parameter psql reads.
+/// A pool for DATABASE_URL; sqlx ignores (and logs) parameters it does not know.
 pub async fn connect(url: &str, max_connections: u32) -> Result<PgPool> {
     let options = PgConnectOptions::from_str(url)
         .context("DATABASE_URL must be a postgresql:// URL that names a database")?
