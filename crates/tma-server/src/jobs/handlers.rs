@@ -1,5 +1,6 @@
 //! What each queued job does. A handler returns the job's output (shown to the
-//! client that polls for it) or an error, which the queue retries with backoff.
+//! client that polls for it) or an error, which the queue retries with backoff
+//! unless it is a permanent `DomainError`.
 
 use serde_json::{Value, json};
 

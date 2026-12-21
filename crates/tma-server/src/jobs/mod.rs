@@ -226,13 +226,14 @@ impl JobQueue {
         Ok(())
     }
 
-    /// Retry with (exponential) backoff, or mark the job failed once retries run out.
-    pub async fn fail(&self, id: Uuid, error: &str) -> anyhow::Result<()> {
+    /// Retry with (exponential) backoff, or mark the job failed when `retry` is
+    /// false or retries run out.
+    pub async fn fail(&self, id: Uuid, error: &str, retry: bool) -> anyhow::Result<()> {
         sqlx::query(
             "WITH done AS (
                UPDATE job_queue SET
-                 state = CASE WHEN retry_count < retry_limit THEN 'created' ELSE 'failed' END,
-                 completed_at = CASE WHEN retry_count < retry_limit THEN NULL ELSE NOW() END,
+                 state = CASE WHEN $4 AND retry_count < retry_limit THEN 'created' ELSE 'failed' END,
+                 completed_at = CASE WHEN $4 AND retry_count < retry_limit THEN NULL ELSE NOW() END,
                  start_after = NOW() + make_interval(secs => LEAST(retry_delay_max_seconds,
                    CASE WHEN retry_backoff THEN retry_delay_seconds * POWER(2, retry_count) ELSE retry_delay_seconds END)),
                  retry_count = retry_count + 1,
@@ -245,6 +246,7 @@ impl JobQueue {
         .bind(id)
         .bind(error)
         .bind(NOTIFY_CHANNEL)
+        .bind(retry)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -269,7 +271,7 @@ impl JobQueue {
         .fetch_all(&self.pool)
         .await?;
         for id in &ids {
-            self.fail(*id, "job expired").await?;
+            self.fail(*id, "job expired", true).await?;
         }
         Ok(ids.len() as u64)
     }

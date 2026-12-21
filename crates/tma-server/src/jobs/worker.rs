@@ -10,6 +10,7 @@ use sqlx::postgres::PgListener;
 use tokio::sync::{Notify, Semaphore, watch};
 
 use super::{JobQueue, NOTIFY_CHANNEL, handlers, policy, queues, schedule};
+use crate::error::DomainError;
 use crate::state::AppState;
 
 const POLL: Duration = Duration::from_secs(2);
@@ -84,11 +85,12 @@ async fn claim_loop(
                     Ok(Ok(output)) => state.jobs.complete(job.id, Some(output)).await,
                     Ok(Err(err)) => {
                         tracing::error!(queue = %job.queue, job_id = %job.id, attempt = job.retry_count + 1, error = %format!("{err:#}"), "Job failed");
-                        state.jobs.fail(job.id, &format!("{err:#}")).await
+                        let permanent = err.downcast_ref::<DomainError>().is_some_and(DomainError::is_permanent);
+                        state.jobs.fail(job.id, &format!("{err:#}"), !permanent).await
                     }
                     Err(_) => {
                         tracing::error!(queue = %job.queue, job_id = %job.id, "Job timed out");
-                        state.jobs.fail(job.id, "job expired").await
+                        state.jobs.fail(job.id, "job expired", true).await
                     }
                 };
                 if let Err(err) = result {

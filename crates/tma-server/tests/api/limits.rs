@@ -29,9 +29,13 @@ async fn storage_limits_hold_everywhere() {
     assert!(bob.upload(&more, &UploadOptions::default(), Progress::new(0)).await.is_err());
     let grown = text_file("most.bin", &"z".repeat(1001), None);
     assert_eq!(bob.replace(&file, &grown, Progress::new(0)).await.unwrap_err().status, 413);
-    bob.copy_items(std::slice::from_ref(&file), None).await.unwrap();
-    let refused = "SELECT COUNT(*) FROM job_queue WHERE queue = 'account-file-operations' AND error LIKE '%limit%'";
-    eventually("the copy is refused", || async { server.count(refused).await == 1 }).await;
+    let copy = bob.copy_items(std::slice::from_ref(&file), None).await.unwrap().job_id.unwrap();
+    // Trying again cannot help, so the first attempt is the answer.
+    let refused = format!(
+        "SELECT COUNT(*) FROM job_queue WHERE id = '{copy}' AND state = 'failed' AND retry_count = 1 AND error LIKE '%limit%'"
+    );
+    eventually("the copy is refused for good", || async { server.count(&refused).await == 1 }).await;
+    assert_eq!(bob.file_job(&copy).await.unwrap_err().status, 500, "whoever waits for it hears at once");
     assert_eq!(bob.storage_usage().await.unwrap().used, 600);
     assert_eq!(read(&bob, &file).await, "x".repeat(600), "the refused replace left it alone");
     // What replaces a file only counts by its difference.
@@ -42,7 +46,13 @@ async fn storage_limits_hold_everywhere() {
     let one = text_file("one.bin", "1", None);
     assert!(sam.upload(&one, &UploadOptions::default(), Progress::new(0)).await.is_err());
     assert_eq!(sam.storage_usage().await.unwrap().used, 1000);
-    put(&admin, "free.bin", &"a".repeat(2000), None).await;
+    let free = put(&admin, "free.bin", &"a".repeat(2000), None).await.id;
+    // A storage error may pass, so that copy waits for another try.
+    server.sql(&format!("UPDATE files SET path = 'missing.bin' WHERE id = '{free}'")).await;
+    let copy = admin.copy_items(&[free], None).await.unwrap().job_id.unwrap();
+    let waiting =
+        format!("SELECT COUNT(*) FROM job_queue WHERE id = '{copy}' AND state = 'created' AND retry_count = 1");
+    eventually("the copy is tried again later", || async { server.count(&waiting).await == 1 }).await;
 
     let set = |target: String, limit: i64| {
         let admin = &admin;

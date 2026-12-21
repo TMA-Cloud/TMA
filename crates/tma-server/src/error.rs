@@ -125,6 +125,13 @@ pub enum DomainError {
     Conflict(String),
 }
 
+impl DomainError {
+    /// Whether trying again gives the same answer; a missing bucket may be connected meanwhile.
+    pub fn is_permanent(&self) -> bool {
+        !matches!(self, Self::StorageNotConfigured)
+    }
+}
+
 impl From<DomainError> for ApiError {
     fn from(err: DomainError) -> Self {
         match err {
