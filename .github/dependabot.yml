@@ -1,0 +1,63 @@
+# Dependency updates, grouped as in the storytold repositories. Nothing is ignored:
+# every update is reviewed and fixed before merging, so updates that need a
+# migration get their own pull request instead of holding up the rest.
+# Security updates come on their own, whatever the schedule. Dependabot's own
+# "Bump ..." titles match our commit style, so no prefix.
+version: 2
+updates:
+  # The whole workspace has one Cargo.lock at the root.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: daily
+      time: '06:00'
+      timezone: Asia/Dhaka
+    # A release gets three days to be yanked before we take it.
+    cooldown:
+      default-days: 3
+    groups:
+      # A new egui release changes its API, so it comes alone and both apps migrate together.
+      egui:
+        patterns: ['egui', 'eframe', 'egui_*', 'egui-*']
+      cargo-dependencies:
+        patterns: ['*']
+        exclude-patterns: ['egui', 'eframe', 'egui_*', 'egui-*']
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: daily
+      time: '06:00'
+      timezone: Asia/Dhaka
+    cooldown:
+      default-days: 3
+    groups:
+      actions:
+        patterns: ['*']
+
+  # Base images of the Docker image (rust, distroless).
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: '06:00'
+      timezone: Asia/Dhaka
+    groups:
+      docker-images:
+        patterns: ['*']
+
+  # Service images in docker-compose.yml (users' installs) and docker-compose.demo.yml.
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: '06:00'
+      timezone: Asia/Dhaka
+    # Majors come one per pull request: a new Postgres major can't read the old data
+    # directory, so its upgrade steps go in that pull request and the release notes.
+    groups:
+      compose-images:
+        patterns: ['*']
+        update-types: ['minor', 'patch']
