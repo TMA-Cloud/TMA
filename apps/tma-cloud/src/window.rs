@@ -106,7 +106,7 @@ pub fn fit(monitor: egui::Vec2, inner: egui::Rect, outer: egui::Rect, first: boo
 }
 
 fn path() -> Option<std::path::PathBuf> {
-    Some(dirs::config_dir()?.join("TMA Cloud").join(FILE))
+    Some(dirs::config_dir()?.join(crate::profile::name()).join(FILE))
 }
 
 /// What to do with the window this frame while it opens.

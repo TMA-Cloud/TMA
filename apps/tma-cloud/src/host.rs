@@ -21,7 +21,6 @@ fn drive_label(point: &str) -> &str {
     std::path::Path::new(point).file_name().and_then(|n| n.to_str()).unwrap_or(point)
 }
 
-const KEYRING_SERVICE: &str = "TMA Cloud";
 const HEARTBEAT_SECS: u64 = 60;
 
 pub struct DesktopHost {
@@ -37,7 +36,7 @@ impl DesktopHost {
     }
 
     fn entry(server: &str) -> Option<keyring_core::Entry> {
-        keyring_core::Entry::new(KEYRING_SERVICE, server).ok()
+        keyring_core::Entry::new(crate::profile::name(), server).ok()
     }
 }
 
@@ -58,7 +57,10 @@ impl Host for DesktopHost {
 
     fn saved_session(&self) -> Option<SavedSession> {
         let server = self.server.clone()?;
-        let token = Self::entry(&server).and_then(|e| e.get_password().ok()).filter(|t| !t.is_empty());
+        let token = Self::entry(&server)
+            .and_then(|e| e.get_password().ok())
+            .filter(|t| !t.is_empty())
+            .or_else(|| crate::profile::demo_token().map(String::from));
         Some(SavedSession { server, token })
     }
 
@@ -97,7 +99,10 @@ impl Host for DesktopHost {
         let stop = Arc::new(AtomicBool::new(false));
         self.heartbeat_stop = Some(stop.clone());
         // Stops with the heartbeat at sign-out; the next sign-in starts a new one.
-        crate::update::watch(client.clone(), Notifier::new(tasks), stop.clone());
+        // The demo copy never updates itself: it would replace the real install.
+        if !crate::profile::is_demo() {
+            crate::update::watch(client.clone(), Notifier::new(tasks), stop.clone());
+        }
         let (client, client_id, notifier) = (client.clone(), self.client_id.clone(), Notifier::new(tasks));
         tma_client::rt::spawn(async move {
             while !stop.load(Ordering::Relaxed) {

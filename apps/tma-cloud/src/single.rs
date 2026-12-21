@@ -5,7 +5,7 @@
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow};
-use windows::core::w;
+use windows::core::{HSTRING, w};
 
 /// Held for the life of the process; Windows frees it when the process ends.
 pub struct Guard(#[expect(dead_code, reason = "held only so Windows keeps the mutex until the process ends")] HANDLE);
@@ -13,8 +13,11 @@ pub struct Guard(#[expect(dead_code, reason = "held only so Windows keeps the mu
 /// `None` when another copy is running (its window has been brought forward).
 /// If the check itself fails, this copy runs.
 pub fn claim() -> Option<Guard> {
-    // SAFETY: a named mutex with default security; the name is a static wide string.
-    let Ok(mutex) = (unsafe { CreateMutexW(None, true, w!("Local\\TMACloudDesktop")) }) else {
+    // The demo profile has its own mutex, so it runs beside a real copy.
+    let name =
+        HSTRING::from(if crate::profile::is_demo() { "Local\\TMACloudDesktopDemo" } else { "Local\\TMACloudDesktop" });
+    // SAFETY: a named mutex with default security; `name` outlives the call.
+    let Ok(mutex) = (unsafe { CreateMutexW(None, true, &name) }) else {
         return Some(Guard(HANDLE::default()));
     };
     // SAFETY: reads this thread's last error, set by the call just above.
@@ -27,8 +30,9 @@ pub fn claim() -> Option<Guard> {
 
 fn focus_running() {
     // winit's window class, with the app's title, so an Explorer window named "TMA Cloud" never matches.
-    // SAFETY: both arguments are static wide strings.
-    let Ok(hwnd) = (unsafe { FindWindowW(w!("Window Class"), w!("TMA Cloud")) }) else { return };
+    let title = HSTRING::from(crate::profile::name());
+    // SAFETY: a static wide string and `title`, which outlives the call.
+    let Ok(hwnd) = (unsafe { FindWindowW(w!("Window Class"), &title) }) else { return };
     // SAFETY: `hwnd` is a live top-level window found just above.
     unsafe {
         if IsIconic(hwnd).as_bool() {

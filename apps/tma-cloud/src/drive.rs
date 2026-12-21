@@ -179,7 +179,8 @@ fn mount(core: Arc<tma_drive::Core>) -> Result<(String, Guard), Status> {
     if !tma_drive::is_available() {
         return Err(Status::Unavailable("Cloud Drive needs Windows 10 version 1709 or later.".into()));
     }
-    let m = tma_drive::mount(core, "TMA Cloud", None).map_err(Status::Failed)?;
+    let m = tma_drive::mount(core, crate::profile::name(), crate::profile::drive_folder().as_deref())
+        .map_err(Status::Failed)?;
     Ok((m.mount_point.clone(), Box::new(m)))
 }
 
@@ -194,7 +195,8 @@ fn mount(core: Arc<tma_drive::Core>) -> Result<(String, Guard), Status> {
         };
         return Err(Status::Unavailable(hint.into()));
     }
-    let m = tma_drive::mount(core, "TMA Cloud", None).map_err(Status::Failed)?;
+    let m = tma_drive::mount(core, crate::profile::name(), crate::profile::drive_folder().as_deref())
+        .map_err(Status::Failed)?;
     Ok((m.mount_point.clone(), Box::new(m)))
 }
 
@@ -207,7 +209,7 @@ fn run(
     rx: &std::sync::mpsc::Receiver<()>,
 ) {
     // FUSE and NFS keep open files here; Cloud Files streams and never uses it.
-    let Some(staging) = dirs::cache_dir().map(|d| d.join("TMA Cloud").join("drive")) else {
+    let Some(staging) = dirs::cache_dir().map(|d| d.join(crate::profile::name()).join("drive")) else {
         set(status, Status::Failed("No folder for the drive's open files".into()));
         return;
     };

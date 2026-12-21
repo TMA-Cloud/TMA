@@ -21,6 +21,7 @@ mod fonts;
 mod gpu;
 mod host;
 mod notify_ui;
+mod profile;
 mod shortcuts;
 #[cfg(windows)]
 mod single;
@@ -142,7 +143,10 @@ fn main() -> eframe::Result {
     let saved = window::Placement::load();
     let placement = saved.unwrap_or_default();
     let mut viewport = placement.apply(
-        egui::ViewportBuilder::default().with_title("TMA Cloud").with_min_inner_size(MIN_SIZE).with_app_id("tma-cloud"),
+        egui::ViewportBuilder::default()
+            .with_title(profile::name())
+            .with_min_inner_size(MIN_SIZE)
+            .with_app_id(if profile::is_demo() { "tma-cloud-demo" } else { "tma-cloud" }),
     );
     if let Some(icon) = icon() {
         viewport = viewport.with_icon(icon);
@@ -150,12 +154,14 @@ fn main() -> eframe::Result {
     let options =
         eframe::NativeOptions { viewport, persist_window: false, wgpu_options: gpu::options(), ..Default::default() };
     let result = eframe::run_native(
-        "TMA Cloud",
+        profile::name(),
         options,
         Box::new(move |cc| {
             let storage = cc.storage;
             let prefs = storage.and_then(|s| eframe::get_value::<tma_ui::Prefs>(s, PREFS_KEY)).unwrap_or_default();
-            let server = storage.and_then(|s| eframe::get_value::<String>(s, SERVER_KEY));
+            let server = profile::demo_server()
+                .map(String::from)
+                .or_else(|| storage.and_then(|s| eframe::get_value::<String>(s, SERVER_KEY)));
             let client_id = storage
                 .and_then(|s| eframe::get_value::<String>(s, CLIENT_ID_KEY))
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
