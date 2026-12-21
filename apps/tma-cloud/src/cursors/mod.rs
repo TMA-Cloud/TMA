@@ -78,7 +78,9 @@ fn hotspot(shape: &Shape, px: u32) -> (u32, u32) {
 
 /// Draw one shape at `px` pixels; `None` if the artwork does not parse.
 fn render(shape: &Shape, dark: bool, px: u32) -> Option<Image> {
-    let tree = resvg::usvg::Tree::from_str(shape.svg(dark), &resvg::usvg::Options::default()).ok()?;
+    // Plain shapes: no text or linked images, so the empty resolvers are enough.
+    let resolvers = resvg::usvg::Resolvers::default();
+    let tree = resvg::usvg::Tree::from_str(shape.svg(dark), &resvg::usvg::Options::default(), &resolvers).ok()?;
     let mut pixmap = Pixmap::new(px, px)?;
     let scale = px as f32 / tree.size().width();
     resvg::render(&tree, Transform::from_scale(scale, scale), &mut pixmap.as_mut());
