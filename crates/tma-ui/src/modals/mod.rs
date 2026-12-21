@@ -78,8 +78,8 @@ pub enum Modal {
     Share(Share),
     Viewer(Viewer),
     /// Files and folders gathered for upload, before they are sent.
-    Upload(Vec<tma_client::UploadFile>),
-    /// Uploads that failed, grouped by reason, kept until the user dismisses them.
+    Upload(crate::platform::Picked),
+    /// Items left out and uploads that failed, grouped by reason, kept until the user dismisses them.
     UploadIssues(Vec<(String, Vec<String>)>),
 }
 
@@ -215,7 +215,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         }
         Modal::UploadIssues(groups) => {
             let count: usize = groups.iter().map(|(_, names)| names.len()).sum();
-            let title = format!("{} not uploaded", if count == 1 { "1 file".into() } else { format!("{count} files") });
+            let title = format!("{} not uploaded", crate::files::items_label(count));
             let close = dialog(ctx, "upload-issues", 460.0, &title, |ui| issues_body(ui, groups, &mut outcome));
             if close && outcome.is_none() {
                 outcome = Some(Outcome::Close);

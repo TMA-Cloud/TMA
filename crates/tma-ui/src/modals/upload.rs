@@ -1,12 +1,15 @@
 //! The upload dialog: gather files and folders by picking or dropping them,
 //! check the list, then upload them together into the folder named in the header.
 
+use std::collections::HashSet;
+
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Align, Align2, CornerRadius, FontId, Layout, Rect, RichText, Sense, Stroke, Ui, UiBuilder, Vec2};
 use tma_client::UploadFile;
 
 use super::Outcome;
 use crate::icons::{self, ph};
+use crate::platform::Picked;
 use crate::theme::{Tokens, Weight};
 use crate::widgets;
 
@@ -24,13 +27,11 @@ pub fn shown_path(file: &UploadFile) -> String {
 }
 
 /// Add newly picked files, skipping any already in the list at the same path.
-pub fn add(staged: &mut Vec<UploadFile>, files: Vec<UploadFile>) {
-    let mut seen: std::collections::HashSet<String> = staged.iter().map(shown_path).collect();
-    for file in files {
-        if seen.insert(shown_path(&file)) {
-            staged.push(file);
-        }
-    }
+pub fn add(staged: &mut Picked, picked: Picked) {
+    let mut seen: HashSet<String> = staged.files.iter().map(shown_path).collect();
+    staged.files.extend(picked.files.into_iter().filter(|f| seen.insert(shown_path(f))));
+    let known: HashSet<(String, String)> = staged.left_out.iter().cloned().collect();
+    staged.left_out.extend(picked.left_out.into_iter().filter(|item| !known.contains(item)));
 }
 
 /// Whether the server's limit (`max`, 0 for none) refuses this file.
@@ -224,13 +225,29 @@ fn footer(ui: &mut Ui, staged: &mut Vec<UploadFile>, max: i64, outcome: &mut Opt
     });
 }
 
-pub(super) fn body(ui: &mut Ui, staged: &mut Vec<UploadFile>, max: i64, outcome: &mut Option<Outcome>) {
-    zone(ui, staged.is_empty(), outcome);
-    if !staged.is_empty() {
+/// Says before anything is sent that part of what was picked will be missing.
+fn left_out_note(ui: &mut Ui, count: usize) {
+    let t = widgets::tokens(ui);
+    let items = crate::files::items_label(count);
+    let note = format!("{}  {items} will be left out. The reasons are listed after the upload.", ph::WARNING);
+    ui.add_space(8.0);
+    ui.label(RichText::new(note).size(13.0).color(t.warning_text));
+}
+
+pub(super) fn body(ui: &mut Ui, staged: &mut Picked, max: i64, outcome: &mut Option<Outcome>) {
+    zone(ui, staged.files.is_empty(), outcome);
+    if !staged.files.is_empty() {
         ui.add_space(10.0);
-        list(ui, staged, max);
+        list(ui, &mut staged.files, max);
     }
-    footer(ui, staged, max, outcome);
+    if !staged.left_out.is_empty() {
+        left_out_note(ui, staged.left_out.len());
+    }
+    footer(ui, &mut staged.files, max, outcome);
+    // Emptying the list drops the pick, so nothing is left to report about it.
+    if staged.files.is_empty() {
+        staged.left_out.clear();
+    }
 }
 
 #[cfg(test)]
@@ -249,9 +266,12 @@ mod tests {
 
     #[test]
     fn picking_again_does_not_duplicate() {
-        let mut staged = vec![file("a.txt", None)];
-        add(&mut staged, vec![file("a.txt", None), file("a.txt", Some("Photos")), file("b.txt", None)]);
-        let paths: Vec<String> = staged.iter().map(shown_path).collect();
+        let link = || vec![("Photos/link".to_string(), "Links are not followed".to_string())];
+        let mut staged = Picked { files: vec![file("a.txt", None)], left_out: link() };
+        let again = vec![file("a.txt", None), file("a.txt", Some("Photos")), file("b.txt", None)];
+        add(&mut staged, Picked { files: again, left_out: link() });
+        assert_eq!(staged.left_out, link());
+        let paths: Vec<String> = staged.files.iter().map(shown_path).collect();
         assert_eq!(paths, ["a.txt", "Photos/a.txt", "b.txt"]);
     }
 

@@ -20,6 +20,8 @@ pub struct Pending {
     pub parent: Option<String>,
     pub clean: Vec<UploadFile>,
     pub clashes: Vec<Clash>,
+    /// Items the pick left out, reported with the batch.
+    pub left_out: Vec<(String, String)>,
 }
 
 /// Split uploads into those that can go now and those whose name an existing
@@ -108,6 +110,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 }
             }
             main.transfers.queue_uploads(uploads, pending.parent);
+            main.transfers.leave_out(pending.left_out);
         }
         Some(Choice::Cancel) => main.browser.conflicts = None,
         None => {}

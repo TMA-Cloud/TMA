@@ -7,6 +7,7 @@ use tma_core::api::{FileItem, SortBy, SortOrder};
 use super::{Clip, Place};
 use crate::app::{App, Section};
 use crate::modals::{Confirm, Modal};
+use crate::platform::Picked;
 
 #[derive(Debug, Clone)]
 pub enum Action {
@@ -71,26 +72,33 @@ pub(super) fn ids(items: &[FileItem]) -> Vec<String> {
 
 /// Queue uploads into the current folder (the root outside My Files).
 /// Picked or dropped files go to the upload dialog, opened for them if need be,
-/// so the list is checked before anything is sent.
-pub fn stage_files(app: &mut App, files: Vec<UploadFile>) {
+/// so the list is checked before anything is sent. What was left out stays with them.
+pub fn stage_files(app: &mut App, picked: Picked) {
     let crate::app::Screen::Main(main) = &mut app.screen else { return };
-    if files.is_empty() {
+    if picked.files.is_empty() && picked.left_out.is_empty() {
         return;
     }
     match &mut main.modal {
-        Some(Modal::Upload(staged)) => crate::modals::stage(staged, files),
+        Some(Modal::Upload(staged)) => crate::modals::stage(staged, picked),
         None => {
-            let mut staged = Vec::new();
-            crate::modals::stage(&mut staged, files);
+            let mut staged = Picked::default();
+            crate::modals::stage(&mut staged, picked);
             main.modal = Some(Modal::Upload(staged));
         }
         Some(_) => app.toasts.info("Close the open dialog first, then drop the files again"),
     }
+    // With nothing to send, the reasons are all there is to show.
+    if let Some(Modal::Upload(staged)) = &main.modal
+        && staged.files.is_empty()
+    {
+        main.modal = Some(Modal::UploadIssues(crate::transfers::group_failures(&staged.left_out)));
+    }
 }
 
-pub fn upload_files(app: &mut App, files: Vec<UploadFile>) {
+pub fn upload_files(app: &mut App, picked: Picked) {
     let crate::app::Screen::Main(main) = &mut app.screen else { return };
-    if files.is_empty() {
+    let Picked { files, left_out } = picked;
+    if files.is_empty() && left_out.is_empty() {
         return;
     }
     let max = main.instance.max_upload;
@@ -109,13 +117,14 @@ pub fn upload_files(app: &mut App, files: Vec<UploadFile>) {
     let (clean, clashes) = if here { super::conflicts::split(ok, &main.browser.items) } else { (ok, Vec::new()) };
     if clashes.is_empty() {
         main.transfers.queue_uploads(clean, parent);
+        main.transfers.leave_out(left_out);
         return;
     }
     let clashes = clashes
         .into_iter()
         .map(|(file, existing)| super::conflicts::Clash { file, existing, replace: false })
         .collect();
-    main.browser.conflicts = Some(super::conflicts::Pending { parent, clean, clashes });
+    main.browser.conflicts = Some(super::conflicts::Pending { parent, clean, clashes, left_out });
 }
 
 /// Upload files copied in another app (desktop): folders keep their structure.
@@ -126,7 +135,7 @@ pub(super) fn paste_system_files(app: &mut App) {
         if paths.is_empty() {
             let contents = app.host.clipboard_contents();
             if !contents.is_empty() {
-                upload_files(app, contents);
+                upload_files(app, contents.into());
             }
             return;
         }
@@ -238,7 +247,7 @@ pub fn run(app: &mut App, action: Action) {
             main.modal = Some(Modal::Confirm(Confirm::new(&title, body, "Move", action).safe()));
         }
         Action::Download(items) => super::download::start_download(app, items),
-        Action::OpenUpload => main.modal = Some(Modal::Upload(Vec::new())),
+        Action::OpenUpload => main.modal = Some(Modal::Upload(Picked::default())),
         Action::Preview(item) => {
             let images: Vec<FileItem> =
                 main.browser.items.iter().filter(|i| super::open::is_image(i)).cloned().collect();

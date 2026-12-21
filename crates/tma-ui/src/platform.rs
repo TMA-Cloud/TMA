@@ -3,22 +3,40 @@
 
 use tma_client::{Source, UploadFile};
 
+/// Files one upload takes, and how many levels of subfolders.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_FILES: usize = 50_000;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_DEPTH: usize = 64;
+
+/// What a pick, drop or paste brought.
+#[derive(Default)]
+pub struct Picked {
+    pub files: Vec<UploadFile>,
+    /// Items found but not taken, as (path, reason).
+    pub left_out: Vec<(String, String)>,
+}
+
+impl From<Vec<UploadFile>> for Picked {
+    fn from(files: Vec<UploadFile>) -> Self {
+        Self { files, left_out: Vec::new() }
+    }
+}
+
 /// Files chosen in the system picker.
-pub async fn pick_files() -> Vec<UploadFile> {
+pub async fn pick_files() -> Picked {
     let Some(handles) = rfd::AsyncFileDialog::new().set_title("Upload files").pick_files().await else {
-        return Vec::new();
+        return Picked::default();
     };
-    let mut out = Vec::with_capacity(handles.len());
-    for handle in handles {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let path = handle.path().to_path_buf();
-            if let Some(file) = from_path(&path, None) {
-                out.push(file);
-            }
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let paths: Vec<_> = handles.iter().map(|h| h.path().to_path_buf()).collect();
+        uploads_from_paths(&paths)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut out = Vec::with_capacity(handles.len());
+        for handle in handles {
             let name = handle.file_name();
             let bytes = handle.read().await;
             out.push(UploadFile {
@@ -29,25 +47,21 @@ pub async fn pick_files() -> Vec<UploadFile> {
                 relative_dir: None,
             });
         }
+        out.into()
     }
-    out
 }
 
 /// A whole folder, keeping its structure.
-pub async fn pick_folder() -> Vec<UploadFile> {
+pub async fn pick_folder() -> Picked {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let Some(handle) = rfd::AsyncFileDialog::new().set_title("Upload a folder").pick_folder().await else {
-            return Vec::new();
+            return Picked::default();
         };
-        let root = handle.path().to_path_buf();
-        let top = root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let mut out = Vec::new();
-        walk(&root, &top, &mut out);
-        out
+        uploads_from_paths(&[handle.path().to_path_buf()])
     }
     #[cfg(target_arch = "wasm32")]
-    browser_folder().await
+    browser_folder().await.into()
 }
 
 /// A folder input (`webkitdirectory`), as the web app used: each file comes with its
@@ -95,60 +109,109 @@ async fn browser_folder() -> Vec<UploadFile> {
     out
 }
 
+/// Reads chosen folders without following links, noting everything it leaves out.
 #[cfg(not(target_arch = "wasm32"))]
-fn walk(dir: &std::path::Path, relative: &str, out: &mut Vec<UploadFile>) {
-    // Very deep or huge trees are capped so a stray pick cannot exhaust memory.
-    if out.len() > 50_000 || relative.matches('/').count() > 64 {
-        return;
+struct Walk {
+    picked: Picked,
+    max_files: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Walk {
+    fn leave_out(&mut self, name: String, reason: impl Into<String>) {
+        self.picked.left_out.push((name, reason.into()));
     }
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-        match entry.file_type() {
-            Ok(kind) if kind.is_dir() => walk(&path, &format!("{relative}/{name}"), out),
-            Ok(kind) if kind.is_file() => {
-                if let Some(file) = from_path(&path, Some(relative.to_string())) {
-                    out.push(file);
+
+    fn file(&mut self, path: &std::path::Path, relative_dir: Option<String>) {
+        let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+        let shown = relative_dir.as_ref().map_or_else(|| name.to_string(), |dir| format!("{dir}/{name}"));
+        if self.picked.files.len() >= self.max_files {
+            return self.leave_out(shown, over_limit(self.max_files));
+        }
+        match from_path(path, relative_dir) {
+            Ok(file) => self.picked.files.push(file),
+            Err(err) => self.leave_out(shown, format!("The file could not be read: {err}")),
+        }
+    }
+
+    fn folder(&mut self, dir: &std::path::Path, relative: &str) {
+        // Very deep or huge trees are capped so a stray pick cannot exhaust memory.
+        if self.picked.files.len() >= self.max_files {
+            return self.leave_out(format!("{relative} (whole folder)"), over_limit(self.max_files));
+        }
+        if relative.matches('/').count() > MAX_DEPTH {
+            let reason = format!("Folders more than {MAX_DEPTH} levels deep are not uploaded");
+            return self.leave_out(format!("{relative} (whole folder)"), reason);
+        }
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(err) => return self.leave_out(relative.to_string(), format!("The folder could not be opened: {err}")),
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    self.leave_out(relative.to_string(), format!("The folder could not be read to the end: {err}"));
+                    continue;
                 }
+            };
+            let shown = format!("{relative}/{}", entry.file_name().to_string_lossy());
+            match entry.file_type() {
+                Ok(kind) if kind.is_symlink() => self.leave_out(shown, "Links are not followed"),
+                Ok(kind) if kind.is_dir() => self.folder(&entry.path(), &shown),
+                Ok(kind) if kind.is_file() => self.file(&entry.path(), Some(relative.to_string())),
+                Ok(_) => self.leave_out(shown, "Not a regular file"),
+                Err(err) => self.leave_out(shown, format!("The file could not be read: {err}")),
             }
-            _ => {}
         }
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn from_path(path: &std::path::Path, relative_dir: Option<String>) -> Option<UploadFile> {
-    let meta = std::fs::metadata(path).ok()?;
-    let name = path.file_name()?.to_string_lossy().to_string();
+fn over_limit(max_files: usize) -> String {
+    format!("One upload takes up to {max_files} files")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn from_path(path: &std::path::Path, relative_dir: Option<String>) -> std::io::Result<UploadFile> {
+    let meta = std::fs::metadata(path)?;
+    let name = path.file_name().ok_or(std::io::ErrorKind::InvalidFilename)?.to_string_lossy().to_string();
     let modified_ms =
         meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64);
-    Some(UploadFile { name, size: meta.len(), source: Source::Path(path.to_path_buf()), modified_ms, relative_dir })
+    Ok(UploadFile { name, size: meta.len(), source: Source::Path(path.to_path_buf()), modified_ms, relative_dir })
 }
 
 /// Local files and folders to upload; folders keep their structure (desktop only).
 #[cfg(not(target_arch = "wasm32"))]
-pub fn uploads_from_paths(paths: &[std::path::PathBuf]) -> Vec<UploadFile> {
-    let mut out = Vec::new();
+pub fn uploads_from_paths(paths: &[std::path::PathBuf]) -> Picked {
+    collect(paths, MAX_FILES)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn collect(paths: &[std::path::PathBuf], max_files: usize) -> Picked {
+    let mut walk = Walk { picked: Picked::default(), max_files };
     for path in paths {
         if path.is_dir() {
             let top = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            walk(path, &top, &mut out);
-        } else if let Some(upload) = from_path(path, None) {
-            out.push(upload);
+            walk.folder(path, &top);
+        } else {
+            walk.file(path, None);
         }
     }
-    out
+    walk.picked
 }
 
 /// Files dropped on the window: paths on desktop (folders keep their structure), read bytes on the web.
-pub async fn dropped(files: Vec<egui::DroppedFileHandle>) -> Vec<UploadFile> {
-    let mut out = Vec::new();
-    for file in files {
-        #[cfg(not(target_arch = "wasm32"))]
-        out.extend(uploads_from_paths(&[file.path().to_path_buf()]));
-        #[cfg(target_arch = "wasm32")]
-        {
+pub async fn dropped(files: Vec<egui::DroppedFileHandle>) -> Picked {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let paths: Vec<_> = files.iter().map(|f| f.path().to_path_buf()).collect();
+        uploads_from_paths(&paths)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut out = Vec::new();
+        for file in files {
             let name = file
                 .path()
                 .file_name()
@@ -166,8 +229,8 @@ pub async fn dropped(files: Vec<egui::DroppedFileHandle>) -> Vec<UploadFile> {
                 Err(err) => log::warn!("Cannot read dropped file {name}: {err}"),
             }
         }
+        out.into()
     }
-    out
 }
 
 /// Where to save a download (desktop).
@@ -270,4 +333,112 @@ pub fn open_url(url: &str) {
     }
     #[cfg(not(target_arch = "wasm32"))]
     log::info!("open {url}");
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::io::Result;
+    use std::path::{Path, PathBuf};
+
+    /// A real folder, removed with everything in it when the test ends.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str, files: &[&str]) -> Result<Self> {
+            let root = std::env::temp_dir().join(format!("tma-ui-walk-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let folder = Self(root);
+            for file in files {
+                let path = folder.0.join(file);
+                std::fs::create_dir_all(path.parent().unwrap_or(&path))?;
+                std::fs::write(path, "x")?;
+            }
+            Ok(folder)
+        }
+
+        fn top(&self) -> PathBuf {
+            self.0.join("Top")
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A junction on Windows, where symbolic links need extra rights.
+    fn link_folder(link: &Path, target: &Path) -> Result<()> {
+        #[cfg(windows)]
+        {
+            let done = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(link).arg(target).output()?;
+            assert!(done.status.success());
+            Ok(())
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link)
+    }
+
+    fn taken(picked: &Picked) -> Vec<String> {
+        let mut paths: Vec<String> =
+            picked.files.iter().map(|f| format!("{}/{}", f.relative_dir.as_deref().unwrap_or(""), f.name)).collect();
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn a_link_is_left_out_with_its_reason() -> Result<()> {
+        let folder = Folder::new("link", &["Top/a.txt", "Top/Sub/b.txt"])?;
+        link_folder(&folder.top().join("Sub").join("Back"), &folder.top())?;
+        let picked = uploads_from_paths(&[folder.top()]);
+        assert_eq!(taken(&picked), ["Top/Sub/b.txt", "Top/a.txt"]);
+        assert_eq!(picked.left_out, [("Top/Sub/Back".to_string(), "Links are not followed".to_string())]);
+        Ok(())
+    }
+
+    #[test]
+    fn everything_past_the_file_limit_is_named() -> Result<()> {
+        let folder = Folder::new("limit", &["Top/a.txt", "Top/b.txt", "Top/c.txt", "Next/d.txt", "Next/e.txt"])?;
+        let picked = collect(&[folder.top(), folder.0.join("Next"), folder.top().join("a.txt")], 2);
+        assert_eq!(picked.files.len(), 2);
+        let mut found = taken(&picked);
+        for (name, reason) in picked.left_out {
+            assert_eq!(reason, "One upload takes up to 2 files");
+            found.push(name);
+        }
+        found.sort();
+        assert_eq!(found, ["Next (whole folder)", "Top/a.txt", "Top/b.txt", "Top/c.txt", "a.txt"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_folder_too_deep_is_named_and_the_level_above_it_is_taken() -> Result<()> {
+        let level = |n: usize| format!("Top{}", "/d".repeat(n));
+        let (last, past) = (format!("{}/in.txt", level(64)), format!("{}/out.txt", level(65)));
+        let folder = Folder::new("deep", &[&last, &past])?;
+        let picked = uploads_from_paths(&[folder.top()]);
+        assert_eq!(taken(&picked), [last]);
+        let reason = "Folders more than 64 levels deep are not uploaded".to_string();
+        assert_eq!(picked.left_out, [(format!("{} (whole folder)", level(65)), reason)]);
+        Ok(())
+    }
+
+    #[test]
+    fn what_cannot_be_read_is_left_out_with_the_reason() -> Result<()> {
+        let folder = Folder::new("unreadable", &["Top/a.txt"])?;
+        let mut walk = Walk { picked: Picked::default(), max_files: MAX_FILES };
+        // Gone since it was listed: a refusal takes the same path, without needing another account.
+        walk.folder(&folder.top().join("Gone"), "Top/Gone");
+        walk.file(&folder.top().join("gone.txt"), Some("Top".into()));
+        walk.folder(&folder.top(), "Top");
+        assert_eq!(taken(&walk.picked), ["Top/a.txt"]);
+        let left_out = &walk.picked.left_out;
+        assert_eq!(left_out.len(), 2, "{left_out:?}");
+        let ((dir, why_dir), (file, why_file)) = (&left_out[0], &left_out[1]);
+        assert_eq!((dir.as_str(), file.as_str()), ("Top/Gone", "Top/gone.txt"));
+        assert!(why_dir.starts_with("The folder could not be opened: "), "{why_dir}");
+        assert!(why_file.starts_with("The file could not be read: "), "{why_file}");
+        Ok(())
+    }
 }

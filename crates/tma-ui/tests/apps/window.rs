@@ -22,6 +22,19 @@ pub struct Computer {
     pub clipboard: (Vec<PathBuf>, u64),
 }
 
+#[derive(Debug)]
+struct Dropped(PathBuf);
+
+impl egui::DroppedFile for Dropped {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|e| e.to_string())
+    }
+}
+
 struct TestHost {
     kind: HostKind,
     computer: Arc<Mutex<Computer>>,
@@ -72,6 +85,8 @@ pub struct Window {
     ctx: egui::Context,
     time: f64,
     texts: Vec<(String, Rect)>,
+    /// Files dropped on the window in the next frame.
+    dropped: Vec<egui::DroppedFileHandle>,
 }
 
 fn collect(shape: &Shape, clip: Rect, out: &mut Vec<(String, Rect)>) {
@@ -94,7 +109,7 @@ impl Window {
         let computer = Arc::new(Mutex::new(Computer { saved, ..Computer::default() }));
         let host = TestHost { kind, computer: computer.clone() };
         let app = App::new(&ctx, Box::new(host), Prefs::default(), None);
-        let mut window = Self { app, computer, ctx, time: 0.0, texts: Vec::new() };
+        let mut window = Self { app, computer, ctx, time: 0.0, texts: Vec::new(), dropped: Vec::new() };
         window.frames(3);
         window
     }
@@ -117,6 +132,7 @@ impl Window {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0))),
             time: Some(self.time),
             events,
+            dropped_files: std::mem::take(&mut self.dropped),
             ..egui::RawInput::default()
         };
         let app = &mut self.app;
@@ -206,6 +222,11 @@ impl Window {
             self.frame(vec![event], modifiers);
         }
         self.frames(8);
+    }
+
+    pub fn drop_files(&mut self, paths: &[PathBuf]) {
+        self.dropped = paths.iter().map(|p| Arc::new(Dropped(p.clone())) as egui::DroppedFileHandle).collect();
+        self.frames(1);
     }
 
     pub fn type_text(&mut self, text: &str) {

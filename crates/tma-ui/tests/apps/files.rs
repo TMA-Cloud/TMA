@@ -171,6 +171,36 @@ fn the_desktop_app_pastes_files_from_other_apps() {
 }
 
 #[test]
+fn a_batch_ends_by_listing_what_the_desktop_app_left_out() {
+    let server = Server::start();
+    let mut window = Window::signed_in(HostKind::Desktop, &server);
+    let here = std::env::temp_dir().join(format!("tma-ui-left-out-{}.txt", std::process::id()));
+    std::fs::write(&here, "still here").unwrap();
+    let gone = here.with_extension("gone");
+    let name = gone.file_name().unwrap().to_string_lossy().to_string();
+
+    window.computer.lock().unwrap().clipboard = (vec![here.clone(), gone.clone()], 1);
+    window.key(Modifiers::COMMAND, Key::V);
+    window.see("1 item not uploaded");
+    assert!(window.shows("The file could not be read") && window.shows(&name));
+    assert_eq!(server.sent("POST /api/files/upload/bulk").len(), 1);
+    window.click("OK");
+    window.see_gone("1 item not uploaded");
+
+    // Dropped files wait in the dialog, which already says that some will be missing.
+    window.drop_files(&[here.clone(), gone.clone()]);
+    window.see("1 item will be left out");
+    window.click("Cancel");
+    window.frames(3);
+    assert!(!window.shows("not uploaded"), "a cancelled upload has nothing to report");
+
+    // Nothing to send: the reasons come at once.
+    window.drop_files(&[gone]);
+    window.see("1 item not uploaded");
+    let _ = std::fs::remove_file(here);
+}
+
+#[test]
 fn sharing_shows_the_link_and_can_stop() {
     for kind in BOTH {
         let server = Server::start();

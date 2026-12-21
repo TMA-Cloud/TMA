@@ -50,6 +50,8 @@ pub struct Transfers {
     pub expanded: bool,
     /// When everything last finished without a failure; the panel hides a little after.
     finished_at: Option<f64>,
+    /// Items never queued, as (path, reason), reported with the batch they were picked with.
+    left_out: Vec<(String, String)>,
 }
 
 /// Where the panel leaves its height for the toasts, which sit above it.
@@ -98,6 +100,11 @@ impl Transfers {
         for file in files {
             self.push_upload(file, UploadOptions { parent_id: parent.clone() }, None);
         }
+    }
+
+    /// Report these as not uploaded once the current batch is done.
+    pub fn leave_out(&mut self, items: Vec<(String, String)>) {
+        self.left_out.extend(items);
     }
 
     /// Upload new content for an existing file (same ID, name and shares).
@@ -203,12 +210,12 @@ pub fn group_failures(failures: &[(String, String)]) -> Vec<(String, Vec<String>
     groups
 }
 
-/// Once a batch of uploads is done, failures not yet reported, as (name, reason).
+/// Once a batch of uploads is done, what was left out of it and failures not yet reported, as (name, reason).
 fn unreported_failures(transfers: &mut Transfers) -> Vec<(String, String)> {
     if transfers.is_busy() {
         return Vec::new();
     }
-    let mut out = Vec::new();
+    let mut out = std::mem::take(&mut transfers.left_out);
     for item in &mut transfers.items {
         if let (Direction::Up, State::Failed(reason), false) = (item.direction, &item.state, item.reported) {
             item.reported = true;
