@@ -1,7 +1,7 @@
 #!/bin/sh
-# Runs the CI checks (minus integration tests, which need Postgres and Redis)
-# when the pushed commits touch Rust code. It runs against the working tree,
-# so uncommitted changes are included in the run.
+# GitHub runs the full CI after every push, so this hook doesn't repeat it.
+# It only checks what CI can't: that the wiki, a separate repo, still matches
+# the code when routes, settings or labels may have changed.
 set -eu
 
 cd "$(git rev-parse --show-toplevel)"
@@ -35,32 +35,13 @@ $(git diff --name-only "$base" "$local_sha")"
   fi
 done
 
-status=0
-run() {
-  _pkg=$1
-  shift
-  step "$_pkg: $*"
-  if ! (cd "$_pkg" && "$@" </dev/null); then
-    fail "$_pkg: $* failed"
-    status=1
-  fi
+docs_changed() {
+  [ "$check_all" -eq 1 ] || printf '%s\n' "$changed" | grep -qE '^(crates/tma-server|crates/tma-ui|apps)/|^\.env\.example$|^Cargo\.toml$'
 }
+docs_changed || exit 0
 
-rust_changed() {
-  [ "$check_all" -eq 1 ] || printf '%s\n' "$changed" | grep -qE '^(crates|apps|xtask)/|^Cargo\.(toml|lock)$|^rustfmt\.toml$'
-}
-
-if rust_changed; then
-  if command -v cargo >/dev/null 2>&1; then
-    run . cargo xtask ci
-  else
-    warn "cargo not found, skipping the Rust checks"
-  fi
-fi
-
-# The wiki documents routes, codes, events, schema, settings and labels; check it still
-# matches when they may have changed. Needs the wiki checkout: $TMA_WIKI, or the folder
-# next to this repo that holds scripts/check-against-code.mjs.
+# Needs the wiki checkout: $TMA_WIKI, or the folder next to this repo that
+# holds scripts/check-against-code.mjs.
 wiki=${TMA_WIKI:-}
 if [ -z "$wiki" ]; then
   for dir in ../*/; do
@@ -70,20 +51,14 @@ if [ -z "$wiki" ]; then
     fi
   done
 fi
-docs_changed() {
-  [ "$check_all" -eq 1 ] || printf '%s\n' "$changed" | grep -qE '^(crates/tma-server|crates/tma-ui|apps)/|^\.env\.example$|^Cargo\.toml$'
-}
-if docs_changed; then
-  if [ -f "$wiki/scripts/check-against-code.mjs" ] && command -v node >/dev/null 2>&1; then
-    step "wiki: check-against-code"
-    if ! node "$wiki/scripts/check-against-code.mjs" "$(pwd)" </dev/null; then
-      fail "the wiki no longer matches the code: update $wiki (see WRITING.md there)"
-      status=1
-    fi
-  else
-    warn "wiki checkout or node not found, skipping the docs comparison"
-  fi
+if [ ! -f "$wiki/scripts/check-against-code.mjs" ] || ! command -v node >/dev/null 2>&1; then
+  warn "wiki checkout or node not found, skipping the docs comparison"
+  exit 0
 fi
 
-[ "$status" -eq 0 ] || fail "pre-push failed (bypass with --no-verify only if you must)"
-exit "$status"
+step "wiki: check-against-code"
+if ! node "$wiki/scripts/check-against-code.mjs" "$(pwd)" </dev/null; then
+  fail "the wiki no longer matches the code: update $wiki (see WRITING.md there)"
+  fail "pre-push failed (bypass with --no-verify only if you must)"
+  exit 1
+fi

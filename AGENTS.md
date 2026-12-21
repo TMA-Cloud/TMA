@@ -158,7 +158,8 @@ The wiki is a separate repo (TMA-Cloud/Wiki), checked out next to this one. Its
   - `pre-commit` checks staged files: rustfmt and Prettier, and blocks `.env`
     files, conflict markers and files over 5 MB.
   - `commit-msg` enforces the message rules below.
-  - `pre-push` runs `cargo xtask ci` when the pushed commits touch Rust code.
+  - `pre-push` only compares the wiki with the code; GitHub runs the full CI
+    after the push, so run `cargo xtask ci` yourself before pushing big changes.
   - Bypass with `--no-verify` only when you have a good reason.
 - **Commit messages** follow git's own conventions (`commit-msg` enforces them):
   - The subject is imperative and in sentence case ("Lock Cloud Drive creates per
