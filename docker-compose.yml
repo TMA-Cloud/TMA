@@ -39,7 +39,7 @@ services:
 
   # PostgreSQL database
   postgres:
-    image: postgres:18-alpine
+    image: postgres:19-alpine
     container_name: tma-cloud-postgres
     restart: unless-stopped
     environment:
