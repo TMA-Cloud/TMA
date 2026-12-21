@@ -39,7 +39,8 @@ services:
 
   # PostgreSQL database
   postgres:
-    image: postgres:18-alpine
+    # update.sh moves the data when this major version changes.
+    image: postgres:19-alpine
     container_name: tma-cloud-postgres
     restart: unless-stopped
     environment:
@@ -51,6 +52,20 @@ services:
       - |
         url="$${DATABASE_URL#*://}"; auth="$${url%@*}"; db="$${url##*@}"; db="$${db#*/}"
         export POSTGRES_USER="$${auth%%:*}" POSTGRES_PASSWORD="$${auth#*:}" POSTGRES_DB="$${db%%[?]*}"
+        # Never start while update.sh is moving the data (only its own one-off
+        # server may), nor on a copy the older version has outdated since.
+        b=/var/lib/postgresql; m="$$b/$$PG_MAJOR/.tma-upgraded"
+        for f in "$$b"/.tma-upgrade-to-*; do
+          if [ -z "$${TMA_PG_MOVE:-}" ] && [ -e "$$f" ] && [ ! -e "$$b/$${f##*-}/.tma-upgraded" ]; then
+            echo "A move to PostgreSQL $${f##*-} did not finish. Run ./update.sh to finish it." >&2; exit 1
+          fi
+        done
+        if [ -s "$$m" ]; then
+          read -r old sum <"$$m"; c="$$b/$$old/docker/global/pg_control"
+          if [ -s "$$c" ] && [ "$$(sha256sum <"$$c" | cut -d' ' -f1)" != "$$sum" ]; then
+            echo "PostgreSQL $$old ran after its data was copied to $$PG_MAJOR, so the copy is out of date. Run ./update.sh." >&2; exit 1
+          fi
+        fi
         exec docker-entrypoint.sh "$$@"
       - sh
     #ports:

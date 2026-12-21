@@ -18,7 +18,11 @@
 #       <name>.new. Put local compose changes in compose.override.yml instead.
 #    4. Adds settings that are new in .env.example to .env. Existing values
 #       are never changed.
-#    5. Pulls the new image and recreates the containers that changed.
+#    5. Pulls the new image. When compose.yml moves to a new PostgreSQL major
+#       version, dumps the database, restores it into the new version and
+#       compares row counts; on any failure it goes back to the old version.
+#       The old data stays in the volume under /var/lib/postgresql/<major>.
+#    6. Recreates the containers that changed.
 #
 #  Environment (all optional):
 #    TMA_DIR              Install directory (default: the current directory)
@@ -122,7 +126,7 @@ main() {
   fi
   echo $$ >.update.lock/pid
   # Dumps a stopped run left half written.
-  rm -f backups/pre-update-*.dump.part
+  rm -f backups/pre-update-*.dump.part backups/postgres-*-to-*.dump.part
   local staging
   staging="$(mktemp -d .update-staging.XXXXXX)"
   # Compose resolves env_file and secrets paths from the file's own folder,
@@ -195,8 +199,24 @@ main() {
 
   local start=1
   [[ "${TMA_NO_START:-0}" == "1" ]] && start=0
+  # A server that answers, not a container that is up: a refused one restarts in a loop.
   local running=0
-  docker compose ps --status running --services 2>/dev/null | grep -qx postgres && running=1
+  # shellcheck disable=SC2016 # expanded by the container's shell
+  docker compose exec -T postgres sh -c 'pg_isready -q -d "$DATABASE_URL"' </dev/null >/dev/null 2>&1 && running=1
+
+  # The postgres service, or the move's one-off server while pg_ctr names it.
+  local pg_ctr=""
+  pg_exec() {
+    if [[ -n "$pg_ctr" ]]; then
+      # The one-off has no "postgres" alias, so the app can never reach it;
+      # inside it, the URL points at the server itself.
+      # shellcheck disable=SC2016 # expanded by the container's shell
+      docker exec -i "$pg_ctr" sh -c 'u="${DATABASE_URL#*://}"; r="${u##*@}"
+export DATABASE_URL="postgresql://${u%@*}@127.0.0.1/${r#*/}"; exec "$@"' sh "$@"
+    else
+      docker compose exec -T postgres "$@"
+    fi
+  }
 
   # Dump the running database to $1, written as $1.part and renamed once
   # pg_restore can read it. Same options as scripts/db-backup-restore.sh: a
@@ -205,10 +225,10 @@ main() {
     mkdir -p backups
     chmod 700 backups
     # shellcheck disable=SC2016 # expanded by the container's shell, from its DATABASE_URL
-    if docker compose exec -T postgres sh -c 'exec pg_dump -d "$DATABASE_URL" "$@"' sh \
+    if pg_exec sh -c 'exec pg_dump -d "$DATABASE_URL" "$@"' sh \
       --format=custom --compress=6 --lock-wait-timeout=15000 --no-owner --no-privileges --serializable-deferrable \
       </dev/null >"${1}.part" && [[ -s "${1}.part" ]] &&
-      docker compose exec -T postgres pg_restore --list <"${1}.part" >/dev/null; then
+      pg_exec pg_restore --list <"${1}.part" >/dev/null; then
       mv -f "${1}.part" "$1"
     else
       rm -f "${1}.part"
@@ -216,8 +236,305 @@ main() {
     fi
   }
 
+  # ── PostgreSQL major versions ──
+  # The postgres image keeps its data in /var/lib/postgresql/<major>/docker and
+  # will not start a new major beside an older one's data. update.sh moves the
+  # data by dump and restore and leaves the old directory in the volume, so
+  # going back is a matter of the old image.
+  local -a compose_base=(-f compose.yml)
+  [[ -f compose.override.yml ]] && compose_base+=(-f compose.override.yml)
+  pg_image() { grep -m1 -oE 'image: *postgres:[^[:space:]]+' "$1" | sed 's/image: *//'; }
+
+  # Run a script as root in a one-off postgres container of compose.yml's
+  # image, with the data volume mounted. Arguments after the script become $1...
+  pg_volume() {
+    local script="$1"
+    shift
+    docker compose "${compose_base[@]}" run --rm --no-deps -T --entrypoint sh postgres -c "$script" sh "$@" </dev/null
+  }
+  pg_sql() {
+    # shellcheck disable=SC2016 # expanded by the container's shell
+    pg_exec sh -c 'exec psql -d "$DATABASE_URL" -XAtq -v ON_ERROR_STOP=1 -c "$1"' sh "$1" </dev/null
+  }
+  # Exact rows in every table, to compare the restored database with the old one.
+  local count_sql="SELECT format('%I.%I', n.nspname, c.relname) || ' ' ||
+      (xpath('/row/c/text()', query_to_xml(format('SELECT count(*) AS c FROM %I.%I', n.nspname, c.relname), false, true, '')))[1]::text
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.relkind IN ('r', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%'
+    ORDER BY 1"
+
+  # Scripts for the container's sh, run in /var/lib/postgresql. Older data set
+  # aside goes back first, wherever a run stopped; a name that exists again is
+  # never overwritten. .tma-upgrade-to-<major> marks a move that has not
+  # finished, <major>/.tma-upgraded one that has; compose.yml refuses to start
+  # PostgreSQL on the first, or on the second once the old server has run again.
+  # shellcheck disable=SC2016 # expanded by the container's shell
+  local pg_back_sh='cd /var/lib/postgresql || exit 1
+for d in .tma-upgrade/*; do
+  [ -e "$d" ] || continue
+  [ -e "${d##*/}" ] && { echo "Both /var/lib/postgresql/${d##*/} and $d exist" >&2; exit 1; }
+  mv "$d" . || exit 1
+done
+rmdir .tma-upgrade 2>/dev/null; true'
+  # Prints the KiB that the data of major $1 takes and the KiB free in the volume.
+  # shellcheck disable=SC2016 # expanded by the container's shell
+  local pg_space_sh='d=$(du -sk "$1" 2>/dev/null | cut -f1)
+echo "${d:-0} $(df -Pk . | awk "NR == 2 { print \$4 }")"'
+  # Prints the image major, the newest older major or -, the state of a move
+  # from it, and pg_space_sh's two numbers. States: none, done (the old data
+  # unchanged since), changed, interrupted, unknown (upgraded by hand).
+  # shellcheck disable=SC2016 # expanded by the container's shell
+  local pg_probe_sh="${pg_back_sh} || exit 1"'
+[ -s "$PG_MAJOR/.tma-upgraded" ] && rm -f ".tma-upgrade-to-$PG_MAJOR"
+have=0; [ -s "$PGDATA/PG_VERSION" ] && have=1
+old=-
+for f in */docker/PG_VERSION; do
+  [ -s "$f" ] || continue
+  v=$(cat "$f")
+  case "$v" in ""|*[!0-9]*) continue ;; esac
+  [ "$v" -lt "$PG_MAJOR" ] || continue
+  if [ "$old" = - ] || [ "$v" -gt "$old" ]; then old=$v; fi
+done
+m="$PG_MAJOR/.tma-upgraded"
+state=none
+if [ "$old" != - ] && [ -s "$m" ]; then
+  state=changed
+  [ "$(cat "$m")" = "$old $(sha256sum <"$old/docker/global/pg_control" | cut -d" " -f1)" ] && state=done
+elif [ -e ".tma-upgrade-to-$PG_MAJOR" ]; then
+  state=interrupted
+elif [ "$old" != - ] && [ "$have" = 1 ]; then
+  state=unknown
+fi
+set -- "$old"
+printf "%s %s %s " "$PG_MAJOR" "$old" "$state"
+'"${pg_space_sh}"
+  # Marks the move as started, then sets older data aside: the image refuses to
+  # initialise beside it. A directory of this major without PG_VERSION is what a
+  # failed start left.
+  # shellcheck disable=SC2016 # expanded by the container's shell
+  local pg_aside_sh='cd /var/lib/postgresql || exit 1
+echo "$1" >".tma-upgrade-to-$PG_MAJOR" || exit 1
+[ -s "$PG_MAJOR/docker/PG_VERSION" ] || rm -rf "$PG_MAJOR"
+mkdir -p .tma-upgrade || exit 1
+for f in */docker/PG_VERSION; do
+  [ -s "$f" ] || continue
+  [ "${f%%/*}" = "$PG_MAJOR" ] || mv "${f%%/*}" .tma-upgrade/ || exit 1
+done'
+  # Marks the move as finished, with the old data's control file: if that
+  # server runs again, the copy is out of date.
+  # shellcheck disable=SC2016 # expanded by the container's shell
+  local pg_mark_sh='cd /var/lib/postgresql &&
+printf "%s %s\n" "$1" "$(sha256sum <"$1/docker/global/pg_control" | cut -d" " -f1)" >"$PG_MAJOR/.tma-upgraded.tmp" &&
+mv -f "$PG_MAJOR/.tma-upgraded.tmp" "$PG_MAJOR/.tma-upgraded" && rm -f ".tma-upgrade-to-$PG_MAJOR"'
+  # Deletes the new major's data only once the old data is back in place; the
+  # unfinished mark goes last, so an interrupted rollback is finished next time.
+  # shellcheck disable=SC2016 # expanded by the container's shell
+  local pg_rollback_sh="${pg_back_sh} || exit 1"'
+[ -s "$1/docker/PG_VERSION" ] || { echo "No PostgreSQL $1 data in the volume" >&2; exit 1; }
+rm -rf "$PG_MAJOR" && rm -f ".tma-upgrade-to-$PG_MAJOR"'
+
+  # Put back the compose.yml from before this update, so `docker compose up`
+  # keeps the old PostgreSQL. Returns 1 when this update did not replace it.
+  restore_compose() {
+    [[ -f "${backup}/compose.yml" ]] || return 1
+    cp -p "${backup}/compose.yml" compose.yml.tmp-update
+    mv -f compose.yml.tmp-update compose.yml
+    record_hash compose.yml "$(file_hash compose.yml)"
+    warn "compose.yml is back to the version from before this update"
+  }
+
+  # The new data directory needs about as much as the old one, and a margin.
+  pg_space_ok() {
+    local need=$(($1 + $1 / 10))
+    (($2 >= need)) && return 0
+    echo -e "${RED}[ERROR]${NC} The PostgreSQL volume has $(($2 / 1024)) MiB free; the copy needs about $((need / 1024)) MiB." >&2
+    return 1
+  }
+
+  # The new server runs in a one-off container while the data moves: only it
+  # may start beside an unfinished move, and it never restarts by itself.
+  pg_start_move() {
+    pg_stop_move || return 1
+    docker compose "${compose_base[@]}" run -d --no-deps --name "$pg_move_name" \
+      -e TMA_PG_MOVE=1 postgres </dev/null >/dev/null || return 1
+    pg_ctr="$pg_move_name"
+    local _
+    for _ in $(seq 1 150); do
+      # shellcheck disable=SC2016 # expanded by the container's shell
+      pg_exec sh -c 'pg_isready -q -d "$DATABASE_URL"' </dev/null >/dev/null 2>&1 && return 0
+      [[ "$(docker inspect -f '{{.State.Running}}' "$pg_ctr" 2>/dev/null)" == true ]] || break
+      sleep 2
+    done
+    echo -e "${RED}[ERROR]${NC} PostgreSQL did not start. Its log:" >&2
+    docker logs --tail 20 "$pg_ctr" >&2 2>&1
+    return 1
+  }
+  # Fails while the one-off still runs: a second server must never start on
+  # the same data directory, and PID namespaces hide it from postmaster.pid.
+  pg_stop_move() {
+    pg_ctr=""
+    docker inspect "$pg_move_name" >/dev/null 2>&1 || return 0
+    docker stop -t 60 "$pg_move_name" >/dev/null 2>&1 || true
+    if [[ "$(docker inspect -f '{{.State.Running}}' "$pg_move_name" 2>/dev/null)" == true ]]; then
+      echo -e "${RED}[ERROR]${NC} Could not stop the container ${pg_move_name}." >&2
+      return 1
+    fi
+    docker rm "$pg_move_name" >/dev/null 2>&1 || true
+  }
+  pg_stuck() {
+    echo "The container ${pg_move_name} of the PostgreSQL move still runs, so nothing else was started on its data. Stop it with: docker stop ${pg_move_name}; then run ./update.sh."
+  }
+
+  # The data moves with TMA Cloud stopped: dump from the old server, restore
+  # into a new one, and compare every table's rows. Returns 1 on any failure.
+  pg_move_data() {
+    local old="$1" new="$2" dump="$3" pin="$4" before after space
+    info "Stopping TMA Cloud"
+    docker compose "${compose_base[@]}" stop app worker </dev/null || return 1
+    info "Starting PostgreSQL ${old} to dump the database"
+    docker compose "${compose_base[@]}" -f "$pin" up -d --no-deps --wait --wait-timeout 300 postgres </dev/null || return 1
+    before="$(pg_sql "$count_sql")" || return 1
+    info "Backing up the database to ${dump}"
+    dump_db "$dump" || return 1
+    printf '%s\n' "$before" >"${dump}.rows" || return 1
+    # Measured again now that the dump is written, in case it shares the disk.
+    space="$(pg_exec sh -c "cd /var/lib/postgresql && ${pg_space_sh}" sh "$old" </dev/null)" || return 1
+    # shellcheck disable=SC2086 # two numbers
+    pg_space_ok $space || return 1
+    docker compose "${compose_base[@]}" -f "$pin" stop postgres </dev/null || return 1
+    pg_volume "$pg_aside_sh" "$old" || return 1
+    info "Starting PostgreSQL ${new} on a new data directory"
+    pg_start_move || return 1
+    pg_exec sh -c "$pg_back_sh" </dev/null || return 1
+    info "Restoring the database into PostgreSQL ${new}"
+    # shellcheck disable=SC2016 # expanded by the container's shell
+    pg_exec sh -c 'exec pg_restore -d "$DATABASE_URL" "$@"' sh \
+      --single-transaction --no-owner --no-privileges --exit-on-error <"$dump" || return 1
+    after="$(pg_sql "$count_sql")" || return 1
+    if [[ "$before" != "$after" ]]; then
+      echo -e "${RED}[ERROR]${NC} The restored row counts differ (< before, > after):" >&2
+      diff <(printf '%s\n' "$before") <(printf '%s\n' "$after") | grep '^[<>]' | head -n 20 >&2
+      return 1
+    fi
+    success "Restored $(printf '%s\n' "$after" | grep -c .) tables with the same row counts"
+    pg_sql "ANALYZE" >/dev/null || return 1
+    # Stopped before the move is marked done: the mark lets the service start.
+    pg_stop_move || return 1
+    pg_volume "$pg_mark_sh" "$old" || return 1
+  }
+
+  # Back to the old server and its untouched data, and to the app images this
+  # run's pull replaced, then stop the update.
+  pg_rollback() {
+    local old="$1" new="$2" dump="$3" pin="$4" entry ref before
+    trap '' INT TERM HUP
+    warn "Going back to PostgreSQL ${old}"
+    pg_stop_move || die "$(pg_stuck)"
+    docker compose "${compose_base[@]}" stop postgres </dev/null || true
+    pg_volume "$pg_rollback_sh" "$old" ||
+      die "Could not put the PostgreSQL ${old} data back in place; nothing was deleted. Look in the postgres-data volume under /var/lib/postgresql/.tma-upgrade, then run ./update.sh again."
+    local -a files=("${compose_base[@]}")
+    if ! restore_compose; then
+      files+=(-f "$pin")
+      warn "compose.yml runs PostgreSQL ${new}. To stay on ${old}, set it in compose.override.yml:"
+      printf '  services:\n    postgres:\n      image: postgres:%s-alpine\n' "$old" >&2
+    fi
+    for entry in ${pulled_refs[@]+"${pulled_refs[@]}"}; do
+      ref="${entry% *}" before="${entry##* }"
+      if [[ -n "$before" && "$(docker image inspect -f '{{.Id}}' "$ref" 2>/dev/null)" != "$before" ]] &&
+        docker tag "$before" "$ref" 2>/dev/null; then
+        info "${ref} points to the image it had before this update again"
+      fi
+    done
+    [[ -n "${rollback_tag:-}" ]] && docker rmi "$rollback_tag" >/dev/null 2>&1
+    docker compose "${files[@]}" up -d --wait --wait-timeout 300 </dev/null ||
+      die "PostgreSQL ${old} and its data are back, but the containers did not come up healthy. Check: docker compose logs"
+    [[ -f "$dump" ]] && info "Database backup: ${dir}/${dump}"
+    die "Moving the database to PostgreSQL ${new} failed. TMA Cloud runs on PostgreSQL ${old} with its data as it was."
+  }
+
+  upgrade_postgres() {
+    grep -qx postgres < <(docker compose "${compose_base[@]}" config --services 2>/dev/null) || return 0
+    local probe new old state used free recovered=0
+    local pg_move_name
+    pg_move_name="$(docker compose "${compose_base[@]}" config 2>/dev/null | sed -n 's/^name: //p' | head -n1)"
+    pg_move_name="${pg_move_name:-tma-cloud}-postgres-move"
+    # Only a run holding the lock uses it, so one still there was left by a
+    # killed run; it must not share the data directory with the next server.
+    pg_stop_move || { restore_compose || true; die "$(pg_stuck)"; }
+    if ! probe="$(pg_volume "$pg_probe_sh")"; then
+      restore_compose || true
+      die "Could not read the PostgreSQL data volume. The running containers were not changed."
+    fi
+    read -r new old state used free <<<"$probe"
+    # A one-off container: it works whether PostgreSQL runs or is refused.
+    local rm_cmd="docker compose run --rm --no-deps --entrypoint rm postgres -rf /var/lib/postgresql"
+    local drop="${rm_cmd}/${old}"
+    case "$state" in
+      done)
+        info "PostgreSQL ${old} data from before the upgrade to ${new} is still in the volume. Once you no longer need it: ${drop}"
+        return 0 ;;
+      changed)
+        restore_compose || true
+        die "PostgreSQL ${old} ran again after its data was copied to ${new}, so that copy is out of date and PostgreSQL ${new} does not start on it. To move again, remove it: ${rm_cmd}/${new}; then run ./update.sh." ;;
+      unknown)
+        restore_compose || true
+        die "The volume holds PostgreSQL ${old} and ${new} data that update.sh did not move (upgraded by hand?). Remove the directory without your data, usually the old one: ${drop} (or ${new} instead of ${old}). Then run ./update.sh." ;;
+      interrupted)
+        [[ "$old" != - ]] || die "A move to PostgreSQL ${new} did not finish and no older data is in the volume. Restore a backup from backups/."
+        # The old data was never written to, so the unfinished copy goes and the move starts over.
+        warn "A move to PostgreSQL ${new} did not finish; starting it again from the PostgreSQL ${old} data"
+        pg_stop_move || die "$(pg_stuck)"
+        docker compose "${compose_base[@]}" stop app worker postgres </dev/null || die "Could not stop the containers"
+        pg_volume "$pg_rollback_sh" "$old" ||
+          die "Could not put the PostgreSQL ${old} data back in place; nothing was deleted. Look in the postgres-data volume under /var/lib/postgresql/.tma-upgrade."
+        probe="$(pg_volume "cd /var/lib/postgresql && ${pg_space_sh}" "$old")" || die "Could not read the PostgreSQL data volume"
+        read -r used free <<<"$probe"
+        recovered=1 ;;
+    esac
+    [[ "$old" == - ]] && return 0
+
+    local dump="backups/postgres-${old}-to-${new}-${stamp}.dump" pin="${staging}/postgres-${old}.yml"
+    printf 'services:\n  postgres:\n    image: postgres:%s-alpine\n' "$old" >"$pin"
+    if ! pg_space_ok "$used" "$free"; then
+      # After a recovery the stack is already stopped, so it goes back as a failure does.
+      ((recovered)) && pg_rollback "$old" "$new" "$dump" "$pin"
+      restore_compose || true
+      die "Free space for the move, then run ./update.sh again. The running containers were not changed."
+    fi
+    warn "The database is on PostgreSQL ${old} and compose.yml now runs ${new}. Moving it; TMA Cloud is offline until this finishes."
+    # Ctrl+C, a stop or a dropped SSH session goes back as a failure does; kill -9
+    # or a power cut is finished by the next run. Without a terminal, writing
+    # would fail, so after a hangup the output goes to a file.
+    # shellcheck disable=SC2064 # the values are fixed now
+    trap "echo >&2; pg_rollback '${old}' '${new}' '${dump}' '${pin}'" INT TERM
+    # shellcheck disable=SC2064 # the values are fixed now
+    trap "mkdir -p .update; exec </dev/null >>'.update/hangup-${stamp}.log' 2>&1; pg_rollback '${old}' '${new}' '${dump}' '${pin}'" HUP
+    pg_move_data "$old" "$new" "$dump" "$pin" || pg_rollback "$old" "$new" "$dump" "$pin"
+    trap - INT TERM HUP
+    success "The database is on PostgreSQL ${new}. Backup from ${old}: ${dir}/${dump}"
+    info "The PostgreSQL ${old} data stays in the volume so you can go back. Once TMA Cloud works, remove it: ${drop}"
+  }
+
+  # A move that did not finish leaves no database worth a backup running, and
+  # its dumps would push the real ones out of the rotation; the move takes its own.
+  # Read from the volume: a refused server cannot answer.
+  # shellcheck disable=SC2016 # expanded by the container's shell
+  local pg_unfinished_sh='cd /var/lib/postgresql || exit 1
+for f in .tma-upgrade-to-*; do
+  [ -e "$f" ] && [ ! -e "${f#.tma-upgrade-to-}/.tma-upgraded" ] && exit 0
+done
+exit 1'
+  local unfinished=0
+  if ((start)) && grep -qx postgres < <(docker compose "${compose_base[@]}" config --services 2>/dev/null) &&
+    pg_volume "$pg_unfinished_sh" 2>/dev/null; then
+    unfinished=1
+  fi
+
   # A backup before new migrations run: the only way back after one.
-  if ((start)) && ((running)) && [[ "${TMA_SKIP_DB_BACKUP:-0}" != "1" ]]; then
+  if ((start)) && ((unfinished)); then
+    info "A move to a new PostgreSQL version did not finish, so this run backs up the database when it moves it"
+  elif ((start)) && ((running)) && [[ "${TMA_SKIP_DB_BACKUP:-0}" != "1" ]]; then
     local dump="backups/pre-update-${stamp}.dump"
     info "Backing up the database to ${dump}"
     dump_db "$dump" || die "The database backup failed; nothing was changed. Skip it with TMA_SKIP_DB_BACKUP=1."
@@ -313,7 +630,13 @@ main() {
   done
 
   if ! ((start)); then
-    success "Files updated. Apply them with: cd ${dir} && docker compose pull && docker compose up -d"
+    # A new PostgreSQL major needs update.sh to move the data; `up` alone leaves it stopped.
+    if [[ -f "${backup}/compose.yml" && "$(pg_image compose.yml)" != "$(pg_image "${backup}/compose.yml")" ]]; then
+      warn "compose.yml now runs $(pg_image compose.yml). If the database is on an older major version, PostgreSQL does not start on it until update.sh moves the data."
+      success "Files updated. Apply them with: cd ${dir} && ./update.sh"
+    else
+      success "Files updated. Apply them with: cd ${dir} && docker compose pull && docker compose up -d"
+    fi
     return
   fi
 
@@ -321,19 +644,29 @@ main() {
   # tag away from it, so a rollback does not need the registry.
   local old_image="" rollback_tag=""
   local app_id
-  app_id="$(docker compose ps -q app 2>/dev/null || true)"
+  app_id="$(docker compose ps -aq app 2>/dev/null || true)"
   [[ -n "$app_id" ]] && old_image="$(docker inspect -f '{{.Image}}' "$app_id" 2>/dev/null || true)"
   if [[ -n "$old_image" ]] && docker tag "$old_image" "tma-cloud/tma:pre-update-${stamp}" 2>/dev/null; then
     rollback_tag="tma-cloud/tma:pre-update-${stamp}"
   fi
 
+  # What the app and worker tags point to before the pull, so a failed
+  # PostgreSQL move can put back only what this pull replaced.
+  local -a pulled_refs=()
   if [[ "${TMA_NO_PULL:-0}" != "1" ]]; then
+    local id ref
+    for id in $(docker compose ps -aq app worker 2>/dev/null); do
+      ref="$(docker inspect -f '{{.Config.Image}}' "$id" 2>/dev/null)" || continue
+      pulled_refs+=("${ref} $(docker image inspect -f '{{.Id}}' "$ref" 2>/dev/null || true)")
+    done
     info "Pulling images"
     if ! docker compose pull --quiet </dev/null; then
       [[ -n "$rollback_tag" ]] && docker rmi "$rollback_tag" >/dev/null 2>&1
       die "Could not pull the images. The running containers were not changed."
     fi
   fi
+
+  upgrade_postgres
 
   info "Restarting changed containers"
   if ! docker compose up -d --wait --wait-timeout 300 --remove-orphans </dev/null; then
