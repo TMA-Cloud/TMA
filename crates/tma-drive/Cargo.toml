@@ -27,7 +27,7 @@ thiserror = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 # The Cloud Files API (OneDrive's), so the drive needs no driver on Windows, and
 # the WinRT sync-root registration that goes with it.
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Storage_CloudFilters", "Win32_System_CorrelationVector", "Win32_System_IO", "Win32_Security", "Win32_Security_Authorization", "Storage", "Storage_Provider", "Storage_Search"], optional = true }
+windows = { version = "0.101", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Storage_CloudFilters", "Win32_System_CorrelationVector", "Win32_System_IO", "Win32_Security", "Win32_Security_Authorization", "Storage", "Storage_Provider", "Storage_Search"], optional = true }
 notify = { version = "9", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
