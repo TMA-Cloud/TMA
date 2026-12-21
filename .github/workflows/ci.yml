@@ -52,7 +52,7 @@ jobs:
       - name: Format
         run: cargo xtask fmt --check
 
-      # File size, copied code and theme colours; see CLAUDE.md.
+      # File size, copied code and theme colours; see AGENTS.md.
       - name: House rules
         run: cargo xtask house
 

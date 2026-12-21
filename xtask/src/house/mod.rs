@@ -1,5 +1,5 @@
 //! `cargo xtask house`: the project's own rules, which rustfmt and Clippy do not
-//! cover. CLAUDE.md states them; this keeps them true.
+//! cover. AGENTS.md states them; this keeps them true.
 //!
 //! - No source file over `MAX_LINES` lines of code (tests, comments and blanks
 //!   do not count). Split by concern instead.
