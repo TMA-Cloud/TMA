@@ -3,6 +3,7 @@
 //! first letters selects it, Backspace and the mouse's back button go back.
 
 use egui::{Key, Modifiers, PointerButton, Ui};
+use tma_core::Permission;
 
 use super::actions::Action;
 use super::{Browser, Place};
@@ -12,9 +13,25 @@ use crate::app::Main;
 const TYPE_AHEAD_SECS: f64 = 1.0;
 const PAGE: usize = 10;
 
+/// Where the keyboard is: the moving end of a range, or else the anchor.
 fn current(b: &Browser) -> Option<usize> {
     let id = b.anchor.as_ref().or_else(|| b.selected.iter().next())?;
-    b.items.iter().position(|i| &i.id == id)
+    let anchor = b.items.iter().position(|i| &i.id == id)?;
+    let selected: Vec<usize> = (0..b.items.len()).filter(|&i| b.selected.contains(&b.items[i].id)).collect();
+    Some(moving_end(anchor, &selected))
+}
+
+/// The end of a selected range away from its anchor. `selected` is in order; items picked
+/// one by one form no range, and then the anchor, the last one clicked, counts.
+fn moving_end(anchor: usize, selected: &[usize]) -> usize {
+    match (selected.first(), selected.last()) {
+        (Some(&first), Some(&last)) if last - first + 1 == selected.len() => match anchor {
+            a if a == first => last,
+            a if a == last => first,
+            a => a,
+        },
+        _ => anchor,
+    }
 }
 
 /// Move the selection to `index`; with `extend`, select the range from the anchor.
@@ -63,7 +80,7 @@ fn next_match(names: &[String], current: Option<usize>, typed: &str) -> Option<u
     (0..count).map(|k| (start + k) % count).find(|&i| names[i].starts_with(&prefix))
 }
 
-pub fn handle(main: &mut Main, ui: &mut Ui, actions: &mut Vec<Action>) {
+pub fn handle(main: &mut Main, ui: &mut Ui, desktop: bool, actions: &mut Vec<Action>) {
     // Nothing reaches the listing under a dialog, such as the desktop app's update card.
     if ui.ctx().memory(|m| m.top_modal_layer().is_some()) {
         return;
@@ -84,6 +101,11 @@ pub fn handle(main: &mut Main, ui: &mut Ui, actions: &mut Vec<Action>) {
     let selection = main.browser.selected_items();
     let trash = main.browser.place == Place::Trash;
     let folder = main.browser.place == Place::Folder;
+    // A shortcut starts only what the menus offer this account.
+    let user = &main.user;
+    let can_delete = user.can(if trash { Permission::Purge } else { Permission::Delete });
+    let can_copy = user.can(Permission::Upload) || (desktop && user.can(Permission::Download));
+    let (can_edit, can_upload) = (user.can(Permission::Edit), user.can(Permission::Upload));
     let count = main.browser.items.len();
     let now = ui.input(|i| i.time);
     let arrows = ui.input(|i| i.key_pressed(Key::ArrowUp) || i.key_pressed(Key::ArrowDown));
@@ -133,12 +155,13 @@ pub fn handle(main: &mut Main, ui: &mut Ui, actions: &mut Vec<Action>) {
             b.selected.clear();
         }
         if !selection.is_empty()
+            && can_delete
             && (i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::COMMAND, Key::Backspace))
         {
             let ids = selection.iter().map(|x| x.id.clone()).collect();
             actions.push(if trash { Action::DeleteForever(ids) } else { Action::Trash(selection.clone()) });
         }
-        if selection.len() == 1 && !trash && i.consume_key(Modifiers::NONE, Key::F2) {
+        if selection.len() == 1 && !trash && can_edit && i.consume_key(Modifiers::NONE, Key::F2) {
             actions.push(Action::Rename(selection[0].clone()));
         }
         if selection.len() == 1 && i.consume_key(Modifiers::NONE, Key::Enter) {
@@ -147,13 +170,15 @@ pub fn handle(main: &mut Main, ui: &mut Ui, actions: &mut Vec<Action>) {
         if selection.len() == 1 && i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::I) {
             actions.push(Action::Info(selection[0].clone()));
         }
-        if !selection.is_empty() && !trash && i.consume_key(Modifiers::COMMAND, Key::C) {
+        if !selection.is_empty() && !trash && can_copy && i.consume_key(Modifiers::COMMAND, Key::C) {
             actions.push(Action::Clip(selection.iter().map(|x| x.id.clone()).collect(), false));
         }
-        if !selection.is_empty() && folder && i.consume_key(Modifiers::COMMAND, Key::X) {
+        if !selection.is_empty() && folder && can_edit && i.consume_key(Modifiers::COMMAND, Key::X) {
             actions.push(Action::Clip(selection.iter().map(|x| x.id.clone()).collect(), true));
         }
-        if folder && (b.clip.is_some() || b.system_clip) && i.consume_key(Modifiers::COMMAND, Key::V) {
+        // Pasting a Cut is a move, which takes Edit alone.
+        let can_paste = can_upload || can_edit && b.clip.as_ref().is_some_and(|c| c.cut);
+        if folder && can_paste && (b.clip.is_some() || b.system_clip) && i.consume_key(Modifiers::COMMAND, Key::V) {
             actions.push(Action::Paste);
         }
         if i.consume_key(Modifiers::NONE, Key::Backspace) {
@@ -180,10 +205,20 @@ pub fn handle(main: &mut Main, ui: &mut Ui, actions: &mut Vec<Action>) {
 
 #[cfg(test)]
 mod tests {
-    use super::next_match;
+    use super::{moving_end, next_match};
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|n| n.to_lowercase()).collect()
+    }
+
+    #[test]
+    fn a_range_moves_at_the_end_away_from_its_anchor() {
+        assert_eq!(moving_end(2, &[2]), 2);
+        assert_eq!(moving_end(2, &[2, 3, 4]), 4);
+        assert_eq!(moving_end(4, &[2, 3, 4]), 2);
+        // Picked one by one with Ctrl, or cleared with Escape: go on from the anchor.
+        assert_eq!(moving_end(2, &[2, 5]), 2);
+        assert_eq!(moving_end(2, &[]), 2);
     }
 
     #[test]

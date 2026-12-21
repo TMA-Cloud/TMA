@@ -32,7 +32,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     main.browser.system_clip = system_clip;
     super::toolbar::show(main, ui, &prefs, &mut actions);
     ui.add_space(8.0);
-    super::keys::handle(main, ui, &mut actions);
+    super::keys::handle(main, ui, desktop, &mut actions);
     if let Some(err) = main.browser.error.clone().filter(|_| main.browser.items.is_empty()) {
         widgets::empty_state(ui, ph::WARNING_CIRCLE, "Could not load this folder", &err);
     } else if !main.browser.loaded {
