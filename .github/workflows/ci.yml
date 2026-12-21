@@ -123,16 +123,17 @@ jobs:
         run: cargo test --workspace
 
       # Selected with --workspace so Cargo resolves the same features and reuses
-      # the binaries the step above built. One thread: the suites share a database.
+      # the binaries the step above built. A missing setting fails instead of skipping.
       - name: Server integration tests
         env:
+          TMA_TEST_REQUIRED: 1
           TMA_TEST_DATABASE_URL: postgresql://tma:tma@localhost:5432/tma_cloud_test
           TMA_TEST_REDIS_URL: redis://localhost:6379/15
           TMA_TEST_S3_ENDPOINT: http://localhost:9000
           TMA_TEST_S3_ACCESS_KEY: tmatestkey
           TMA_TEST_S3_SECRET_KEY: tmatestsecret123
           TMA_TEST_S3_BUCKET: tma-test
-        run: cargo test --workspace --test api --test cache -- --test-threads=1
+        run: cargo test --workspace --test api --test cache
 
   desktop:
     name: Desktop tests (${{ matrix.name }})
