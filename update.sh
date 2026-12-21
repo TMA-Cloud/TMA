@@ -178,24 +178,29 @@ main() {
   local running=0
   docker compose ps --status running --services 2>/dev/null | grep -qx postgres && running=1
 
-  # A backup before new migrations run: the only way back after one.
-  if ((start)) && ((running)) && [[ "${TMA_SKIP_DB_BACKUP:-0}" != "1" ]]; then
-    local dump
+  # Dump the running database to $1, written as $1.part and renamed once
+  # pg_restore can read it. Same options as scripts/db-backup-restore.sh: a
+  # consistent snapshot that does not block writers, restorable into a fresh database.
+  dump_db() {
     mkdir -p backups
     chmod 700 backups
-    dump="backups/pre-update-${stamp}.dump"
-    info "Backing up the database to ${dump}"
-    # Same options as scripts/db-backup-restore.sh: a consistent snapshot that
-    # does not block writers, restorable into a fresh database.
     # shellcheck disable=SC2016 # expanded by the container's shell, from its DATABASE_URL
-    if ! docker compose exec -T postgres sh -c 'exec pg_dump -d "$DATABASE_URL" "$@"' sh \
+    if docker compose exec -T postgres sh -c 'exec pg_dump -d "$DATABASE_URL" "$@"' sh \
       --format=custom --compress=6 --lock-wait-timeout=15000 --no-owner --no-privileges --serializable-deferrable \
-      </dev/null >"${dump}.part" || [[ ! -s "${dump}.part" ]] ||
-      ! docker compose exec -T postgres pg_restore --list <"${dump}.part" >/dev/null; then
-      rm -f "${dump}.part"
-      die "The database backup failed; nothing was changed. Skip it with TMA_SKIP_DB_BACKUP=1."
+      </dev/null >"${1}.part" && [[ -s "${1}.part" ]] &&
+      docker compose exec -T postgres pg_restore --list <"${1}.part" >/dev/null; then
+      mv -f "${1}.part" "$1"
+    else
+      rm -f "${1}.part"
+      return 1
     fi
-    mv -f "${dump}.part" "$dump"
+  }
+
+  # A backup before new migrations run: the only way back after one.
+  if ((start)) && ((running)) && [[ "${TMA_SKIP_DB_BACKUP:-0}" != "1" ]]; then
+    local dump="backups/pre-update-${stamp}.dump"
+    info "Backing up the database to ${dump}"
+    dump_db "$dump" || die "The database backup failed; nothing was changed. Skip it with TMA_SKIP_DB_BACKUP=1."
     success "Database backed up ($(du -h "$dump" | cut -f1))"
     local -a dumps=(backups/pre-update-*.dump)
     if ((${#dumps[@]} > keep_dumps)); then
