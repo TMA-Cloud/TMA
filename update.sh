@@ -101,8 +101,28 @@ main() {
 
   # One process at a time, and never during a rotation: both rewrite .env.
   [[ -e .rotate.lock ]] && die "A rotation is running (.rotate.lock). Try again when it finishes."
-  mkdir .update.lock 2>/dev/null ||
-    die "Another update is running. If none is, remove ${dir}/.update.lock"
+  # The lock holds its run's PID, so a run killed outright does not block the next.
+  if ! mkdir .update.lock 2>/dev/null; then
+    local holder
+    holder="$(cat .update.lock/pid 2>/dev/null || true)"
+    if [[ ! "$holder" =~ ^[0-9]+$ ]] || kill -0 "$holder" 2>/dev/null; then
+      die "Another update is running. If none is, remove ${dir}/.update.lock"
+    fi
+    # Moved aside first: of two runs started together, only one can move it.
+    mv .update.lock ".update.lock.stale.$$" 2>/dev/null ||
+      die "Another update is running. If none is, remove ${dir}/.update.lock"
+    # A run that took it over in between has put its own lock there: give it back.
+    if [[ "$(cat ".update.lock.stale.$$/pid" 2>/dev/null || true)" != "$holder" ]]; then
+      mv ".update.lock.stale.$$" .update.lock 2>/dev/null || true
+      die "Another update is running. If none is, remove ${dir}/.update.lock"
+    fi
+    rm -rf ".update.lock.stale.$$"
+    mkdir .update.lock 2>/dev/null || die "Another update is running. If none is, remove ${dir}/.update.lock"
+    warn "An earlier update was stopped (process ${holder} is gone); took over its lock"
+  fi
+  echo $$ >.update.lock/pid
+  # Dumps a stopped run left half written.
+  rm -f backups/pre-update-*.dump.part
   local staging
   staging="$(mktemp -d .update-staging.XXXXXX)"
   # Compose resolves env_file and secrets paths from the file's own folder,
