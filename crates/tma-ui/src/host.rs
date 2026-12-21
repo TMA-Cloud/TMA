@@ -130,6 +130,7 @@ const PRESENCE_EVERY: std::time::Duration = std::time::Duration::from_secs(120);
 #[derive(Default)]
 pub struct WebHost {
     presence_stop: Option<Arc<AtomicBool>>,
+    page: Option<crate::presence::PageWatch>,
 }
 
 impl Host for WebHost {
@@ -145,6 +146,7 @@ impl Host for WebHost {
         self.signed_out();
         let stop = Arc::new(AtomicBool::new(false));
         self.presence_stop = Some(stop.clone());
+        self.page = Some(crate::presence::PageWatch::start(client));
         let (client, tx, ctx) = (client.clone(), tasks.sender(), tasks.ctx().clone());
         tma_client::rt::spawn(async move {
             while !stop.load(Ordering::Relaxed) {
@@ -163,6 +165,7 @@ impl Host for WebHost {
     }
 
     fn signed_out(&mut self) {
+        self.page = None;
         if let Some(stop) = self.presence_stop.take() {
             stop.store(true, Ordering::Relaxed);
         }

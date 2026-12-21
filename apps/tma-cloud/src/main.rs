@@ -73,6 +73,13 @@ impl eframe::App for Shell {
         }
     }
 
+    fn on_exit(&mut self) {
+        // Active Sessions shows this device offline now, not three minutes after its last heartbeat.
+        if let Some(client) = self.app.signed_in_client() {
+            client.session_offline_before_exit(std::time::Duration::from_secs(2));
+        }
+    }
+
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         self.app.remember_session();
         eframe::set_value(storage, PREFS_KEY, &self.app.prefs);

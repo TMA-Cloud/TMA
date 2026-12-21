@@ -14,6 +14,7 @@ mod links;
 mod login_form;
 mod modals;
 pub mod platform;
+mod presence;
 mod reconnect;
 mod settings;
 mod shell;

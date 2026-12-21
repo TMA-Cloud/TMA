@@ -262,6 +262,14 @@ impl App {
         }
     }
 
+    /// The signed-in session's client, for the shell's own work (marking it offline on exit).
+    pub fn signed_in_client(&self) -> Option<&tma_client::Client> {
+        match &self.screen {
+            Screen::Main(main) => Some(&main.client),
+            _ => None,
+        }
+    }
+
     /// The signed-in session's transfer list, for work the host runs itself.
     pub fn transfers_mut(&mut self) -> Option<&mut crate::transfers::Transfers> {
         match &mut self.screen {

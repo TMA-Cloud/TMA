@@ -6080,6 +6080,7 @@ dependencies = [
  "bytes",
  "futures",
  "gloo-timers",
+ "js-sys",
  "log",
  "mime_guess",
  "reqwest",

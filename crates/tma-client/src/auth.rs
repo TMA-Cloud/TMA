@@ -63,6 +63,37 @@ impl Client {
         self.post::<_, Value>("/api/sessions/heartbeat", &json!({})).await.map(|_| ())
     }
 
+    /// Take this session off the online list without signing it out; the apps send it as they
+    /// close, so a closed tab or app doesn't show as online for the rest of the heartbeat window.
+    pub async fn session_offline(&self) -> ApiResult<()> {
+        self.post::<_, Value>("/api/sessions/offline", &json!({})).await.map(|_| ())
+    }
+
+    /// `session_offline` for a desktop app that is quitting: it gives up after `within`, so a
+    /// server that doesn't answer never holds up closing the window.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn session_offline_before_exit(&self, within: std::time::Duration) {
+        // The timer has to be made inside the runtime, so inside the future it runs.
+        let _ = crate::rt::block_on(async { tokio::time::timeout(within, self.session_offline()).await });
+    }
+
+    /// `session_offline` from a page that is closing: a `keepalive` fetch, which the browser
+    /// finishes after the page is gone (reqwest can't ask for one).
+    #[cfg(target_arch = "wasm32")]
+    pub fn session_offline_on_unload(&self) {
+        let Some(window) = web_sys::window() else { return };
+        let init = web_sys::RequestInit::new();
+        init.set_method("POST");
+        // web-sys has no setter for `keepalive`.
+        let _ = js_sys::Reflect::set(&init, &"keepalive".into(), &true.into());
+        init.set_credentials(web_sys::RequestCredentials::Include);
+        if let Ok(headers) = web_sys::Headers::new() {
+            let _ = headers.set("x-requested-with", "XMLHttpRequest");
+            init.set_headers(&headers);
+        }
+        let _ = window.fetch_with_str_and_init(&self.url("/api/sessions/offline"), &init);
+    }
+
     pub async fn mfa_status(&self) -> ApiResult<MfaStatus> {
         self.get("/api/mfa/status").await
     }
