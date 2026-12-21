@@ -31,6 +31,7 @@ cargo run -p tma-server -- serve --with-worker   # API, web app and background w
 cd apps/tma-cloud-web && trunk build --release   # the web app the server serves
 cargo run -p tma-cloud                           # the desktop app
 cargo xtask ci                                   # format, lints and tests, as CI runs them
+cargo xtask demo                                 # a seeded demo instance on :3100 (needs Docker)
 ```
 
 The server reads its settings from `.env` (see `.env.example`).

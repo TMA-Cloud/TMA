@@ -7,8 +7,11 @@
 //!   copied code, theme colours); `--near` also matches copies that differ only in
 //!   literals, `--sizes` lists the largest files.
 //! - `cargo xtask package`: the desktop installers.
+//! - `cargo xtask demo [--reset] [--port N] [--seed-only] [--desktop] | demo down`: a local
+//!   instance seeded with sample accounts and files (see `demo/mod.rs`).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod demo;
 mod house;
 
 use std::path::{Path, PathBuf};
@@ -95,8 +98,9 @@ fn main() -> ExitCode {
         "house" => house::check(Path::new("."), flag == Some("--near")),
         "wasm" => wasm(),
         "package" => package(),
+        "demo" => demo::run(&args[1..]),
         _ => {
-            eprintln!("usage: cargo xtask <ci|fmt [--check]|house [--near|--sizes]|wasm|package>");
+            eprintln!("usage: cargo xtask <ci|fmt [--check]|house [--near|--sizes]|wasm|package|demo>");
             false
         }
     };

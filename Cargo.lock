@@ -7786,6 +7786,11 @@ checksum = "66fee0b777b0f5ac1c69bb06d361268faafa61cd4682ae064a171c16c433e9e4"
 [[package]]
 name = "xtask"
 version = "4.0.6"
+dependencies = [
+ "tma-client",
+ "tma-core",
+ "tokio",
+]
 
 [[package]]
 name = "xxhash-rust"

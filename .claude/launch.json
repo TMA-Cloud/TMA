@@ -6,6 +6,12 @@
       "runtimeExecutable": "cmd",
       "runtimeArgs": ["/c", "target\\debug\\tma-server.exe serve --with-worker"],
       "port": 3000
+    },
+    {
+      "name": "demo",
+      "runtimeExecutable": "cargo",
+      "runtimeArgs": ["xtask", "demo"],
+      "port": 3100
     }
   ]
 }

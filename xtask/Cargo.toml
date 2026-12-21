@@ -8,3 +8,9 @@ publish = false
 
 [lints]
 workspace = true
+
+# For `cargo xtask demo`, which seeds a local server through its API.
+[dependencies]
+tma-client = { workspace = true }
+tma-core = { workspace = true }
+tokio = { workspace = true }

@@ -146,11 +146,45 @@ The wiki is a separate repo (TMA-Cloud/Wiki), checked out next to this one. Its
 | Wiki matches code  | `npm run check:code` and `npm run lint` in the wiki                                          |
 | Format, lint, test | `cargo xtask ci` (rustfmt and Prettier, house rules, clippy `-D warnings`, tests, wasm lint) |
 | Format everything  | `cargo xtask fmt` (Prettier 3.10.1 through npx for Markdown, YAML, JSON, HTML, CSS)          |
+| Demo instance      | `cargo xtask demo [--desktop]` (Docker): seeded server on :3100; test UI changes there       |
 | Server end to end  | `cargo test -p tma-server --test api` with the `TMA_TEST_*` vars                             |
 | Web app            | `cd apps/tma-cloud-web && trunk build --release`                                             |
 | Desktop installers | `cargo xtask package` (needs `cargo install cargo-packager`)                                 |
 | Dependencies       | `cargo deny check` (advisories, licenses, sources; see `deny.toml`)                          |
 | Root scripts       | `shellcheck setup.sh update.sh rotate.sh scripts/db-backup-restore.sh`                       |
+
+## Demo instance: test every UI change in it
+
+`cargo xtask demo` runs a real server with sample data: Postgres, Redis and a RustFS
+bucket in Docker (`docker-compose.demo.yml`), the server from this checkout at
+`http://localhost:3100`, seeded through the API (`xtask/src/demo/`). Accounts:
+`admin@demo.test` (first user), `jordan@demo.test` (member, 1 GB limit),
+`editor@demo.test` and `viewer@demo.test` (sub-users of the admin with different
+permissions); the password is `demo-password`. `--reset` reseeds from scratch,
+`--seed-only` seeds a running server, `cargo xtask demo down` deletes the data.
+
+- **Web app:** open `http://localhost:3100` in the browser (the `demo` entry in
+  `.claude/launch.json` starts everything).
+- **Desktop app:** add `--desktop`. It opens as "TMA Cloud Demo", already signed in as
+  the admin, with its own settings, saved sign-in and Cloud Drive folder
+  (`~/TMA Cloud Demo`), so it runs beside a real install without touching it. egui
+  takes only real mouse and keyboard input, so drive it with full-screen computer use.
+  Build first with `cargo build -p tma-cloud`; close the demo window before rebuilding.
+
+When a task changes anything the user sees (UI, UX, API responses shown in the UI, Cloud
+Drive), testing it is part of the task:
+
+1. Run the demo and reproduce the task's scenario in the web app, and in the desktop app
+   when the change touches desktop code, `tma-ui` or Cloud Drive.
+2. Take screenshots of each state the task changes (before and after an action, the
+   light and dark theme when colours or layout changed, and a sub-user's view when
+   permissions are involved).
+3. Look at each screenshot and judge it: is the expected result there, is the text
+   right, is anything clipped, overlapping, misaligned or unreadable, does the console
+   or server log show errors? Fix what is wrong and screenshot again.
+4. Report what you checked and whether it passed; a task with a failing or unchecked
+   screen is not done. Keep the seed covering new features (settings, file kinds,
+   permissions) so the next check can find them.
 
 ## Git
 

@@ -1,0 +1,58 @@
+# Throwaway services for the demo instance that `cargo xtask demo` runs and seeds
+# for people and AI agents to try the app. Development only: fixed passwords,
+# ports bound to 127.0.0.1. Wipe everything with `cargo xtask demo --reset`.
+
+name: tma-demo
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: tma
+      POSTGRES_PASSWORD: tma-demo
+      POSTGRES_DB: tma_demo
+    ports: ['127.0.0.1:55432:5432']
+    volumes: [postgres:/var/lib/postgresql]
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U tma -d tma_demo']
+      interval: 2s
+      retries: 30
+
+  redis:
+    image: redis:8-alpine
+    ports: ['127.0.0.1:56379:6379']
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 2s
+      retries: 30
+
+  rustfs:
+    image: rustfs/rustfs:1.0.4
+    command: ['/data']
+    environment:
+      RUSTFS_ACCESS_KEY: tmademokey
+      RUSTFS_SECRET_KEY: tmademosecret123
+    ports: ['127.0.0.1:59000:9000']
+    volumes: [rustfs:/data]
+
+  # The server expects its bucket to exist; this makes it once and exits.
+  bucket:
+    image: amazon/aws-cli:2.27.0
+    depends_on: [rustfs]
+    environment:
+      AWS_ACCESS_KEY_ID: tmademokey
+      AWS_SECRET_ACCESS_KEY: tmademosecret123
+      AWS_DEFAULT_REGION: us-east-1
+    entrypoint: ['sh', '-c']
+    command:
+      - |
+        for _ in $$(seq 1 60); do
+          aws --endpoint-url http://rustfs:9000 s3api head-bucket --bucket tma-demo 2>/dev/null && exit 0
+          aws --endpoint-url http://rustfs:9000 s3 mb s3://tma-demo && exit 0
+          sleep 1
+        done
+        exit 1
+
+volumes:
+  postgres:
+  rustfs:
