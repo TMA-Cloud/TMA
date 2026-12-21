@@ -6,7 +6,7 @@ name: tma-demo
 
 services:
   postgres:
-    image: postgres:18-alpine
+    image: postgres:19-alpine
     environment:
       POSTGRES_USER: tma
       POSTGRES_PASSWORD: tma-demo
@@ -27,7 +27,7 @@ services:
       retries: 30
 
   rustfs:
-    image: rustfs/rustfs:1.0.4
+    image: rustfs/rustfs:1.1.0
     command: ['/data']
     environment:
       RUSTFS_ACCESS_KEY: tmademokey
@@ -37,7 +37,7 @@ services:
 
   # The server expects its bucket to exist; this makes it once and exits.
   bucket:
-    image: amazon/aws-cli:2.27.0
+    image: amazon/aws-cli:2.44.5
     depends_on: [rustfs]
     environment:
       AWS_ACCESS_KEY_ID: tmademokey
