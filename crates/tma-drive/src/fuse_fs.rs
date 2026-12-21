@@ -153,6 +153,7 @@ impl Filesystem for CloudFuse {
         _chgtime: Option<SystemTime>,
         _bkuptime: Option<SystemTime>,
         _flags: Option<fuser::BsdFileFlags>,
+        _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
         let result = (|| -> Result<FileAttr, Errno> {
@@ -175,7 +176,16 @@ impl Filesystem for CloudFuse {
         }
     }
 
-    fn mkdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, _mode: u32, _umask: u32, reply: ReplyEntry) {
+    fn mkdir(
+        &self,
+        _req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        _mode: u32,
+        _umask: u32,
+        _owner: fuser::Owner,
+        reply: ReplyEntry,
+    ) {
         let result = self.child(parent, name).and_then(|path| {
             let handle = self.core.create(&path, true)?;
             let node = handle.node();
@@ -210,6 +220,7 @@ impl Filesystem for CloudFuse {
         newparent: INodeNo,
         newname: &OsStr,
         _flags: RenameFlags,
+        _owner: Option<fuser::Owner>,
         reply: ReplyEmpty,
     ) {
         let result = (|| -> Result<(), Errno> {
@@ -224,7 +235,7 @@ impl Filesystem for CloudFuse {
         }
     }
 
-    fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+    fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, _kill_suid_gid: bool, reply: ReplyOpen) {
         let result = self.path(ino).and_then(|path| {
             let handle = self.core.open(&path)?;
             if flags.0 & libc::O_TRUNC != 0 {
@@ -350,6 +361,8 @@ impl Filesystem for CloudFuse {
         _mode: u32,
         _umask: u32,
         _flags: i32,
+        _kill_suid_gid: bool,
+        _owner: fuser::Owner,
         reply: ReplyCreate,
     ) {
         let result = self.child(parent, name).and_then(|path| {
