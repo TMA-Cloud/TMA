@@ -49,6 +49,7 @@ async fn start(env: &Env) -> String {
     let config = Config {
         production: false,
         port: addr.port(),
+        listen_address: None,
         backend_url: Some(format!("http://{addr}")),
         database_url: env.database.clone(),
         redis_url: env.redis.clone(),

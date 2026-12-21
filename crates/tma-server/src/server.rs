@@ -21,12 +21,13 @@ use crate::{cache, db, jobs, routes, services};
 /// How long in-flight requests get after SIGTERM before their connections are closed.
 const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
-/// Listen on every address, IPv6 and IPv4 alike. A client that tries IPv6 first
+/// Listen on `address` alone when set (`LISTEN_ADDRESS`), otherwise on every address,
+/// IPv6 and IPv4 alike. A client that tries IPv6 first
 /// (Windows does for localhost, anyone does for a name with an IPv6 address)
 /// otherwise waits 300 ms to 2 s per connection before falling back. Windows
 /// makes IPv6 sockets IPv6-only unless told otherwise, hence socket2. A host
 /// whose kernel has no IPv6 at all gets IPv4 only.
-fn listen(port: u16) -> std::io::Result<tokio::net::TcpListener> {
+fn listen(port: u16, address: Option<std::net::IpAddr>) -> std::io::Result<tokio::net::TcpListener> {
     use socket2::{Domain, Socket, Type};
     let open = |domain: Domain, addr: SocketAddr| -> std::io::Result<Socket> {
         let socket = Socket::new(domain, Type::STREAM, None)?;
@@ -41,6 +42,11 @@ fn listen(port: u16) -> std::io::Result<tokio::net::TcpListener> {
         socket.listen(1024)?;
         Ok(socket)
     };
+    if let Some(address) = address {
+        let socket = open(Domain::for_address(SocketAddr::new(address, port)), SocketAddr::new(address, port))?;
+        tracing::info!(port, %address, "Server listening");
+        return tokio::net::TcpListener::from_std(socket.into());
+    }
     let socket = match open(Domain::IPV6, SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port))) {
         Ok(socket) => {
             tracing::info!(port, "Server listening on IPv6 and IPv4");
@@ -197,7 +203,7 @@ fn spawn_rewrap(state: &AppState) {
 
 pub async fn run(config: Config, role: Role) -> anyhow::Result<()> {
     routes::mark_started();
-    let port = config.port;
+    let (port, address) = (config.port, config.listen_address);
     let state = build_state(config, role).await?;
     spawn_background(&state);
     let (tx, rx) = watch::channel(false);
@@ -216,7 +222,7 @@ pub async fn run(config: Config, role: Role) -> anyhow::Result<()> {
     if role != Role::Worker {
         jobs::worker::spawn_depth_updater(state.jobs.clone(), state.metrics.clone());
         let app = routes::router(state.clone());
-        let listener = listen(port).with_context(|| format!("Cannot listen on port {port}"))?;
+        let listener = listen(port, address).with_context(|| format!("Cannot listen on port {port}"))?;
         let mut stop = rx.clone();
         let serve = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
             .with_graceful_shutdown(async move {

@@ -2,6 +2,7 @@
 //! the repository's `.env` filled in underneath for local runs. Everything an
 //! administrator can change at runtime lives in `app_settings` instead.
 
+use std::net::IpAddr;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
@@ -11,6 +12,8 @@ use anyhow::{Context, Result, bail};
 pub struct Config {
     pub production: bool,
     pub port: u16,
+    /// The one address to listen on; `None` listens on every address.
+    pub listen_address: Option<IpAddr>,
     pub backend_url: Option<String>,
     pub database_url: String,
     pub redis_url: String,
@@ -48,6 +51,13 @@ fn env_flag(name: &str) -> bool {
     std::env::var(name).map(|v| v.eq_ignore_ascii_case("true") || v == "1").unwrap_or(false)
 }
 
+/// An IP address, or nothing for every address; a value that is not one stops the
+/// server rather than have it listen more widely than asked.
+fn listen_address(value: Option<String>) -> Result<Option<IpAddr>> {
+    let Some(value) = value.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) else { return Ok(None) };
+    value.parse().map(Some).with_context(|| format!("LISTEN_ADDRESS ({value}) is not an IP address"))
+}
+
 fn required(name: &str) -> Result<String> {
     std::env::var(name)
         .ok()
@@ -76,6 +86,7 @@ impl Config {
         let env = std::env::var("APP_ENV").unwrap_or_default();
         let production = env.eq_ignore_ascii_case("production");
         let port = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(3000);
+        let listen_address = listen_address(std::env::var("LISTEN_ADDRESS").ok())?;
         let jwt_secret = read_secret("JWT_SECRET")?.context("JWT_SECRET environment variable is required")?;
         let metrics_allowed_ips = std::env::var("METRICS_ALLOWED_IPS")
             .unwrap_or_else(|_| "127.0.0.1,::ffff:127.0.0.1,::1".into())
@@ -88,6 +99,7 @@ impl Config {
         Ok(Self {
             production,
             port,
+            listen_address,
             backend_url: std::env::var("BACKEND_URL")
                 .ok()
                 .map(|u| u.trim_end_matches('/').to_string())
@@ -138,4 +150,19 @@ fn locate_web_dist() -> Option<PathBuf> {
         }
     }
     candidates.into_iter().find(|p| p.join("index.html").is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listen_address_is_one_ip_or_every_address() {
+        assert_eq!(listen_address(None).unwrap(), None);
+        assert_eq!(listen_address(Some(" ".into())).unwrap(), None);
+        assert_eq!(listen_address(Some("127.0.0.1".into())).unwrap(), Some(IpAddr::from([127, 0, 0, 1])));
+        assert_eq!(listen_address(Some("::1".into())).unwrap(), Some(IpAddr::from(std::net::Ipv6Addr::LOCALHOST)));
+        // A typo must not fall back to listening everywhere.
+        assert!(listen_address(Some("localhost".into())).is_err());
+    }
 }
