@@ -161,7 +161,7 @@ Layers: `routes → services / models → storage / crypto / util / config`.
 - **Folder listings are cached** (`files/cache.rs`): a revisited place shows
   its last listing at once while the fresh one loads; Back restores its scroll.
 - Host differences (sessions, links, Cloud Drive, edit in app) go through the
-  `Host` trait; platform differences (pickers, downloads) through `platform.rs`.
+  `Host` trait; platform differences (pickers, downloads) through `platform/`.
 - Everything must build for `wasm32-unknown-unknown` (`cargo xtask wasm`).
 - **`tests/apps/` clicks through the interface as both apps** (web and desktop)
   against an in-memory server, with no window. A feature, or a difference between

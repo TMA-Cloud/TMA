@@ -135,7 +135,7 @@ pub(super) fn paste_system_files(app: &mut App) {
         if paths.is_empty() {
             let contents = app.host.clipboard_contents();
             if !contents.is_empty() {
-                upload_files(app, contents.into());
+                upload_files(app, Picked { files: contents, ..Picked::default() });
             }
             return;
         }

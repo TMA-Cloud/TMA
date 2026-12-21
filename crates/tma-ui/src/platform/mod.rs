@@ -1,7 +1,14 @@
 //! What differs between the browser and the desktop: picking files, saving
 //! downloads, dropped files and opening links.
 
-use tma_client::{Source, UploadFile};
+#[cfg(not(target_arch = "wasm32"))]
+use tma_client::Source;
+use tma_client::UploadFile;
+
+#[cfg(any(test, target_arch = "wasm32"))]
+mod browser;
+#[cfg(target_arch = "wasm32")]
+use browser::{browser_folder, browser_reason, read_in_browser};
 
 /// Files one upload takes, and how many levels of subfolders.
 #[cfg(not(target_arch = "wasm32"))]
@@ -17,12 +24,6 @@ pub struct Picked {
     pub left_out: Vec<(String, String)>,
 }
 
-impl From<Vec<UploadFile>> for Picked {
-    fn from(files: Vec<UploadFile>) -> Self {
-        Self { files, left_out: Vec::new() }
-    }
-}
-
 /// Files chosen in the system picker.
 pub async fn pick_files() -> Picked {
     let Some(handles) = rfd::AsyncFileDialog::new().set_title("Upload files").pick_files().await else {
@@ -35,19 +36,13 @@ pub async fn pick_files() -> Picked {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let mut out = Vec::with_capacity(handles.len());
+        let mut picked = Picked::default();
         for handle in handles {
-            let name = handle.file_name();
-            let bytes = handle.read().await;
-            out.push(UploadFile {
-                name,
-                size: bytes.len() as u64,
-                source: Source::Bytes(bytes.into()),
-                modified_ms: None,
-                relative_dir: None,
-            });
+            // Not `handle.read()`: that waits forever for a file the browser cannot read.
+            let bytes = read_in_browser(handle.inner()).await;
+            picked.read(handle.file_name(), None, None, bytes);
         }
-        out.into()
+        picked
     }
 }
 
@@ -61,52 +56,7 @@ pub async fn pick_folder() -> Picked {
         uploads_from_paths(&[handle.path().to_path_buf()])
     }
     #[cfg(target_arch = "wasm32")]
-    browser_folder().await.into()
-}
-
-/// A folder input (`webkitdirectory`), as the web app used: each file comes with its
-/// path inside the folder. A cancelled picker resolves empty.
-#[cfg(target_arch = "wasm32")]
-async fn browser_folder() -> Vec<UploadFile> {
-    use wasm_bindgen::JsCast;
-    use wasm_bindgen::closure::Closure;
-    let Some(document) = web_sys::window().and_then(|w| w.document()) else { return Vec::new() };
-    let Ok(input) = document.create_element("input").map(|e| e.unchecked_into::<web_sys::HtmlInputElement>()) else {
-        return Vec::new();
-    };
-    input.set_type("file");
-    let _ = input.set_attribute("webkitdirectory", "");
-    let _ = input.set_attribute("multiple", "");
-    let picked = js_sys::Promise::new(&mut |resolve, _| {
-        let done = Closure::<dyn FnMut()>::once_into_js(move || {
-            let _ = resolve.call0(&wasm_bindgen::JsValue::NULL);
-        });
-        let target: &web_sys::EventTarget = input.as_ref();
-        let _ = target.add_event_listener_with_callback("change", done.unchecked_ref());
-        let _ = target.add_event_listener_with_callback("cancel", done.unchecked_ref());
-    });
-    input.click();
-    let _ = wasm_bindgen_futures::JsFuture::from(picked).await;
-    let Some(files) = input.files() else { return Vec::new() };
-    let mut out = Vec::new();
-    for index in 0..files.length() {
-        let Some(file) = files.get(index) else { continue };
-        let path = js_sys::Reflect::get(&file, &"webkitRelativePath".into())
-            .ok()
-            .and_then(|v| v.as_string())
-            .unwrap_or_else(|| file.name());
-        let Ok(buffer) = wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await else { continue };
-        let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
-        let relative_dir = path.rsplit_once('/').map(|(dir, _)| dir.to_string()).filter(|d| !d.is_empty());
-        out.push(UploadFile {
-            name: file.name(),
-            size: bytes.len() as u64,
-            source: Source::Bytes(bytes.into()),
-            modified_ms: Some(file.last_modified() as i64),
-            relative_dir,
-        });
-    }
-    out
+    browser_folder().await
 }
 
 /// Reads chosen folders without following links, noting everything it leaves out.
@@ -210,7 +160,7 @@ pub async fn dropped(files: Vec<egui::DroppedFileHandle>) -> Picked {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let mut out = Vec::new();
+        let mut picked = Picked::default();
         for file in files {
             let name = file
                 .path()
@@ -218,18 +168,14 @@ pub async fn dropped(files: Vec<egui::DroppedFileHandle>) -> Picked {
                 .map(|n| n.to_string_lossy().to_string())
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| "Untitled".into());
-            match file.bytes_async().await {
-                Ok(bytes) => out.push(UploadFile {
-                    name,
-                    size: bytes.len() as u64,
-                    source: Source::Bytes(bytes.into()),
-                    modified_ms: None,
-                    relative_dir: None,
-                }),
-                Err(err) => log::warn!("Cannot read dropped file {name}: {err}"),
-            }
+            picked.read(
+                name,
+                None,
+                None,
+                file.bytes_async().await.map_err(|err| browser_reason(&err.to_string()).to_string()),
+            );
         }
-        out.into()
+        picked
     }
 }
 
