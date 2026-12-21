@@ -77,9 +77,9 @@ pub fn show(main: &mut Main, ui: &mut Ui, tasks: &Tasks, host: &mut dyn Host) {
 fn banner(ui: &mut Ui, version: &str) {
     let t = widgets::tokens(ui);
     let card = Frame::new()
-        .fill(theme::mix(t.surface, t.accent, 0.10))
-        .stroke(Stroke::new(1.0, theme::mix(t.separator, t.accent, 0.30)))
-        .corner_radius(CornerRadius::same(16))
+        .fill(theme::mix(t.surface, t.accent_text, 0.10))
+        .stroke(Stroke::new(1.0, theme::mix(t.separator, t.accent_text, 0.30)))
+        .corner_radius(CornerRadius::same(crate::theme::RADIUS_LG))
         .inner_margin(Margin::same(24));
     card.show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -89,7 +89,7 @@ fn banner(ui: &mut Ui, version: &str) {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 ui.add_space(2.0);
-                ui.label(RichText::new("TMA Cloud").size(26.0).semibold().color(t.label));
+                ui.label(RichText::new("TMA Cloud").size(24.0).semibold().color(t.label));
                 ui.label(
                     RichText::new("Open-source cloud storage you host yourself").size(14.0).color(t.label_secondary),
                 );

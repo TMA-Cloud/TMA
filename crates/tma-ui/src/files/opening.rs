@@ -94,7 +94,8 @@ pub fn look(ctx: &Context, id: &str) -> Option<Look> {
     match look_at(at, start, end) {
         Some(look) => {
             ctx.request_repaint();
-            Some(look)
+            let scale = if crate::widgets::still(ctx) { 1.0 } else { look.scale };
+            Some(Look { scale, ..look })
         }
         None => {
             ctx.data_mut(|d| d.get_temp_mut_or_default::<Starts>(key()).remove(id));
@@ -127,7 +128,7 @@ pub fn paint(painter: &Painter, item: Rect, radius: u8, icon: Rect, look: Option
             center + egui::vec2(a.cos(), a.sin()) * r
         })
         .collect();
-    let color = theme::mix(Color32::TRANSPARENT, t.accent, look.busy);
+    let color = theme::mix(Color32::TRANSPARENT, t.accent_text, look.busy);
     painter.add(egui::Shape::line(points, Stroke::new(2.0, color)));
 }
 

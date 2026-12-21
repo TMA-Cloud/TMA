@@ -73,7 +73,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let Some(mut dialog) = main.settings.dialog.take() else { return };
     let mut keep = true;
     let tasks = &app.tasks;
-    let width = dialog.width().min(ctx.content_rect().width() - 60.0).max(280.0);
+    let width = widgets::dialog_width(ctx, dialog.width());
     let response = widgets::modal(ctx, "settings-dialog").show(ctx, |ui| {
         ui.set_min_width(width);
         ui.set_max_width(width);
@@ -163,7 +163,7 @@ fn password(ui: &mut egui::Ui, main: &mut Main, tasks: &Tasks, form: &mut Passwo
                 );
             }
         }
-        if ui.add_enabled(!busy, egui::Button::new("Cancel")).clicked() {
+        if ui.add_enabled(!busy, widgets::Button::secondary("Cancel")).clicked() {
             *keep = false;
         }
     });
@@ -217,7 +217,8 @@ fn sessions(ui: &mut egui::Ui, main: &mut Main, tasks: &Tasks, keep: &mut bool) 
                     });
                     if !s.is_current {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                            let button = egui::Button::new(RichText::new("Sign out").color(t.destructive_text));
+                            let button =
+                                widgets::Button::secondary(RichText::new("Sign out").color(t.destructive_text));
                             if ui.add_enabled(!revoking, button).clicked() {
                                 let id = s.id.clone();
                                 save(
@@ -246,7 +247,7 @@ fn sessions(ui: &mut egui::Ui, main: &mut Main, tasks: &Tasks, keep: &mut bool) 
             *keep = false;
         }
         let others = list.iter().any(|s| !s.is_current);
-        if ui.add_enabled(others && !revoking, egui::Button::new("Sign out all other devices")).clicked() {
+        if ui.add_enabled(others && !revoking, widgets::Button::secondary("Sign out all other devices")).clicked() {
             sign_out_others(tasks, main, "session", false);
         }
     });

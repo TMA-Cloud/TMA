@@ -9,6 +9,15 @@ pub mod ph;
 
 use crate::theme::Tokens;
 
+/// An icon with its drawing, not its line of text, centred on `at`: the font's
+/// line box is uneven, which left icons a little up and left in their buttons. Returns its square.
+pub fn glyph(painter: &Painter, at: Pos2, icon: &str, size: f32, color: Color32) -> Rect {
+    let galley = painter.layout_no_wrap(icon.to_string(), FontId::proportional(size), color);
+    let drawn = galley.mesh_bounds;
+    painter.galley(at - drawn.center().to_vec2(), galley, color);
+    Rect::from_center_size(at, Vec2::splat(size))
+}
+
 /// Points of a rounded rectangle corner arc, for building polygons.
 fn arc(out: &mut Vec<Pos2>, center: Pos2, radius: f32, from_deg: f32, to_deg: f32) {
     const STEPS: usize = 5;
@@ -102,7 +111,7 @@ pub fn file(painter: &Painter, rect: Rect, t: &Tokens, name: &str, mime: Option<
         let size = if label.len() > 3 { 5.6 } else { 6.6 } * s;
         painter.text(center, Align2::CENTER_CENTER, label, FontId::proportional(size.max(5.0)), t.on_accent);
     } else if let Some(symbol) = kind_symbol(kind) {
-        painter.text(center, Align2::CENTER_CENTER, symbol, FontId::proportional((12.0 * s).max(6.0)), t.on_accent);
+        glyph(painter, center, symbol, (12.0 * s).max(6.0), t.on_accent);
     }
 }
 
@@ -129,13 +138,7 @@ pub fn item_icon(
 /// The app mark: a cloud in the accent colour.
 pub fn logo(painter: &Painter, rect: Rect, t: &Tokens) {
     painter.rect_filled(rect, rect.width() * 0.26, t.accent);
-    painter.text(
-        rect.center() + Vec2::new(0.0, 0.5),
-        Align2::CENTER_CENTER,
-        ph::HARD_DRIVE,
-        FontId::proportional(rect.width() * 0.56),
-        t.on_accent,
-    );
+    glyph(painter, rect.center() + Vec2::new(0.0, 0.5), ph::HARD_DRIVE, rect.width() * 0.56, t.on_accent);
 }
 
 /// A small filled circle with initials, for the user menu.

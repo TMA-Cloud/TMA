@@ -24,6 +24,17 @@ pub struct Picked {
     pub left_out: Vec<(String, String)>,
 }
 
+/// Whether the browser asks pages to keep movement down.
+pub fn prefers_less_motion() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let query = web_sys::window().and_then(|w| w.match_media("(prefers-reduced-motion: reduce)").ok().flatten());
+        query.is_some_and(|q| q.matches())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    false
+}
+
 /// Files chosen in the system picker.
 pub async fn pick_files() -> Picked {
     let Some(handles) = rfd::AsyncFileDialog::new().set_title("Upload files").pick_files().await else {

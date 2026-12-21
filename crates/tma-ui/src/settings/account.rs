@@ -41,7 +41,7 @@ fn identity_card(ui: &mut egui::Ui, main: &Main) {
     Frame::new()
         .fill(t.surface_raised)
         .stroke(Stroke::new(1.0, t.separator))
-        .corner_radius(CornerRadius::same(18))
+        .corner_radius(CornerRadius::same(crate::theme::RADIUS_LG))
         .inner_margin(Margin::symmetric(18, 16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());

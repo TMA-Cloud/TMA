@@ -1,14 +1,18 @@
 //! Small styled controls used across screens: buttons, cards, fields, the
 //! switch, badges and empty states.
 
-use egui::{Color32, CornerRadius, Frame, Margin, Response, RichText, Sense, Stroke, Ui, Vec2, WidgetText};
+use egui::{Color32, CornerRadius, Frame, Margin, Response, RichText, Sense, Stroke, Ui, Vec2};
 
 use crate::icons::ph;
 use crate::theme::Weight;
-use crate::theme::{RADIUS_LG, Tokens};
+use crate::theme::{RADIUS_MD, RADIUS_XL, Tokens};
 
+mod button;
+mod feel;
 mod rows;
 
+pub use button::*;
+pub use feel::*;
 pub use rows::*;
 
 pub fn tokens(ui: &Ui) -> Tokens {
@@ -36,14 +40,10 @@ pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     Frame::new()
         .fill(t.surface_raised)
         .stroke(Stroke::new(1.0, t.separator))
-        .corner_radius(CornerRadius::same(RADIUS_LG))
+        .corner_radius(CornerRadius::same(RADIUS_MD))
         .inner_margin(Margin::same(16))
         .show(ui, add)
         .inner
-}
-
-fn sized(button: egui::Button<'_>) -> egui::Button<'_> {
-    button.corner_radius(CornerRadius::same(16)).min_size(Vec2::new(0.0, 32.0))
 }
 
 /// A dialog's title row with a round close button, above a hairline; true when closed.
@@ -59,24 +59,14 @@ pub fn dialog_header_with(ui: &mut Ui, title: &str, subtitle: &str) -> bool {
         ui.vertical(|ui| {
             ui.set_max_width(ui.available_width() - 34.0);
             ui.spacing_mut().item_spacing.y = 2.0;
-            let title = RichText::new(title).size(17.0).family(crate::theme::bold()).color(t.label);
+            let title = RichText::new(title).size(18.0).family(crate::theme::bold()).color(t.label);
             ui.add(egui::Label::new(title).truncate());
             if !subtitle.is_empty() {
                 ui.add(egui::Label::new(RichText::new(subtitle).size(12.0).color(t.label_tertiary)).truncate());
             }
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let (rect, response) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
-            let fill = if response.hovered() { t.fill_secondary } else { t.fill_tertiary };
-            ui.painter().circle_filled(rect.center(), 13.0, fill);
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                ph::X,
-                egui::FontId::proportional(12.0),
-                t.label_secondary,
-            );
-            close = response.on_hover_text("Close").clicked();
+            close = ui.add(IconButton::new(ph::X, "Close").round()).clicked();
         });
     });
     ui.add_space(6.0);
@@ -95,52 +85,12 @@ pub fn dialog_footer<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     ui.allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center), add).inner
 }
 
-pub fn primary(ui: &mut Ui, text: impl Into<String>) -> Response {
-    let t = tokens(ui);
-    ui.add(sized(egui::Button::new(RichText::new(text.into()).color(t.on_accent).semibold()).fill(t.accent)))
-}
-
-pub fn primary_enabled(ui: &mut Ui, enabled: bool, text: impl Into<String>) -> Response {
-    let t = tokens(ui);
-    ui.add_enabled(
-        enabled,
-        sized(egui::Button::new(RichText::new(text.into()).color(t.on_accent).semibold()).fill(t.accent)),
-    )
-}
-
-pub fn secondary(ui: &mut Ui, text: impl Into<WidgetText>) -> Response {
-    let t = tokens(ui);
-    if ui.data(|d| d.get_temp::<bool>(egui::Id::unique(ROW_ACTIONS)).unwrap_or(false)) {
-        // Neutral, so the accent is left for the one action a page leads with.
-        return ui.add(
-            egui::Button::new(text)
-                .fill(t.fill_quaternary)
-                .stroke(Stroke::new(1.0, t.separator_strong))
-                .corner_radius(CornerRadius::same(15))
-                .min_size(Vec2::new(0.0, 30.0)),
-        );
-    }
-    ui.add(sized(egui::Button::new(text).fill(t.fill_quaternary).stroke(Stroke::new(1.0, t.separator))))
-}
-
-/// Set while a setting row draws its control, so buttons there take the quieter row style.
-pub(super) const ROW_ACTIONS: &str = "tma-row-actions";
-
-pub fn danger(ui: &mut Ui, text: impl Into<String>) -> Response {
-    let t = tokens(ui);
-    ui.add(sized(egui::Button::new(RichText::new(text.into()).color(t.on_accent).semibold()).fill(t.destructive)))
-}
-
-pub fn ghost(ui: &mut Ui, text: impl Into<WidgetText>) -> Response {
-    ui.add(sized(egui::Button::new(text).frame(false)))
-}
-
-/// A square icon button with a tooltip.
 /// The header's rounded search box. Returns its response, and the query when Enter is pressed.
 pub fn search_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32, t: &Tokens) -> (Response, Option<String>) {
     let frame = egui::Frame::new()
         .fill(t.fill_quaternary)
-        .corner_radius(CornerRadius::same(18))
+        .corner_radius(CornerRadius::same(crate::theme::RADIUS_FULL))
+        .stroke(Stroke::new(1.0, t.field_border))
         .inner_margin(Margin::symmetric(14, 8));
     let r = ui.add(egui::TextEdit::singleline(text).hint_text(hint).desired_width(width).frame(frame));
     let entered = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !text.trim().is_empty();
@@ -148,23 +98,14 @@ pub fn search_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32, t: &
     (r, query)
 }
 
-pub fn icon_button(ui: &mut Ui, icon: &str, tip: &str) -> Response {
-    let t = tokens(ui);
-    ui.add(
-        egui::Button::new(RichText::new(icon).size(16.0).color(t.label_secondary))
-            .frame(false)
-            .min_size(Vec2::splat(28.0)),
-    )
-    .on_hover_text(tip)
-}
-
 /// A switch with a stable id, for lists whose rows can appear while loading:
 /// an id from widget order could hand a click to the switch that was there before.
-pub fn toggle_with_id(ui: &mut Ui, id: egui::Id, on: &mut bool) -> Response {
+pub fn toggle_with_id(ui: &mut Ui, id: egui::Id, name: &str, on: &mut bool) -> Response {
     let t = tokens(ui);
-    let size = Vec2::new(36.0, 21.0);
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let mut response = ui.interact(rect, id, Sense::click());
+    // The track is 21 high in a taller target, so it is easy to hit.
+    let (target, _) = ui.allocate_exact_size(Vec2::new(36.0, 28.0), Sense::hover());
+    let rect = target.shrink2(Vec2::new(0.0, 3.5));
+    let mut response = ui.interact(target, id, Sense::click());
     if response.clicked() {
         *on = !*on;
         response.mark_changed();
@@ -172,11 +113,15 @@ pub fn toggle_with_id(ui: &mut Ui, id: egui::Id, on: &mut bool) -> Response {
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, ui.is_enabled(), *on, name));
     if ui.is_rect_visible(rect) {
-        let how_on = ease(ui, response.id, *on, SNAP);
-        let hover = ease(ui, response.id.with("hover"), response.hovered(), SNAP);
-        let fill = crate::theme::mix(t.toggle_off, t.positive, how_on);
-        ui.painter().rect_filled(rect, rect.height() / 2.0, fill);
+        let how_on = glide(ui, response.id, *on, SNAP);
+        let Feel { hover, press } = feel(ui, &response);
+        let fill = crate::theme::mix(t.toggle_off, t.positive_fill, how_on);
+        ui.painter().rect_filled(rect, rect.height() / 2.0, crate::theme::deepen(fill, press * 0.2));
+        if response.has_focus() {
+            ring(ui, rect, CornerRadius::same(crate::theme::RADIUS_FULL), true);
+        }
         // The knob swells a little under the pointer, so the switch reads as something to press.
         let radius = rect.height() / 2.0 - 2.0 + hover * 0.75;
         let x = egui::lerp((rect.left() + radius + 2.0)..=(rect.right() - radius - 2.0), how_on);
@@ -186,22 +131,12 @@ pub fn toggle_with_id(ui: &mut Ui, id: egui::Id, on: &mut bool) -> Response {
     response
 }
 
-/// How long the interface takes to answer a hover, a toggle or an expanding card:
-/// quick enough to feel immediate, long enough to see what moved.
-pub const SNAP: f32 = 0.14;
-
-/// `value` eased from 0 to 1 over `time` seconds with a cubic ease-out, which
-/// starts fast and settles, so motion feels snappy rather than slow.
-pub fn ease(ui: &Ui, id: egui::Id, value: bool, time: f32) -> f32 {
-    ui.ctx().animate_bool_with_time_and_easing(id, value, time, egui::emath::easing::cubic_out)
-}
-
 /// Add a text field with a hairline border, so it reads as a field on any surface.
 pub fn bordered_field(ui: &mut Ui, edit: egui::TextEdit<'_>) -> Response {
     let t = tokens(ui);
     ui.scope(|ui| {
         let widgets = &mut ui.visuals_mut().widgets;
-        widgets.inactive.bg_stroke = Stroke::new(1.0, t.separator_strong);
+        widgets.inactive.bg_stroke = Stroke::new(1.0, t.field_border);
         widgets.hovered.bg_stroke = Stroke::new(1.0, t.label_tertiary);
         ui.add(edit.background_color(t.surface_raised))
     })
@@ -279,7 +214,7 @@ pub fn empty_state(ui: &mut Ui, icon: &str, title: &str, body: &str) {
     let t = tokens(ui);
     ui.vertical_centered(|ui| {
         ui.add_space(48.0);
-        ui.label(RichText::new(icon).size(42.0).color(t.label_quaternary));
+        ui.label(RichText::new(icon).size(40.0).color(t.label_tertiary));
         ui.add_space(8.0);
         ui.label(RichText::new(title).size(16.0).semibold());
         ui.label(RichText::new(body).color(t.label_secondary));
@@ -317,6 +252,14 @@ pub fn busy_bar(ui: &mut Ui, width: f32) {
     ui.ctx().request_repaint();
 }
 
+/// The bar of tabs along the bottom of a phone's screen.
+pub const TAB_BAR: f32 = 60.0;
+
+/// `width`, or what a phone has room for beside a dialog's own margins.
+pub fn dialog_width(ctx: &egui::Context, width: f32) -> f32 {
+    width.min(ctx.content_rect().width() - 60.0)
+}
+
 /// A dialog over a dimmed backdrop, in the app's surface style.
 pub fn modal(ctx: &egui::Context, id: &str) -> egui::Modal {
     let t = tokens_ctx(ctx);
@@ -324,7 +267,7 @@ pub fn modal(ctx: &egui::Context, id: &str) -> egui::Modal {
         Frame::new()
             .fill(t.surface)
             .stroke(Stroke::new(1.0, t.separator))
-            .corner_radius(CornerRadius::same(24))
+            .corner_radius(CornerRadius::same(RADIUS_XL))
             .inner_margin(Margin::same(22))
             .shadow(egui::epaint::Shadow {
                 offset: [0, 12],

@@ -66,13 +66,13 @@ fn entry(ui: &mut egui::Ui, checked: bool, title: &str, details: &[String], size
     let r = egui::Frame::new()
         .stroke(egui::Stroke::new(1.0, stroke))
         .fill(if checked { t.destructive.gamma_multiply(0.08) } else { egui::Color32::TRANSPARENT })
-        .corner_radius(12)
+        .corner_radius(crate::theme::RADIUS_MD)
         .inner_margin(egui::Margin::symmetric(12, 9))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_top(|ui| {
                 let mut on = checked;
-                toggled |= ui.checkbox(&mut on, "").changed();
+                toggled |= widgets::check(ui, &mut on, title).changed();
                 ui.vertical(|ui| {
                     ui.set_max_width(ui.available_width() - 80.0);
                     ui.horizontal_wrapped(|ui| {
@@ -179,14 +179,14 @@ fn controls(ui: &mut egui::Ui, main: &mut Main, tasks: &Tasks, state: &mut Orpha
         let current = GRACE.iter().find(|g| g.0 == state.grace).map_or("24 hours", |g| g.1);
         let mut grace = state.grace;
         ui.add_enabled_ui(!busy, |ui| {
-            egui::ComboBox::from_id_salt("orphan-grace").selected_text(current).show_ui(ui, |ui| {
+            widgets::dropdown(ui, "orphan-grace", "Ignore anything newer than", current, 100.0, |ui| {
                 for (minutes, label) in GRACE {
-                    ui.selectable_value(&mut grace, minutes, label);
+                    widgets::pick(ui, &mut grace, minutes, label);
                 }
             });
         });
         let rescan = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_enabled(!busy, egui::Button::new(if scanning { "Scanning…" } else { "Rescan" })).clicked()
+            ui.add_enabled(!busy, widgets::Button::secondary(if scanning { "Scanning…" } else { "Rescan" })).clicked()
         });
         if grace != state.grace || rescan.inner {
             state.grace = grace;
@@ -203,7 +203,7 @@ fn tabs(ui: &mut egui::Ui, state: &mut OrphanState, report: Option<&OrphanReport
             (Tab::Database, ph::DATABASE, "Record, no file", report.map_or(0, |r| r.database_orphans.count)),
         ];
         for (tab, icon, label, count) in tabs {
-            if ui.selectable_label(state.tab == tab, format!("{icon}  {label}  ({count})")).clicked() {
+            if ui.add(widgets::Button::choice(format!("{icon}  {label}  ({count})"), state.tab == tab)).clicked() {
                 state.tab = tab;
                 state.confirming = false;
             }
@@ -235,12 +235,11 @@ fn selection_bar(
         if ui
             .add_enabled(
                 !deleting,
-                egui::Button::new(if all {
+                widgets::Button::quiet(if all {
                     "Clear selection".to_string()
                 } else {
                     format!("Select all {shown} shown")
-                })
-                .frame(false),
+                }),
             )
             .clicked()
         {
@@ -365,9 +364,9 @@ fn footer(
                 None => format!("{}  Delete {selected} selected", ph::TRASH),
             };
             let button = if state.confirming {
-                egui::Button::new(RichText::new(label).color(t.on_accent).semibold()).fill(t.destructive)
+                widgets::Button::danger(ui, label)
             } else {
-                egui::Button::new(RichText::new(label).color(t.destructive_text))
+                widgets::Button::secondary(RichText::new(label).color(t.destructive_text))
             };
             if ui.add_enabled(selected > 0 && !busy, button).clicked() {
                 if state.confirming {

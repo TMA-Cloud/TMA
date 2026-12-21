@@ -1,7 +1,7 @@
 //! The share dialog: choosing how long a link lasts, then the link itself,
 //! how long it has left, and copying it.
 
-use egui::{Align2, Color32, RichText, Vec2};
+use egui::{Align2, RichText, Vec2};
 use tma_core::api::FileItem;
 
 use super::{Outcome, Share};
@@ -66,7 +66,7 @@ pub(super) fn share_body(ui: &mut egui::Ui, share: &mut Share, outcome: &mut Opt
     let size = Vec2::new(ui.available_width(), 32.0);
     ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
         let stop = RichText::new(format!("{}  Stop sharing", ph::LINK_BREAK)).color(t.destructive_text);
-        if ui.add_enabled(!share.busy, egui::Button::new(stop).frame(false)).clicked() {
+        if ui.add_enabled(!share.busy, widgets::Button::quiet(stop)).clicked() {
             share.busy = true;
             *outcome = Some(Outcome::ShareSet(ids.clone(), false, "never"));
         }
@@ -115,7 +115,7 @@ fn link_row(ui: &mut egui::Ui, id: &str, link: &str) -> bool {
     egui::Frame::new()
         .fill(t.fill_quaternary)
         .stroke(egui::Stroke::new(1.0, t.separator_strong))
-        .corner_radius(egui::CornerRadius::same(12))
+        .corner_radius(egui::CornerRadius::same(crate::theme::RADIUS_FULL))
         .inner_margin(egui::Margin { left: 12, right: 4, top: 4, bottom: 4 })
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -127,10 +127,8 @@ fn link_row(ui: &mut egui::Ui, id: &str, link: &str) -> bool {
                     ui.add(egui::Label::new(RichText::new(link).size(13.0).color(t.label)).truncate().selectable(true));
                 });
                 let (icon, label) = if copied { (ph::CHECK, "Copied") } else { (ph::COPY, "Copy") };
-                let text = RichText::new(format!("{icon}  {label}")).color(t.on_accent).semibold();
-                let fill = crate::theme::mix(t.accent, t.positive, shown);
-                let button =
-                    egui::Button::new(text).fill(fill).corner_radius(egui::CornerRadius::same(9)).min_size(BUTTON);
+                let fill = crate::theme::mix(t.accent, t.positive_fill, shown);
+                let button = widgets::Button::filled(format!("{icon}  {label}"), Some(fill)).min_width(BUTTON.x);
                 if ui.add(button).on_hover_text("Copy link").clicked() {
                     ui.ctx().copy_text(link.to_string());
                     ui.data_mut(|d| d.insert_temp(key, now));
@@ -143,33 +141,19 @@ fn link_row(ui: &mut egui::Ui, id: &str, link: &str) -> bool {
 
 /// How long Copy says "Copied".
 const COPIED_FOR: f64 = 1.6;
-const BUTTON: Vec2 = Vec2::new(92.0, 30.0);
+const BUTTON: Vec2 = Vec2::new(96.0, widgets::HEIGHT);
 
 /// One link-expiry choice, a bordered pill; the chosen one is tinted.
 fn expiry_option(ui: &mut egui::Ui, chosen: bool, label: &str) -> bool {
     let t = widgets::tokens(ui);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), egui::Sense::click());
-    let (fill, stroke, color) = if chosen {
-        (t.accent_fill, t.accent, t.accent)
-    } else if response.hovered() {
-        (t.fill_quaternary, t.separator_strong, t.label)
-    } else {
-        (Color32::TRANSPARENT, t.separator_strong, t.label)
-    };
-    ui.painter().rect(
-        rect,
-        egui::CornerRadius::same(18),
-        fill,
-        egui::Stroke::new(1.0, stroke),
-        egui::StrokeKind::Inside,
-    );
-    ui.painter().text(
-        rect.left_center() + Vec2::new(20.0, 0.0),
-        Align2::CENTER_CENTER,
-        ph::CLOCK,
-        egui::FontId::proportional(14.0),
-        color,
-    );
+    let radius = rect.height() / 2.0;
+    widgets::surface(ui, &response, rect, radius, label, widgets::Skin::choice(&t, chosen));
+    let (stroke, color) = if chosen { (t.accent_text, t.accent_text) } else { (t.separator_strong, t.label) };
+    if !response.has_focus() {
+        ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+    }
+    crate::icons::glyph(ui.painter(), rect.left_center() + Vec2::new(20.0, 0.0), ph::CLOCK, 14.0, color);
     ui.painter().text(
         rect.left_center() + Vec2::new(36.0, 0.0),
         Align2::LEFT_CENTER,

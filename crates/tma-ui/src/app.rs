@@ -24,6 +24,8 @@ pub struct Prefs {
     pub sidebar_hidden: bool,
     /// How large the app draws (Settings → Appearance).
     pub text_size: TextSize,
+    /// Keep movement down even when the system does not ask for it.
+    pub less_motion: bool,
 }
 
 impl Default for Prefs {
@@ -35,6 +37,7 @@ impl Default for Prefs {
             order: SortOrder::Asc,
             sidebar_hidden: false,
             text_size: TextSize::Default,
+            less_motion: false,
         }
     }
 }
@@ -312,6 +315,15 @@ impl App {
         }
     }
 
+    /// Follow the Reduce motion setting and the system's own, which may change while the app runs.
+    fn settle_motion(&self, ctx: &egui::Context) {
+        let still = self.prefs.less_motion || self.host.prefers_less_motion();
+        if still != widgets::still(ctx) {
+            widgets::store_still(ctx, still);
+            ctx.all_styles_mut(|style| theme::apply_motion(style, still));
+        }
+    }
+
     /// One frame: apply finished work, then draw the current screen into the root `ui`.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = &ui.ctx().clone();
@@ -319,6 +331,8 @@ impl App {
         let tokens = Tokens::for_choice(self.prefs.theme, system_dark);
         if tokens.dark != self.t.dark || ctx.cumulative_frame_nr() == 0 {
             theme::apply(ctx, &tokens);
+            let still = widgets::still(ctx);
+            ctx.all_styles_mut(|style| theme::apply_motion(style, still));
             crate::platform::use_app_cursors(tokens.dark);
         }
         // The Text size setting is the one zoom; egui's Ctrl +/- would only undo it.
@@ -329,6 +343,7 @@ impl App {
         }
         self.t = tokens;
         widgets::store_tokens(ctx, tokens);
+        self.settle_motion(ctx);
         for apply in self.tasks.drain() {
             apply(self);
         }

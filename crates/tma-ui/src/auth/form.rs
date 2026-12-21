@@ -1,7 +1,7 @@
 //! The parts of the sign-in card: labelled fields, the password eye, the
 //! requirement hint, the error banner and the full-width button.
 
-use egui::{Align2, Color32, FontId, RichText, Sense, Stroke, Ui, Vec2};
+use egui::{Align2, FontId, RichText, Sense, Stroke, Ui, Vec2};
 
 use crate::icons::ph;
 use crate::login_form::{self, Field, Kind};
@@ -10,7 +10,7 @@ use crate::widgets;
 
 /// Fields and the button are this tall: a comfortable touch target.
 pub(super) const HEIGHT: f32 = 44.0;
-const RADIUS: u8 = 10;
+const RADIUS: u8 = theme::RADIUS_SM;
 /// The new-password rule the server enforces.
 pub(super) const MIN_PASSWORD: usize = 8;
 
@@ -29,15 +29,11 @@ fn eye(ui: &mut Ui, field: egui::Rect, kind: Kind) -> bool {
     let on = shown(ui, kind);
     let rect = egui::Rect::from_center_size(field.right_center() - egui::vec2(22.0, 0.0), Vec2::splat(30.0));
     let toggle = ui.interact(rect, shown_id(kind).with("toggle"), Sense::click());
-    let color = if toggle.hovered() { t.label } else { t.label_tertiary };
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        if on { ph::EYE_SLASH } else { ph::EYE },
-        FontId::proportional(17.0),
-        color,
-    );
-    let toggle = toggle.on_hover_text(if on { "Hide password" } else { "Show password" });
+    let tip = if on { "Hide password" } else { "Show password" };
+    let feel = widgets::surface(ui, &toggle, rect, theme::RADIUS_SM, tip, widgets::Skin::plain(&t));
+    let color = theme::mix(t.label_tertiary, t.label, feel.hover);
+    crate::icons::glyph(ui.painter(), rect.center(), if on { ph::EYE_SLASH } else { ph::EYE }, 18.0, color);
+    let toggle = toggle.on_hover_text(tip);
     if toggle.clicked() {
         ui.data_mut(|d| d.insert_temp(shown_id(kind), !on));
     }
@@ -82,7 +78,7 @@ pub(super) fn entry(ui: &mut Ui, value: &mut String, kind: Kind, placeholder: &s
 /// The drawn field: a filled box with a hairline, ringed in the accent when focused.
 fn frame(ui: &Ui, rect: egui::Rect, focused: bool) {
     let t = widgets::tokens(ui);
-    let (width, color) = if focused { (1.5, t.accent) } else { (1.0, t.separator_strong) };
+    let (width, color) = if focused { (2.0, t.accent_text) } else { (1.0, t.field_border) };
     ui.painter().rect(rect, RADIUS, t.fill_quaternary, Stroke::new(width, color), egui::StrokeKind::Inside);
 }
 
@@ -137,7 +133,7 @@ pub(super) fn error_banner(ui: &mut Ui, text: &str) {
             ui.set_width(ui.available_width());
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label(RichText::new(ph::WARNING_CIRCLE).size(15.0).color(t.destructive_text));
+                ui.label(RichText::new(ph::WARNING_CIRCLE).size(16.0).color(t.destructive_text));
                 ui.add(egui::Label::new(RichText::new(text).size(13.0).color(t.destructive_text)).wrap());
             });
         });
@@ -146,15 +142,14 @@ pub(super) fn error_banner(ui: &mut Ui, text: &str) {
 /// The full-width main button; while busy it spins and says what it is doing.
 pub(super) fn button(ui: &mut Ui, label: &str, busy: Option<&str>) -> bool {
     let t = widgets::tokens(ui);
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), HEIGHT), Sense::click());
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let hover = widgets::ease(ui, response.id.with("hover"), response.hovered() && busy.is_none(), widgets::SNAP);
-    let fill = theme::mix(t.accent, t.accent_hover, hover);
-    ui.painter().rect_filled(
-        rect,
-        RADIUS,
-        if busy.is_some() { theme::mix(t.accent, Color32::TRANSPARENT, 0.25) } else { fill },
-    );
+    // While busy there is nothing to press, so it does not answer.
+    let sense = if busy.is_some() { Sense::hover() } else { Sense::click() };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), HEIGHT), sense);
+    if busy.is_some() {
+        ui.painter().rect_filled(rect, RADIUS, t.accent);
+    } else {
+        widgets::surface(ui, &response, rect, RADIUS, label, widgets::Skin::filled(t.accent));
+    }
     let font = FontId::new(14.0, theme::semibold());
     match busy {
         Some(text) => {
@@ -183,13 +178,12 @@ pub(super) fn switch_link(ui: &mut Ui, text: &str, link: &str) -> bool {
         |ui: &Ui, s: &str, font: FontId| ui.painter().layout_no_wrap(s.to_string(), font, t.label).size().x;
     let width = galley_width(ui, text, FontId::proportional(13.0))
         + galley_width(ui, link, FontId::new(13.0, theme::semibold()))
-        + 4.0;
+        + 8.0;
     ui.horizontal(|ui| {
         ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = 8.0;
         ui.label(RichText::new(text).size(13.0).color(t.label_secondary));
-        let link = egui::Button::new(RichText::new(link).size(13.0).semibold().color(t.accent)).frame(false);
-        clicked = ui.add(link).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+        clicked = widgets::ghost(ui, RichText::new(link).size(13.0).semibold().color(t.accent_text)).clicked();
     });
     clicked
 }

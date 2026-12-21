@@ -198,20 +198,24 @@ pub(super) fn paint_item_fill(
     main: &Main,
     item: &FileItem,
     rect: Rect,
-    hovered: bool,
+    response: &egui::Response,
     radius: u8,
     t: &Tokens,
 ) {
+    // A button of its own over the row (a grab area, a badge) counts as the row.
+    let feel = crate::widgets::feel(ui, response);
+    response.widget_info(|| {
+        let selected = main.browser.selected.contains(&item.id);
+        egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, &item.name)
+    });
     let selected = main.browser.selected.contains(&item.id);
     let target = main.browser.drop_target.as_deref() == Some(item.id.as_str());
     let (fill, stroke) = if target {
-        (t.accent_fill_strong, Stroke::new(1.0, t.accent))
-    } else if selected {
-        (t.accent_fill, Stroke::new(1.0, t.accent.gamma_multiply(0.45)))
-    } else if hovered {
-        (t.fill_quaternary, Stroke::NONE)
+        (t.accent_fill_strong, Stroke::new(1.0, t.accent_text))
     } else {
-        return;
+        let skin = crate::widgets::Skin::choice(t, selected);
+        let fill = crate::theme::mix(crate::theme::mix(skin.rest, skin.hover, feel.hover), skin.press, feel.press);
+        (fill, if selected { Stroke::new(1.0, t.accent_text.gamma_multiply(0.45)) } else { Stroke::NONE })
     };
     ui.painter().rect(rect, CornerRadius::same(radius), fill, stroke, egui::StrokeKind::Inside);
 }
@@ -262,15 +266,15 @@ fn list(main: &mut Main, ui: &mut Ui, t: &Tokens, desktop: bool, actions: &mut V
             let (rect, _) = ui.allocate_exact_size(Vec2::new(width, ROW_HEIGHT), Sense::hover());
             let text_left = rect.min.x + 50.0;
             let label = name_label(main, &item);
-            let galley = ui.painter().layout_no_wrap(label, FontId::new(15.0, crate::theme::semibold()), t.label);
+            let galley = ui.painter().layout_no_wrap(label, FontId::new(14.0, crate::theme::semibold()), t.label);
             let name_width = galley.size().x;
             // The icon and name move the item; the rest of the row starts a selection band.
             let grab = Rect::from_min_max(rect.min, egui::pos2(text_left + name_width + 8.0, rect.max.y));
             let response = interact(main, ui, rect, grab, &item, desktop, actions);
-            paint_item_fill(ui, main, &item, rect, response.hovered(), 12, t);
+            paint_item_fill(ui, main, &item, rect, &response, crate::theme::RADIUS_MD, t);
             let opening = super::opening::look(ui.ctx(), &item.id);
             let icon_rect = Rect::from_center_size(rect.left_center() + Vec2::new(25.0, 0.0), Vec2::splat(29.0));
-            super::opening::paint(ui.painter(), rect, 12, icon_rect, opening, t);
+            super::opening::paint(ui.painter(), rect, crate::theme::RADIUS_MD, icon_rect, opening, t);
             let icon_rect = super::opening::icon_rect(icon_rect, opening);
             if item.is_folder() {
                 icons::folder(ui.painter(), icon_rect, t, false);
@@ -284,7 +288,7 @@ fn list(main: &mut Main, ui: &mut Ui, t: &Tokens, desktop: bool, actions: &mut V
             let mut x = text_left + name_width + 6.0;
             for (show, icon, color) in [
                 (item.starred, ph::fill::STAR, t.warning),
-                (super::is_shared(&item), ph::LINK, t.accent),
+                (super::is_shared(&item), ph::LINK, t.accent_text),
                 (super::editor(&item, &main.user.id).is_some(), ph::PENCIL_SIMPLE, t.warning),
             ] {
                 if show {

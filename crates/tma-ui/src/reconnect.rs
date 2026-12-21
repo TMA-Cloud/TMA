@@ -2,7 +2,7 @@
 //! or the network is not up yet after an update): keep the sign-in and retry,
 //! instead of asking for the password again.
 
-use egui::{Align2, FontId, RichText, Sense, Vec2};
+use egui::{RichText, Sense, Vec2};
 use tma_client::Client;
 
 use crate::app::{App, Screen};
@@ -36,13 +36,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             ui.add_space((ui.available_height() / 2.0 - 140.0).max(24.0));
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
             ui.painter().circle_filled(rect.center(), 32.0, t.fill_tertiary);
-            ui.painter().text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                ph::WIFI_SLASH,
-                FontId::proportional(30.0),
-                t.label_secondary,
-            );
+            crate::icons::glyph(ui.painter(), rect.center(), ph::WIFI_SLASH, 32.0, t.label_secondary);
             ui.add_space(10.0);
             ui.label(
                 RichText::new(format!("Can't reach {}", state.client.base_url())).size(18.0).strong().color(t.label),

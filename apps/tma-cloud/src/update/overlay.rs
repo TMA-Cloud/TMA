@@ -101,7 +101,7 @@ fn card(ctx: &egui::Context, status: &Status, t: &Tokens) {
     modal.show(ctx, |ui| {
         ui.set_width(CARD_WIDTH);
         ui.spacing_mut().item_spacing.y = 6.0;
-        ui.label(RichText::new("Updating TMA Cloud").size(22.0).semibold().color(t.label));
+        ui.label(RichText::new("Updating TMA Cloud").size(24.0).semibold().color(t.label));
         ui.label(RichText::new(format!("Version {}", status.version)).size(14.0).color(t.label_secondary));
         ui.add_space(14.0);
         let note = match &status.step {

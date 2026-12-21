@@ -27,6 +27,13 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgba_premultiplied(lerp(a.r(), b.r()), lerp(a.g(), b.g()), lerp(a.b(), b.b()), lerp(a.a(), b.a()))
 }
 
+/// `color` with some black in it, for the pressed and pointed-at states of a strong fill.
+pub fn deepen(color: Color32, amount: f32) -> Color32 {
+    let [r, g, b, a] = color.to_array();
+    let less = |c: u8| (f32::from(c) * (1.0 - amount.clamp(0.0, 1.0))).round() as u8;
+    Color32::from_rgba_premultiplied(less(r), less(g), less(b), a)
+}
+
 /// Which palette is showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
 pub enum ThemeChoice {
@@ -86,12 +93,18 @@ pub struct Tokens {
     pub label_quaternary: Color32,
     pub separator: Color32,
     pub separator_strong: Color32,
+    /// Round a text field: the only thing that shows where it is, so it must be seen.
+    pub field_border: Color32,
     pub accent: Color32,
-    pub accent_hover: Color32,
+    /// Text, icons and lines in the accent: `accent` itself is only dark enough for white text on it.
+    pub accent_text: Color32,
     pub accent_fill: Color32,
     pub accent_fill_strong: Color32,
-    pub positive: Color32,
+    /// Behind white: a switch that is on, Copied.
+    pub positive_fill: Color32,
+    /// Icons and bars; its text is `warning_text`.
     pub warning: Color32,
+    /// Behind white text; text in it is `destructive_text`.
     pub destructive: Color32,
     pub positive_text: Color32,
     pub warning_text: Color32,
@@ -127,15 +140,16 @@ impl Tokens {
             label_quaternary: rgba(43, 42, 38, 0.42),
             separator: rgba(43, 42, 38, 0.17),
             separator_strong: rgba(43, 42, 38, 0.3),
+            field_border: rgba(43, 42, 38, 0.52),
             accent: rgb(0x0866cc),
-            accent_hover: rgb(0x0059b8),
+            accent_text: rgb(0x0059b8),
             accent_fill: rgba(8, 102, 204, 0.1),
             accent_fill_strong: rgba(8, 102, 204, 0.16),
-            positive: rgb(0x34c759),
-            warning: rgb(0xff9f0a),
-            destructive: rgb(0xff3b30),
+            positive_fill: rgb(0x22803a),
+            warning: rgb(0xb86e00),
+            destructive: rgb(0xd70015),
             positive_text: rgb(0x1c6b30),
-            warning_text: rgb(0xa2540a),
+            warning_text: rgb(0x9a4e06),
             destructive_text: rgb(0xd70015),
             folder_back: rgb(0xe07c00),
             folder_front: rgb(0xff9f0a),
@@ -144,7 +158,7 @@ impl Tokens {
             on_accent: Color32::WHITE,
             on_media: Color32::WHITE,
             qr_background: Color32::WHITE,
-            toggle_off: rgb(0xd6d5cf),
+            toggle_off: rgb(0x8a8880),
         }
     }
 
@@ -160,17 +174,18 @@ impl Tokens {
             fill_secondary: rgba(140, 138, 128, 0.27),
             label: rgb(0xf5f4f1),
             label_secondary: rgba(240, 239, 233, 0.62),
-            label_tertiary: rgba(240, 239, 233, 0.54),
+            label_tertiary: rgba(240, 239, 233, 0.56),
             label_quaternary: rgba(240, 239, 233, 0.24),
             separator: rgba(132, 130, 120, 0.34),
             separator_strong: rgba(142, 140, 130, 0.52),
-            accent: rgb(0x0a84ff),
-            accent_hover: rgb(0x3d9bff),
+            field_border: rgba(240, 239, 233, 0.42),
+            accent: rgb(0x0a6fdb),
+            accent_text: rgb(0x6bb5ff),
             accent_fill: rgba(10, 132, 255, 0.16),
             accent_fill_strong: rgba(10, 132, 255, 0.26),
-            positive: rgb(0x30d158),
+            positive_fill: rgb(0x22803a),
             warning: rgb(0xffd60a),
-            destructive: rgb(0xff453a),
+            destructive: rgb(0xd12d24),
             positive_text: rgb(0x30d158),
             warning_text: rgb(0xffd60a),
             destructive_text: rgb(0xff6961),
@@ -181,7 +196,7 @@ impl Tokens {
             on_accent: Color32::WHITE,
             on_media: Color32::WHITE,
             qr_background: Color32::WHITE,
-            toggle_off: rgb(0x484742),
+            toggle_off: rgb(0x7d7b73),
         }
     }
 
@@ -199,28 +214,57 @@ impl Tokens {
         use tma_core::FileKind as K;
         rgb(match kind {
             K::Document => 0x3372e0,
-            K::Pdf => 0xe0383e,
-            K::Spreadsheet => 0x1f8f4e,
-            K::Presentation => 0xe25a1c,
+            K::Pdf => 0xd6343a,
+            K::Spreadsheet => 0x1c8648,
+            K::Presentation => 0xc44e16,
             K::Image => 0x9c53d7,
-            K::Design => 0xa67408,
-            K::Video => 0xd63a78,
-            K::Audio => 0x0e8a7e,
-            K::Archive => 0x907153,
+            K::Design => 0x9a6b05,
+            K::Video => 0xd13875,
+            K::Audio => 0x0b8175,
+            K::Archive => 0x8d6e51,
             K::Code => 0x6c68db,
             K::Database => 0x2b7e9e,
             K::Text => 0x78766f,
             K::Executable => 0x5f789a,
-            K::Font | K::Generic => 0x8a8880,
+            K::Font | K::Generic => 0x75736b,
         })
     }
 }
 
-pub const RADIUS_SM: u8 = 6;
-pub const RADIUS_LG: u8 = 14;
+/// Corners, smallest first; a shape with round ends uses half its height. What sits
+/// inside a rounded box takes the box's radius less the gap between them.
+pub const RADIUS_XS: u8 = 4;
+/// Round ends at any height: the painter caps a radius at half the shape.
+pub const RADIUS_FULL: u8 = u8::MAX;
+/// Icon buttons, rows and small panels.
+pub const RADIUS_SM: u8 = 8;
+/// Cards, menus and list items.
+pub const RADIUS_MD: u8 = 12;
+/// Large cards and windows.
+pub const RADIUS_LG: u8 = 16;
+/// Dialogs.
+pub const RADIUS_XL: u8 = 24;
 
 /// How glyph coverage becomes alpha for light text on dark backgrounds.
 const DARK_TEXT_GAMMA: egui::epaint::FontColorTransferFunction = egui::epaint::FontColorTransferFunction::Gamma(0.8);
+
+/// How far `front` stands out from an opaque `back`, as WCAG measures it: 1 to 21.
+pub fn contrast(front: Color32, back: Color32) -> f32 {
+    let luminance = |color: Color32| {
+        let [r, g, b, _] = egui::Rgba::from(color).to_array();
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    };
+    let (a, b) = (luminance(back.blend(front)), luminance(back));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// How long menus, dialogs and opening cards take, and whether scrolling to a place glides.
+pub fn apply_motion(style: &mut egui::Style, still: bool) {
+    // About the old web app's timing, not egui's 1/12 s; near zero rather than zero, since egui divides by it.
+    style.animation_time = if still { 0.001 } else { 0.16 };
+    style.scroll_animation =
+        if still { egui::style::ScrollAnimation::none() } else { egui::style::ScrollAnimation::default() };
+}
 
 /// Apply the tokens to egui's style: spacing, text sizes and widget colours.
 pub fn apply(ctx: &egui::Context, t: &Tokens) {
@@ -235,12 +279,14 @@ pub fn apply(ctx: &egui::Context, t: &Tokens) {
     visuals.extreme_bg_color = t.surface_sunken;
     visuals.faint_bg_color = t.fill_quaternary;
     visuals.override_text_color = Some(t.label);
-    visuals.hyperlink_color = t.accent;
+    // Hints in empty fields; egui would fade its own text colour below what can be read.
+    visuals.weak_text_color = Some(t.label_tertiary);
+    visuals.hyperlink_color = t.accent_text;
     visuals.selection.bg_fill = t.accent_fill_strong;
-    visuals.selection.stroke = Stroke::new(1.0, t.accent);
+    visuals.selection.stroke = Stroke::new(1.0, t.accent_text);
     visuals.window_stroke = Stroke::new(1.0, t.separator);
-    visuals.window_corner_radius = CornerRadius::same(18);
-    visuals.menu_corner_radius = CornerRadius::same(16);
+    visuals.window_corner_radius = CornerRadius::same(RADIUS_LG);
+    visuals.menu_corner_radius = CornerRadius::same(RADIUS_MD);
     // Buttons and links show the pointing hand, as on the web.
     visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
     visuals.window_shadow = egui::epaint::Shadow {
@@ -262,18 +308,20 @@ pub fn apply(ctx: &egui::Context, t: &Tokens) {
     w.noninteractive.corner_radius = radius;
     w.inactive.bg_fill = t.fill_quaternary;
     w.inactive.weak_bg_fill = t.fill_quaternary;
-    w.inactive.bg_stroke = Stroke::NONE;
+    // Checkboxes and dropdowns: a soft fill alone does not show where they are.
+    w.inactive.bg_stroke = Stroke::new(1.0, t.field_border);
     w.inactive.fg_stroke = Stroke::new(1.0, t.label);
     w.inactive.corner_radius = radius;
     w.hovered.bg_fill = t.fill_tertiary;
     w.hovered.weak_bg_fill = t.fill_tertiary;
-    w.hovered.bg_stroke = Stroke::NONE;
+    w.hovered.bg_stroke = Stroke::new(1.0, t.label_tertiary);
     w.hovered.fg_stroke = Stroke::new(1.0, t.label);
     w.hovered.corner_radius = radius;
     w.hovered.expansion = 0.0;
     w.active.bg_fill = t.fill_secondary;
     w.active.weak_bg_fill = t.fill_secondary;
-    w.active.bg_stroke = Stroke::NONE;
+    // egui calls a control with the keyboard's focus active too, so this is its focus ring.
+    w.active.bg_stroke = Stroke::new(2.0, t.accent_text);
     w.active.fg_stroke = Stroke::new(1.0, t.label);
     w.active.corner_radius = radius;
     w.active.expansion = 0.0;
@@ -283,8 +331,8 @@ pub fn apply(ctx: &egui::Context, t: &Tokens) {
         style.visuals = visuals.clone();
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
         style.spacing.button_padding = egui::vec2(10.0, 5.0);
-        style.spacing.interact_size.y = 26.0;
-        style.spacing.menu_margin = egui::Margin::same(6);
+        style.spacing.interact_size.y = 28.0;
+        style.spacing.menu_margin = egui::Margin::same(4);
         style.spacing.window_margin = egui::Margin::same(18);
         // A thin, soft handle in a gutter of its own: it never covers rows, and no track shows.
         style.spacing.scroll = egui::style::ScrollStyle {
@@ -305,8 +353,6 @@ pub fn apply(ctx: &egui::Context, t: &Tokens) {
             ..egui::style::ScrollStyle::floating()
         };
         style.interaction.selectable_labels = false;
-        // Menus, dialogs and panels ease in over about the old web app's timing, not egui's 1/12 s.
-        style.animation_time = 0.16;
         style.text_styles = [
             (TextStyle::Small, FontId::new(13.0, FontFamily::Proportional)),
             (TextStyle::Body, FontId::new(14.0, FontFamily::Proportional)),
@@ -401,6 +447,73 @@ mod tests {
         let prefs: crate::app::Prefs = serde_json::from_str(r#"{"theme":"Dark","grid_view":true}"#)
             .unwrap_or_else(|e| unreachable!("older settings load: {e}"));
         assert_eq!(prefs.text_size, TextSize::Default);
+    }
+
+    /// The contrast of `front` on `back`, itself laid over the opaque `under`.
+    fn on(front: Color32, back: Color32, under: Color32) -> f32 {
+        contrast(front, under.blend(back))
+    }
+
+    /// WCAG 2.2: 4.5 to 1 for text (1.4.3), 3 to 1 for icons, field borders and focus (1.4.11).
+    #[test]
+    fn text_and_controls_stand_out_in_both_themes() {
+        for t in [Tokens::light(), Tokens::dark()] {
+            let mut low = Vec::new();
+            let mut check = |what: &str, least: f32, front: Color32, back: Color32, under: Color32| {
+                let ratio = on(front, back, under);
+                if ratio < least {
+                    low.push(format!("dark {}: {what} is {ratio:.2}, needs {least}", t.dark));
+                }
+            };
+            for (name, fill) in
+                [("accent", t.accent), ("destructive", t.destructive), ("positive_fill", t.positive_fill)]
+            {
+                for amount in [0.0, 0.12, 0.26] {
+                    check(&format!("white on {name}"), 4.5, t.on_accent, deepen(fill, amount), t.surface);
+                }
+            }
+            use tma_core::FileKind as K;
+            for kind in [
+                K::Document,
+                K::Pdf,
+                K::Spreadsheet,
+                K::Presentation,
+                K::Image,
+                K::Design,
+                K::Video,
+                K::Audio,
+                K::Archive,
+                K::Code,
+                K::Database,
+                K::Text,
+                K::Executable,
+                K::Font,
+                K::Generic,
+            ] {
+                check(&format!("the {kind:?} badge"), 4.5, t.on_accent, t.file_color(kind), t.surface);
+            }
+            for surface in [t.canvas, t.surface, t.surface_raised] {
+                let clear = Color32::TRANSPARENT;
+                for (name, text) in [
+                    ("label", t.label),
+                    ("label_secondary", t.label_secondary),
+                    ("label_tertiary", t.label_tertiary),
+                    ("accent_text", t.accent_text),
+                    ("positive_text", t.positive_text),
+                    ("warning_text", t.warning_text),
+                    ("destructive_text", t.destructive_text),
+                ] {
+                    check(name, 4.5, text, clear, surface);
+                }
+                check("accent_text on its tint", 4.5, t.accent_text, t.accent_fill_strong, surface);
+                for (name, mark) in
+                    [("warning", t.warning), ("field_border", t.field_border), ("toggle_off", t.toggle_off)]
+                {
+                    check(name, 3.0, mark, clear, surface);
+                }
+            }
+            assert!(low.is_empty(), "{low:#?}");
+        }
     }
 
     #[test]

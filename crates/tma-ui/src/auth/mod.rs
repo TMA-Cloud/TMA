@@ -264,7 +264,7 @@ fn card(ui: &mut egui::Ui, state: &mut AuthState, desktop: bool, probe_again: &m
         ui.add_space(gap - 4.0);
         ui.vertical_centered(|ui| {
             let back = RichText::new(format!("{}  Use a different account", ph::ARROW_LEFT)).size(13.0);
-            if ui.add(egui::Button::new(back).frame(false)).clicked() {
+            if crate::widgets::ghost(ui, back).clicked() {
                 state.needs_mfa = false;
                 state.mfa_code.clear();
                 state.error = None;
@@ -292,8 +292,8 @@ pub fn show(app: &mut App, root: &mut egui::Ui) {
         };
         let corner = egui::Rect::from_min_size(ui.max_rect().right_top() + Vec2::new(-48.0, 14.0), Vec2::splat(32.0));
         let icon = if t.dark { ph::SUN } else { ph::MOON };
-        let toggle = egui::Button::new(RichText::new(icon).size(18.0).color(t.label_secondary)).frame(false);
-        if ui.put(corner, toggle).on_hover_text("Switch theme").clicked() {
+        let toggle = crate::widgets::IconButton::new(icon, "Switch theme").large().round();
+        if ui.put(corner, toggle).clicked() {
             flip_theme = true;
         }
         // Centred on the card's height from the last frame, so steps of any length sit in the middle.
@@ -309,7 +309,7 @@ pub fn show(app: &mut App, root: &mut egui::Ui) {
                 egui::Frame::new()
                     .fill(t.surface)
                     .stroke(egui::Stroke::new(1.0, t.separator))
-                    .corner_radius(egui::CornerRadius::same(20))
+                    .corner_radius(egui::CornerRadius::same(crate::theme::RADIUS_XL))
                     .inner_margin(egui::Margin::same(if narrow { 22 } else { 32 }))
                     .shadow(egui::epaint::Shadow {
                         offset: [0, 16],

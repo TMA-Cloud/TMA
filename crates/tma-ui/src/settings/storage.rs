@@ -75,14 +75,11 @@ fn upload_card(main: &mut Main, ui: &mut egui::Ui, tasks: &Tasks) {
             ui.horizontal(|ui| {
                 widgets::text_edit(ui, &mut f.max_upload, "10", 120.0);
                 let before = f.max_upload_unit;
-                egui::ComboBox::from_id_salt("upload-unit")
-                    .selected_text(f.max_upload_unit.label())
-                    .width(60.0)
-                    .show_ui(ui, |ui| {
-                        for unit in [Unit::Mb, Unit::Gb] {
-                            ui.selectable_value(&mut f.max_upload_unit, unit, unit.label());
-                        }
-                    });
+                widgets::dropdown(ui, "upload-unit", "Unit", before.label(), 60.0, |ui| {
+                    for unit in [Unit::Mb, Unit::Gb] {
+                        widgets::pick(ui, &mut f.max_upload_unit, unit, unit.label());
+                    }
+                });
                 if before != f.max_upload_unit {
                     f.max_upload = forms::convert_size(&f.max_upload, before, f.max_upload_unit);
                 }
@@ -140,9 +137,9 @@ fn combo(ui: &mut egui::Ui, id: &str, label: &str, value: &mut String, options: 
     widgets::labelled(ui, label, |ui| {
         let width = ui.available_width();
         ui.spacing_mut().interact_size.y = 34.0;
-        egui::ComboBox::from_id_salt(id).selected_text(shown).width(width).show_ui(ui, |ui| {
+        widgets::dropdown(ui, id, label, shown, width, |ui| {
             for (key, name) in options {
-                ui.selectable_value(value, key.to_string(), *name);
+                widgets::pick(ui, value, key.to_string(), name);
             }
         });
     });
@@ -209,7 +206,7 @@ fn bucket_card(main: &mut Main, ui: &mut egui::Ui, tasks: &Tasks) {
         let endpoint = s.endpoint.clone().unwrap_or_default();
         let key = s.access_key_id_masked.clone().unwrap_or_default();
         // Under the card's title, lined up with its text.
-        egui::Frame::new().inner_margin(egui::Margin { left: 66, right: 16, top: 0, bottom: 12 }).show(ui, |ui| {
+        egui::Frame::new().inner_margin(egui::Margin { left: 58, right: 16, top: 0, bottom: 12 }).show(ui, |ui| {
             let line = format!("{endpoint}, access key {key}");
             ui.label(RichText::new(line).size(12.0).color(widgets::tokens(ui).label_tertiary));
         });

@@ -1,7 +1,7 @@
 //! The bar above the listing, a rounded card as in the web app: history and
 //! breadcrumbs on the left, icon actions for the selection and the view on the right.
 
-use egui::{Align2, Color32, CornerRadius, FontId, RichText, Sense, Stroke, Ui, Vec2};
+use egui::{Color32, CornerRadius, FontId, RichText, Sense, Stroke, Ui, Vec2};
 use tma_core::Permission;
 use tma_core::api::{FileItem, SortBy, SortOrder};
 
@@ -10,32 +10,16 @@ use super::actions::Action;
 use crate::app::{Main, Prefs};
 use crate::icons::ph;
 use crate::theme::Weight;
-use crate::widgets;
+use crate::widgets::{self, IconButton};
 
-/// An icon button in the bar; `active` marks the current view mode.
+/// An icon button in the bar; `active` marks a mode that is on.
 fn tool(ui: &mut Ui, icon: &str, tip: &str, active: bool, color: Option<Color32>) -> egui::Response {
-    let t = widgets::tokens(ui);
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
-    let fill = if active {
-        t.accent_fill
-    } else if response.hovered() {
-        t.fill_quaternary
-    } else {
-        Color32::TRANSPARENT
-    };
-    ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
-    let color = color.unwrap_or(if active {
-        t.accent
-    } else if response.hovered() {
-        t.label
-    } else {
-        t.label_secondary
-    });
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon, FontId::proportional(18.0), color);
-    if response.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    response.on_hover_text(tip)
+    let button = IconButton::new(icon, tip).large();
+    let button = if active { button.selected(true) } else { button };
+    ui.add(match color {
+        Some(color) => button.color(color),
+        None => button,
+    })
 }
 
 fn divider(ui: &mut Ui) {
@@ -54,7 +38,7 @@ fn history(main: &Main, ui: &mut Ui, actions: &mut Vec<Action>) {
     egui::Frame::new()
         .fill(t.fill_quaternary)
         .stroke(Stroke::new(1.0, t.separator))
-        .corner_radius(CornerRadius::same(12))
+        .corner_radius(CornerRadius::same(crate::theme::RADIUS_MD))
         .inner_margin(egui::Margin::same(3))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
@@ -79,16 +63,16 @@ fn crumb(ui: &mut Ui, text: &str, current: bool) -> egui::Response {
     } else {
         RichText::new(text).size(13.0).color(t.label_secondary)
     };
-    let response = ui.add(egui::Label::new(rich).sense(Sense::click()).truncate());
-    if response.hovered() && !current {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    // The open folder is where you are, not somewhere to go.
+    if current {
+        return ui.add(egui::Label::new(rich).truncate());
     }
-    response
+    ui.add(widgets::Button::quiet(rich))
 }
 
 fn chevron(ui: &mut Ui) {
     let t = widgets::tokens(ui);
-    ui.label(RichText::new(ph::CARET_RIGHT).size(12.0).color(t.label_quaternary));
+    ui.label(RichText::new(ph::CARET_RIGHT).size(12.0).color(t.label_tertiary));
 }
 
 /// Home, then the folders down to the open one; other places show their name.
@@ -132,7 +116,7 @@ fn crumbs(main: &Main, ui: &mut Ui, actions: &mut Vec<Action>) {
         egui::Popup::menu(&more).show(|ui| {
             ui.set_min_width(170.0);
             for (i, (_, name)) in b.path.iter().enumerate().take(fit.first) {
-                if ui.button(format!("{}  {name}", ph::FOLDER)).clicked() {
+                if widgets::menu_row(ui, ph::FOLDER, name, false) {
                     actions.push(Action::Crumb(Some(i)));
                 }
             }
@@ -241,7 +225,7 @@ fn sort_menu(ui: &mut Ui, prefs: &Prefs, actions: &mut Vec<Action>) {
         ui.spacing_mut().item_spacing.y = 1.0;
         super::menu::heading(ui, "Sort by");
         for (sort, icon, label) in SORTS {
-            if super::menu::choice(ui, icon, label, prefs.sort == sort) && prefs.sort != sort {
+            if widgets::menu_choice(ui, icon, label, prefs.sort == sort) && prefs.sort != sort {
                 actions.push(Action::Sort(sort));
             }
         }
@@ -251,7 +235,7 @@ fn sort_menu(ui: &mut Ui, prefs: &Prefs, actions: &mut Vec<Action>) {
         for (order, icon, label) in
             [(SortOrder::Asc, ph::SORT_ASCENDING, asc), (SortOrder::Desc, ph::SORT_DESCENDING, desc)]
         {
-            if super::menu::choice(ui, icon, label, prefs.order == order) && prefs.order != order {
+            if widgets::menu_choice(ui, icon, label, prefs.order == order) && prefs.order != order {
                 actions.push(Action::Order(order));
             }
         }
@@ -298,27 +282,32 @@ fn selection_tools(main: &Main, ui: &mut Ui, selection: &[FileItem], actions: &m
             let all = selection.iter().all(super::is_shared);
             let (icon, tip) =
                 if all { (ph::fill::SHARE_NETWORK, "Shared: manage link") } else { (ph::SHARE_NETWORK, "Share") };
-            if tool(ui, icon, tip, false, all.then_some(t.accent)).clicked() {
+            if tool(ui, icon, tip, false, all.then_some(t.accent_text)).clicked() {
                 actions.push(Action::Share(selection.to_vec()));
             }
         }
     }
     // The count gives way first when the bar is narrow, so the open folder keeps its name.
-    if ui.available_width() > 240.0 {
-        ui.label(RichText::new(format!("{} selected", selection.len())).size(12.0).medium().color(t.accent));
+    // A phone's bar leaves that name out.
+    let room = if widgets::mobile(ui.ctx()) { 80.0 } else { 240.0 };
+    if ui.available_width() > room {
+        ui.label(RichText::new(format!("{} selected", selection.len())).size(12.0).medium().color(t.accent_text));
     }
 }
 
 /// The view controls and the place's own buttons (New folder, Empty trash); Paste is
 /// in the right-click menu and on Ctrl+V, where file managers keep it.
 /// Touch has no Ctrl or Shift, so selecting several items is a mode, as in the web app.
-fn select_toggle(main: &Main, ui: &mut Ui, actions: &mut Vec<Action>) {
-    if widgets::touch_mode(ui.ctx()) && main.browser.place != Place::Trash || main.browser.select_mode {
+/// True when its button is there.
+fn select_toggle(main: &Main, ui: &mut Ui, actions: &mut Vec<Action>) -> bool {
+    let shown = widgets::touch_mode(ui.ctx()) && main.browser.place != Place::Trash || main.browser.select_mode;
+    if shown {
         let on = main.browser.select_mode;
         if tool(ui, ph::CHECK_SQUARE, if on { "Done selecting" } else { "Select" }, on, None).clicked() {
             actions.push(Action::SelectMode(!on));
         }
     }
+    shown
 }
 
 fn view_tools(main: &Main, ui: &mut Ui, prefs: &Prefs, actions: &mut Vec<Action>) {
@@ -356,7 +345,7 @@ pub fn show(main: &Main, ui: &mut Ui, prefs: &Prefs, actions: &mut Vec<Action>) 
     egui::Frame::new()
         .fill(t.surface)
         .stroke(Stroke::new(1.0, t.separator))
-        .corner_radius(CornerRadius::same(18))
+        .corner_radius(CornerRadius::same(crate::theme::RADIUS_LG))
         .inner_margin(egui::Margin::symmetric(if phone { 10 } else { 18 }, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -371,8 +360,9 @@ pub fn show(main: &Main, ui: &mut Ui, prefs: &Prefs, actions: &mut Vec<Action>) 
                     ui.spacing_mut().item_spacing.x = 2.0;
                     // A phone has room for the selection or the view, not both: what was picked wins.
                     if phone && !selection.is_empty() {
-                        select_toggle(main, ui, actions);
-                        divider(ui);
+                        if select_toggle(main, ui, actions) {
+                            divider(ui);
+                        }
                         selection_tools(main, ui, &selection, actions);
                         return;
                     }

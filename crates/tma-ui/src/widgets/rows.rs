@@ -3,7 +3,7 @@
 
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 
-use super::{ROW_ACTIONS, tokens};
+use super::tokens;
 use crate::theme::Weight;
 
 /// The least room a row's title and description get beside its controls before the
@@ -19,7 +19,7 @@ pub fn setting_row(ui: &mut Ui, title: &str, description: &str, control: impl Fn
     let control_width = ui.data(|d| d.get_temp::<f32>(key)).unwrap_or(160.0);
     let text = |ui: &mut Ui, centre: bool| {
         ui.spacing_mut().item_spacing.y = 2.0;
-        // A title alone sits level with the 30-point controls beside it.
+        // A title alone sits level with the 32-point controls beside it.
         if centre && description.is_empty() {
             ui.add_space(6.0);
         }
@@ -38,9 +38,7 @@ pub fn setting_row(ui: &mut Ui, title: &str, description: &str, control: impl Fn
                 ui.add_space(8.0);
                 let controls = ui.horizontal(|ui| {
                     ui.style_mut().override_font_id = Some(egui::FontId::proportional(14.0));
-                    ui.data_mut(|d| d.insert_temp(egui::Id::unique(ROW_ACTIONS), true));
                     control(ui);
-                    ui.data_mut(|d| d.remove::<bool>(egui::Id::unique(ROW_ACTIONS)));
                     ui.min_rect().width()
                 });
                 if (controls.inner - control_width).abs() > 0.5 {
@@ -57,9 +55,7 @@ pub fn setting_row(ui: &mut Ui, title: &str, description: &str, control: impl Fn
             });
             let controls = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.style_mut().override_font_id = Some(egui::FontId::proportional(14.0));
-                ui.data_mut(|d| d.insert_temp(egui::Id::unique(ROW_ACTIONS), true));
                 control(ui);
-                ui.data_mut(|d| d.remove::<bool>(egui::Id::unique(ROW_ACTIONS)));
                 ui.min_rect().width()
             });
             let used = controls.inner;
@@ -103,7 +99,10 @@ pub fn grouped(
         });
         ui.add_space(10.0);
     }
-    let card = Frame::new().fill(fill).stroke(Stroke::new(1.0, border)).corner_radius(CornerRadius::same(12));
+    let card = Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(crate::theme::RADIUS_MD));
     card.show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -137,7 +136,7 @@ pub fn row_frame(ui: &mut Ui) -> Frame {
         }
         None => Frame::new()
             .stroke(Stroke::new(1.0, t.separator))
-            .corner_radius(CornerRadius::same(12))
+            .corner_radius(CornerRadius::same(crate::theme::RADIUS_MD))
             .inner_margin(Margin::symmetric(16, 14)),
     }
 }

@@ -81,7 +81,7 @@ fn limit_cell(ui: &mut egui::Ui, main: &mut Main, user: &AdminUser) {
     let text = RichText::new(format!("{}  {}", value.unwrap_or_else(|| "Default".into()), ph::PENCIL_SIMPLE))
         .size(13.0)
         .color(color);
-    if ui.add_enabled(!busy, egui::Button::new(text).frame(false)).on_hover_text("Edit storage limit").clicked() {
+    if ui.add_enabled(!busy, widgets::Button::quiet(text)).on_hover_text("Edit storage limit").clicked() {
         let (value, unit) = forms::split_size(user.storage_limit, Unit::Tb);
         main.settings.limit_edit = Some(LimitEdit { user_id: user.id.clone(), value, unit });
         main.settings.limit_error = None;
@@ -109,21 +109,19 @@ fn limit_editor(ui: &mut egui::Ui, main: &mut Main, tasks: &Tasks, user: &AdminU
             if ui.input(|i| i.key_pressed(Key::Escape)) {
                 action = Some("cancel");
             }
-            egui::ComboBox::from_id_salt(("unit", &user.id)).selected_text(edit.unit.label()).width(56.0).show_ui(
-                ui,
-                |ui| {
-                    for unit in Unit::ALL {
-                        ui.selectable_value(&mut edit.unit, unit, unit.label());
-                    }
-                },
-            );
+            let shown = edit.unit.label();
+            widgets::dropdown(ui, ("unit", &user.id), "Unit", shown, 56.0, |ui| {
+                for unit in Unit::ALL {
+                    widgets::pick(ui, &mut edit.unit, unit, unit.label());
+                }
+            });
             if widgets::primary_enabled(ui, !busy, "Save").clicked() {
                 action = Some("save");
             }
-            if ui.add_enabled(!busy, egui::Button::new("Use default")).clicked() {
+            if ui.add_enabled(!busy, widgets::Button::secondary("Use default")).clicked() {
                 action = Some("reset");
             }
-            if ui.add_enabled(!busy, egui::Button::new("Cancel").frame(false)).clicked() {
+            if ui.add_enabled(!busy, widgets::Button::quiet("Cancel")).clicked() {
                 action = Some("cancel");
             }
         });
@@ -213,7 +211,8 @@ fn users_list(
                     Col::User => users_table::identity(ui, user, sub),
                     Col::Storage => users_table::storage(ui, user, sub),
                     Col::Limit if sub => {
-                        ui.label(widgets::muted(ui, "Inherited"));
+                        let t = widgets::tokens(ui);
+                        ui.label(RichText::new("Inherited").size(12.0).color(t.label_tertiary));
                     }
                     Col::Limit => limit_cell(ui, main, user),
                     Col::Mfa => users_table::mfa(ui, user.mfa_enabled),
@@ -228,7 +227,7 @@ fn users_list(
                 let r = ui.horizontal(|ui| {
                     if main.settings.users_more {
                         ui.spinner();
-                    } else if ui.button("Load more").clicked() {
+                    } else if widgets::secondary(ui, "Load more").clicked() {
                         reached_end = true;
                     }
                 });

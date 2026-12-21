@@ -89,7 +89,7 @@ fn policy(
     let mut changed = false;
     widgets::setting_row(ui, title, description, |ui| {
         ui.add_enabled_ui(allowed && !busy, |ui| {
-            changed = widgets::toggle_with_id(ui, egui::Id::unique(("policy", title)), &mut value).changed()
+            changed = widgets::toggle_with_id(ui, egui::Id::unique(("policy", title)), title, &mut value).changed()
         });
     });
     if !changed {
@@ -238,7 +238,7 @@ pub fn show(main: &mut Main, ui: &mut egui::Ui, tasks: &Tasks, desktop: bool) {
             widgets::setting_row(ui, "Orphaned files", description, |ui| {
                 let t = widgets::tokens(ui);
                 let label = RichText::new(format!("{}  Review orphans", ph::TRASH)).color(t.destructive_text);
-                if ui.button(label).clicked() {
+                if widgets::secondary(ui, label).clicked() {
                     main.settings.orphans = None;
                     main.settings.dialog = Some(Dialog::Orphans(Default::default()));
                 }

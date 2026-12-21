@@ -53,7 +53,7 @@ pub fn show(main: &mut Main, ctx: &egui::Context) {
             Frame::new()
                 .fill(t.surface_raised)
                 .stroke(Stroke::new(1.0, t.separator))
-                .corner_radius(CornerRadius::same(14))
+                .corner_radius(CornerRadius::same(crate::theme::RADIUS_LG))
                 .inner_margin(Margin::same(12))
                 .shadow(egui::epaint::Shadow {
                     offset: [0, 8],
@@ -65,7 +65,7 @@ pub fn show(main: &mut Main, ctx: &egui::Context) {
                     ui.set_width(width);
                     ui.horizontal(|ui| {
                         let icon = if busy {
-                            RichText::new(ph::ARROWS_DOWN_UP).color(t.accent)
+                            RichText::new(ph::ARROWS_DOWN_UP).color(t.accent_text)
                         } else if failed > 0 {
                             RichText::new(ph::WARNING_CIRCLE).color(t.destructive_text)
                         } else {
@@ -144,37 +144,28 @@ fn row(ui: &mut egui::Ui, item: &Transfer, t: &crate::theme::Tokens) {
     let height = if second_line { 44.0 } else { 32.0 };
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     if response.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(8), t.fill_quaternary);
+        ui.painter().rect_filled(rect, CornerRadius::same(crate::theme::RADIUS_SM), t.fill_quaternary);
     }
     let top = rect.top() + 16.0;
     let icon_rect = egui::Rect::from_center_size(egui::pos2(rect.left() + 4.0 + ICON / 2.0, top), Vec2::splat(ICON));
     match item.direction {
         Direction::Job(icon) => {
-            ui.painter().text(
-                icon_rect.center(),
-                Align2::CENTER_CENTER,
-                icon,
-                egui::FontId::proportional(16.0),
-                t.label_secondary,
-            );
+            crate::icons::glyph(ui.painter(), icon_rect.center(), icon, 16.0, t.label_secondary);
         }
         _ => crate::icons::file(ui.painter(), icon_rect, t, &item.name, None),
     }
     // The right side: cancel while working, a mark when finished.
     let right = rect.right() - 6.0;
-    let mut name_right = right - 26.0;
+    let mut name_right = right - 28.0;
     match &item.state {
         State::Running | State::Queued => {
-            let cancel = egui::Rect::from_center_size(egui::pos2(right - 11.0, top), Vec2::splat(22.0));
-            let r = ui.interact(cancel, response.id.with("cancel"), Sense::click()).on_hover_text("Cancel");
-            let color = if r.hovered() { t.destructive_text } else { t.label_tertiary };
-            ui.painter().text(
-                cancel.center(),
-                Align2::CENTER_CENTER,
-                ph::X_CIRCLE,
-                egui::FontId::proportional(16.0),
-                color,
-            );
+            let cancel = egui::Rect::from_center_size(egui::pos2(right - 11.0, top), Vec2::splat(28.0));
+            let r = ui.interact(cancel, response.id.with("cancel"), Sense::click());
+            let name = format!("Cancel {}", item.name);
+            let feel = widgets::surface(ui, &r, cancel, crate::theme::RADIUS_SM, &name, widgets::Skin::plain(t));
+            let r = r.on_hover_text("Cancel");
+            let color = crate::theme::mix(t.label_tertiary, t.destructive_text, feel.hover);
+            crate::icons::glyph(ui.painter(), cancel.center(), ph::X_CIRCLE, 16.0, color);
             if r.clicked() {
                 item.progress.cancel();
             }
@@ -191,20 +182,14 @@ fn row(ui: &mut egui::Ui, item: &Transfer, t: &crate::theme::Tokens) {
         }
         State::Done => {
             let _ = response.clone().on_hover_text(crate::transfer_text::row_status(kind(item.direction)));
-            ui.painter().text(
-                egui::pos2(right - 11.0, top),
-                Align2::CENTER_CENTER,
-                ph::CHECK_CIRCLE,
-                egui::FontId::proportional(16.0),
-                t.positive_text,
-            );
+            crate::icons::glyph(ui.painter(), egui::pos2(right - 11.0, top), ph::CHECK_CIRCLE, 16.0, t.positive_text);
         }
         State::Failed(_) => {
-            ui.painter().text(
+            crate::icons::glyph(
+                ui.painter(),
                 egui::pos2(right - 11.0, top),
-                Align2::CENTER_CENTER,
                 ph::WARNING_CIRCLE,
-                egui::FontId::proportional(16.0),
+                16.0,
                 t.destructive_text,
             );
         }

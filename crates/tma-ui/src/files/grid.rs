@@ -56,15 +56,15 @@ pub(super) fn grid(main: &mut Main, ui: &mut Ui, t: &Tokens, desktop: bool, acti
                     // Every tile is a card; selection and hover tint it.
                     ui.painter().rect(
                         rect,
-                        CornerRadius::same(16),
+                        CornerRadius::same(crate::theme::RADIUS_LG),
                         t.surface,
                         Stroke::new(1.0, t.separator),
                         egui::StrokeKind::Inside,
                     );
-                    paint_item_fill(ui, main, &item, rect, response.hovered(), 16, t);
+                    paint_item_fill(ui, main, &item, rect, &response, crate::theme::RADIUS_LG, t);
                     let opening = super::opening::look(ui.ctx(), &item.id);
                     let icon_rect = Rect::from_center_size(rect.center_top() + Vec2::new(0.0, 34.0), Vec2::splat(44.0));
-                    super::opening::paint(ui.painter(), rect, 16, icon_rect, opening, t);
+                    super::opening::paint(ui.painter(), rect, crate::theme::RADIUS_LG, icon_rect, opening, t);
                     let icon_rect = super::opening::icon_rect(icon_rect, opening);
                     let thumb = super::thumbs::wants_thumbnail(&item).then(|| main.browser.thumbs.get(&item)).flatten();
                     if let Some(texture) = thumb {
@@ -109,23 +109,11 @@ pub(super) fn grid(main: &mut Main, ui: &mut Ui, t: &Tokens, desktop: bool, acti
                     );
                     let mut corner = rect.right_top() + Vec2::new(-16.0, 16.0);
                     if item.starred {
-                        ui.painter().text(
-                            corner,
-                            Align2::CENTER_CENTER,
-                            ph::fill::STAR,
-                            FontId::proportional(13.0),
-                            t.warning,
-                        );
+                        crate::icons::glyph(ui.painter(), corner, ph::fill::STAR, 13.0, t.warning);
                         corner.x -= 16.0;
                     }
                     if super::is_shared(&item) {
-                        let badge = ui.painter().text(
-                            corner,
-                            Align2::CENTER_CENTER,
-                            ph::LINK,
-                            FontId::proportional(13.0),
-                            t.accent,
-                        );
+                        let badge = crate::icons::glyph(ui.painter(), corner, ph::LINK, 13.0, t.accent_text);
                         super::view::share_tip(ui, &item, badge, now);
                     }
                 }

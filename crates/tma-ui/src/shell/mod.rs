@@ -8,7 +8,7 @@ use crate::app::{App, Screen, Section};
 use crate::files::{Action, Place, run_action};
 use crate::icons::{self, ph};
 use crate::theme::{self, ThemeChoice, Weight};
-use crate::widgets;
+use crate::widgets::{self, Skin};
 
 mod mobile;
 
@@ -34,25 +34,15 @@ fn nav_item(ui: &mut egui::Ui, icon: &str, label: &str, active: bool) -> bool {
     let t = widgets::tokens(ui);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::click());
     // Tints fade in and out rather than switching, so moving along the list feels fluid.
-    let hover = widgets::ease(ui, response.id.with("hover"), response.hovered(), widgets::SNAP);
     let picked = widgets::ease(ui, response.id.with("active"), active, widgets::SNAP);
-    let idle = theme::mix(Color32::TRANSPARENT, t.fill_quaternary, hover);
-    ui.painter().rect_filled(rect, CornerRadius::same(10), theme::mix(idle, t.accent_fill, picked));
-    let resting = theme::mix(t.label_secondary, t.label, hover);
+    let skin = Skin { rest: theme::mix(Color32::TRANSPARENT, t.accent_fill, picked), ..Skin::choice(&t, active) };
+    let feel = widgets::surface(ui, &response, rect, theme::RADIUS_SM, label, skin);
+    let resting = theme::mix(t.label_secondary, t.label, feel.hover);
     let (icon_color, text_color) =
-        (theme::mix(t.label_tertiary, t.accent, picked), theme::mix(resting, t.accent, picked));
-    ui.painter().text(
-        rect.left_center() + Vec2::new(19.0, 0.0),
-        Align2::CENTER_CENTER,
-        icon,
-        FontId::proportional(18.0),
-        icon_color,
-    );
+        (theme::mix(t.label_tertiary, t.accent_text, picked), theme::mix(resting, t.accent_text, picked));
+    crate::icons::glyph(ui.painter(), rect.left_center() + Vec2::new(19.0, 0.0), icon, 18.0, icon_color);
     let font = FontId::new(14.0, if active { theme::semibold() } else { egui::FontFamily::Proportional });
     ui.painter().text(rect.left_center() + Vec2::new(38.0, 0.0), Align2::LEFT_CENTER, label, font, text_color);
-    if response.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
     response.clicked()
 }
 
@@ -79,7 +69,7 @@ fn sidebar(app: &mut App, root: &mut egui::Ui) {
                     let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
                     icons::logo(ui.painter(), rect, &t);
                     ui.add_space(2.0);
-                    ui.label(RichText::new("TMA Cloud").size(17.0).semibold().color(t.label));
+                    ui.label(RichText::new("TMA Cloud").size(18.0).semibold().color(t.label));
                 });
             });
             let section = main.section;
@@ -156,51 +146,26 @@ fn sidebar(app: &mut App, root: &mut egui::Ui) {
 /// The sidebar's notice that newer releases exist, as the web app had; it opens Updates.
 fn update_card(ui: &mut egui::Ui, newer: &[(&str, String)]) -> bool {
     let t = widgets::tokens(ui);
-    let card = egui::Frame::new()
-        .fill(t.accent_fill)
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::same(10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(format!("{}  Updates available", ph::ARROW_CIRCLE_UP)).semibold().color(t.accent));
-            for (name, version) in newer {
-                ui.label(RichText::new(format!("{name} → {version}")).size(12.0).color(t.label_secondary));
-            }
-        });
-    let response = ui.interact(card.response.rect, egui::Id::unique("update-card"), Sense::click());
-    if response.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    // The text's height is known up front, so the card can be drawn under it in the state it is in.
+    let height = 40.0 + 20.0 * newer.len() as f32;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
+    let skin = Skin { selected: None, ..Skin::choice(&t, true) };
+    widgets::surface(ui, &response, rect, theme::RADIUS_MD, "Updates available", skin);
+    let line = |at: f32, text: String, font: FontId, color: Color32| {
+        ui.painter().text(rect.left_top() + Vec2::new(10.0, at), Align2::LEFT_CENTER, text, font, color);
+    };
+    let title = format!("{}  Updates available", ph::ARROW_CIRCLE_UP);
+    line(20.0, title, FontId::new(14.0, theme::semibold()), t.accent_text);
+    for (i, (name, version)) in newer.iter().enumerate() {
+        let at = 42.0 + 20.0 * i as f32;
+        line(at, format!("{name} → {version}"), FontId::proportional(12.0), t.label_secondary);
     }
     response.on_hover_text("See Updates in Settings").clicked()
 }
 
 /// A round, borderless icon button for the header.
 fn round_icon(ui: &mut egui::Ui, icon: &str, tip: &str) -> egui::Response {
-    let t = widgets::tokens(ui);
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
-    if response.hovered() {
-        ui.painter().circle_filled(rect.center(), 16.0, t.fill_quaternary);
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    let color = if response.hovered() { t.label } else { t.label_secondary };
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon, FontId::proportional(18.0), color);
-    response.on_hover_text(tip)
-}
-
-/// The accent pill used for the main action of a screen.
-pub fn pill_button(ui: &mut egui::Ui, icon: &str, label: &str) -> egui::Response {
-    let t = widgets::tokens(ui);
-    let text = format!("{icon}  {label}");
-    let galley = ui.painter().layout_no_wrap(text, FontId::new(14.0, theme::semibold()), t.on_accent);
-    let size = Vec2::new(galley.size().x + 30.0, 32.0);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    let fill = if response.hovered() { t.accent_hover } else { t.accent };
-    ui.painter().rect_filled(rect, CornerRadius::same(16), fill);
-    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, t.on_accent);
-    if response.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    response
+    ui.add(widgets::IconButton::new(icon, tip).large().round())
 }
 
 fn header(app: &mut App, root: &mut egui::Ui) {
@@ -232,9 +197,8 @@ fn header(app: &mut App, root: &mut egui::Ui) {
                     // Fits the name and email; a very long one is clipped rather than crowding the search box.
                     let width = (text_width + 64.0).clamp(170.0, 260.0);
                     let (rect, menu) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::click());
-                    if menu.hovered() {
-                        ui.painter().rect_filled(rect, CornerRadius::same(18), t.fill_quaternary);
-                    }
+                    let account = format!("Account: {name}");
+                    widgets::surface(ui, &menu, rect, rect.height() / 2.0, &account, Skin::plain(&t));
                     icons::avatar(ui.painter(), rect.left_center() + Vec2::new(17.0, 0.0), 13.0, &name, &t);
                     let text = ui.painter().with_clip_rect(rect.shrink2(Vec2::new(20.0, 0.0)));
                     text.text(
@@ -251,27 +215,20 @@ fn header(app: &mut App, root: &mut egui::Ui) {
                         email_font,
                         t.label_tertiary,
                     );
-                    ui.painter().text(
+                    crate::icons::glyph(
+                        ui.painter(),
                         rect.right_center() - Vec2::new(10.0, 0.0),
-                        Align2::CENTER_CENTER,
                         ph::CARET_DOWN,
-                        FontId::proportional(12.0),
+                        12.0,
                         t.label_tertiary,
                     );
                     // As wide as the account button and under its right edge, not the header's width.
                     egui::Popup::menu(&menu).align(egui::RectAlign::BOTTOM_END).width(rect.width()).show(|ui| {
-                        let sign = egui::Button::new(
-                            RichText::new(format!("{}  Sign out", ph::SIGN_OUT)).size(14.0).color(t.destructive_text),
-                        )
-                        .frame(false)
-                        .min_size(Vec2::new(rect.width() - 12.0, 32.0));
-                        if ui.add(sign).clicked() {
-                            sign_out = true;
-                        }
+                        sign_out = widgets::menu_row(ui, ph::SIGN_OUT, "Sign out", true);
                     });
                     if main.user.can(tma_core::Permission::Upload) {
                         ui.add_space(4.0);
-                        if pill_button(ui, ph::UPLOAD_SIMPLE, "Upload").clicked() {
+                        if widgets::primary(ui, format!("{}  Upload", ph::UPLOAD_SIMPLE)).clicked() {
                             upload = Some(Action::OpenUpload);
                         }
                     }
@@ -327,7 +284,7 @@ fn storage_banner(app: &mut App, ui: &mut egui::Ui) {
     let mut set_up = false;
     egui::Frame::new()
         .fill(t.warning.gamma_multiply(0.15))
-        .corner_radius(10)
+        .corner_radius(theme::RADIUS_MD)
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -409,9 +366,9 @@ pub fn show(app: &mut App, root: &mut egui::Ui) {
             let rect = ui.max_rect();
             ui.painter().rect(
                 rect,
-                CornerRadius::same(16),
+                CornerRadius::same(theme::RADIUS_LG),
                 t.accent_fill,
-                Stroke::new(2.0, t.accent),
+                Stroke::new(2.0, t.accent_text),
                 egui::StrokeKind::Inside,
             );
             ui.painter().text(
@@ -419,7 +376,7 @@ pub fn show(app: &mut App, root: &mut egui::Ui) {
                 Align2::CENTER_CENTER,
                 format!("{}  Drop to upload", ph::UPLOAD_SIMPLE),
                 FontId::proportional(18.0),
-                t.accent,
+                t.accent_text,
             );
         }
     });

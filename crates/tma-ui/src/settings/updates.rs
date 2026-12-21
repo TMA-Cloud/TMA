@@ -125,7 +125,7 @@ pub fn show(main: &mut Main, ui: &mut egui::Ui, tasks: &Tasks, host: &mut dyn Ho
         widgets::setting_row(ui, "Check for updates", note, |ui| {
             let label =
                 if checking { "Checking…".to_string() } else { format!("{}  Check now", ph::MAGNIFYING_GLASS) };
-            if ui.add_enabled(!checking, egui::Button::new(label)).clicked() {
+            if ui.add_enabled(!checking, widgets::Button::secondary(label)).clicked() {
                 // The app's own check also downloads and installs what it finds.
                 host.check_for_update(&main.client, tasks);
                 attempt(

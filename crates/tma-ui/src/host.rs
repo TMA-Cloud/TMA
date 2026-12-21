@@ -107,6 +107,11 @@ pub trait Host {
     /// A small status element in the header (the Cloud Drive light).
     fn header_status(&mut self, _ui: &mut egui::Ui) {}
 
+    /// Whether the system asks apps to keep movement down (its accessibility settings).
+    fn prefers_less_motion(&self) -> bool {
+        false
+    }
+
     /// Called every frame, for hosts that poll background state.
     fn tick(&mut self, _ctx: &egui::Context, _tasks: &Tasks) {}
 }
@@ -140,6 +145,10 @@ impl Host for WebHost {
 
     fn open_url(&self, url: &str) {
         crate::platform::open_url(url);
+    }
+
+    fn prefers_less_motion(&self) -> bool {
+        crate::platform::prefers_less_motion()
     }
 
     fn signed_in(&mut self, client: &Client, _user: &User, tasks: &Tasks) {

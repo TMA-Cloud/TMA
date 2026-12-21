@@ -2,7 +2,7 @@
 //! backup codes (saved as a file, regenerated after a confirm and a cooldown)
 //! and the offer to sign out other sessions after a change.
 
-use egui::{Align2, FontId, Key, RichText, Sense, Vec2};
+use egui::{FontId, Key, RichText, Sense, Vec2};
 
 use super::parts::{self, Tone};
 use super::{attempt, forms, save};
@@ -73,7 +73,7 @@ fn code_box(ui: &mut egui::Ui, code: &mut String, hint: &str) -> bool {
     let r = widgets::bordered_field(
         ui,
         egui::TextEdit::singleline(code)
-            .font(FontId::monospace(26.0))
+            .font(FontId::monospace(24.0))
             .align(egui::Align2::CENTER_TOP)
             .hint_text(hint)
             .desired_width(f32::INFINITY)
@@ -91,7 +91,7 @@ fn status_panel(ui: &mut egui::Ui, enabled: bool) {
             let (icon, color) =
                 if enabled { (ph::SHIELD_CHECK, t.positive_text) } else { (ph::SHIELD_SLASH, t.label_tertiary) };
             ui.painter().circle_filled(rect.center(), 22.0, t.fill_tertiary);
-            ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon, FontId::proportional(22.0), color);
+            crate::icons::glyph(ui.painter(), rect.center(), icon, 24.0, color);
             ui.vertical(|ui| {
                 ui.label(RichText::new("Status").size(12.0).color(t.label_secondary));
                 ui.label(RichText::new(if enabled { "On" } else { "Off" }).size(20.0).bold());
@@ -182,8 +182,8 @@ pub fn show(ui: &mut egui::Ui, main: &mut Main, tasks: &Tasks, state: &mut MfaDi
         Step::SessionPrompt => {
             let t = widgets::tokens(ui);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new(ph::SHIELD).size(34.0).color(t.accent));
-                ui.label(RichText::new("Sign out your other devices?").size(17.0).semibold());
+                ui.label(RichText::new(ph::SHIELD).size(32.0).color(t.accent_text));
+                ui.label(RichText::new("Sign out your other devices?").size(18.0).semibold());
                 ui.label(widgets::muted(
                     ui,
                     "After changing two-factor authentication, it's safest to sign out everywhere else.",
@@ -218,10 +218,12 @@ fn status_enabled(ui: &mut egui::Ui, main: &mut Main, state: &mut MfaDialog) {
     };
     let t = widgets::tokens(ui);
     ui.horizontal(|ui| {
-        if ui.add_enabled(wait.is_none(), egui::Button::new(label)).clicked() {
+        if ui.add_enabled(wait.is_none(), widgets::Button::secondary(label)).clicked() {
             state.step = Step::ConfirmRegenerate;
         }
-        let off = egui::Button::new(RichText::new(format!("{}  Turn off", ph::SHIELD_SLASH)).color(t.destructive_text));
+        let off = widgets::Button::secondary(
+            RichText::new(format!("{}  Turn off", ph::SHIELD_SLASH)).color(t.destructive_text),
+        );
         if ui.add(off).clicked() {
             state.code.clear();
             state.step = Step::Disable;
@@ -240,9 +242,12 @@ fn verify(ui: &mut egui::Ui, main: &mut Main, tasks: &Tasks, state: &mut MfaDial
     }
     ui.vertical_centered(|ui| match &state.qr {
         Some(qr) => {
-            egui::Frame::new().fill(t.qr_background).corner_radius(12).inner_margin(10).show(ui, |ui| {
-                ui.add(egui::Image::new((qr.id(), Vec2::splat(196.0))));
-            });
+            egui::Frame::new().fill(t.qr_background).corner_radius(crate::theme::RADIUS_MD).inner_margin(10).show(
+                ui,
+                |ui| {
+                    ui.add(egui::Image::new((qr.id(), Vec2::splat(196.0))));
+                },
+            );
         }
         None => {
             ui.spinner();

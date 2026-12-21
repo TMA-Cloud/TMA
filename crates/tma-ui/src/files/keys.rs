@@ -118,6 +118,8 @@ pub fn handle(main: &mut Main, ui: &mut Ui, desktop: bool, actions: &mut Vec<Act
             }
         });
     }
+    // After Tab, Enter presses the control it reached; it must not open the selected item too.
+    let on_control = ui.memory(|m| m.focused().is_some());
     let mut typed = String::new();
     ui.input_mut(|i| {
         let b = &mut main.browser;
@@ -164,7 +166,7 @@ pub fn handle(main: &mut Main, ui: &mut Ui, desktop: bool, actions: &mut Vec<Act
         if selection.len() == 1 && !trash && can_edit && i.consume_key(Modifiers::NONE, Key::F2) {
             actions.push(Action::Rename(selection[0].clone()));
         }
-        if selection.len() == 1 && i.consume_key(Modifiers::NONE, Key::Enter) {
+        if selection.len() == 1 && !on_control && i.consume_key(Modifiers::NONE, Key::Enter) {
             actions.push(Action::Open(selection[0].clone()));
         }
         if selection.len() == 1 && i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::I) {

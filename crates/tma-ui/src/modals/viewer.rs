@@ -59,15 +59,15 @@ pub fn clamp_pan(pan: Vec2, image: Vec2, stage: Vec2) -> Vec2 {
     Vec2::new(pan.x.clamp(-room.x, room.x), pan.y.clamp(-room.y, room.y))
 }
 
-fn round_button(ui: &mut egui::Ui, pos: egui::Pos2, icon: &str, id: &str) -> bool {
+fn round_button(ui: &mut egui::Ui, pos: egui::Pos2, icon: &str, name: &str) -> bool {
     let r = egui::Rect::from_center_size(pos, Vec2::splat(36.0));
-    let resp = ui.interact(r, egui::Id::unique(("viewer-btn", id)), egui::Sense::click());
+    let resp = ui.interact(r, egui::Id::unique(("viewer-btn", name)), egui::Sense::click());
     let t = crate::widgets::tokens(ui);
-    if resp.hovered() {
-        ui.painter().circle_filled(r.center(), 18.0, crate::theme::with_alpha(t.on_media, 30));
-    }
-    ui.painter().text(r.center(), Align2::CENTER_CENTER, icon, egui::FontId::proportional(20.0), t.on_media);
-    resp.clicked()
+    let glass = |alpha| crate::theme::with_alpha(t.on_media, alpha);
+    let skin = crate::widgets::Skin { hover: glass(36), press: glass(72), ..crate::widgets::Skin::plain(&t) };
+    crate::widgets::surface(ui, &resp, r, r.height() / 2.0, name, skin);
+    crate::icons::glyph(ui.painter(), r.center(), icon, 20.0, t.on_media);
+    resp.on_hover_text(name).clicked()
 }
 
 pub(super) fn viewer_overlay(
@@ -97,7 +97,7 @@ pub(super) fn viewer_overlay(
             bar.left_center() + Vec2::new(20.0, 0.0),
             Align2::LEFT_CENTER,
             &item.name,
-            egui::FontId::proportional(15.0),
+            egui::FontId::proportional(16.0),
             t.on_media,
         );
         ui.painter().text(
@@ -107,16 +107,16 @@ pub(super) fn viewer_overlay(
             egui::FontId::proportional(12.0),
             Color32::from_white_alpha(150),
         );
-        if round_button(ui, bar.right_center() - Vec2::new(28.0, 0.0), ph::X, "close") {
+        if round_button(ui, bar.right_center() - Vec2::new(28.0, 0.0), ph::X, "Close") {
             *outcome = Some(Outcome::Close);
         }
-        if round_button(ui, bar.right_center() - Vec2::new(72.0, 0.0), ph::DOWNLOAD_SIMPLE, "download") {
+        if round_button(ui, bar.right_center() - Vec2::new(72.0, 0.0), ph::DOWNLOAD_SIMPLE, "Download") {
             *outcome = Some(Outcome::Download(Box::new(item.clone())));
         }
-        if round_button(ui, bar.right_center() - Vec2::new(116.0, 0.0), ph::MAGNIFYING_GLASS_PLUS, "zoom-in") {
+        if round_button(ui, bar.right_center() - Vec2::new(116.0, 0.0), ph::MAGNIFYING_GLASS_PLUS, "Zoom in") {
             (viewer.zoom, viewer.pan) = zoom_at(viewer.zoom, viewer.pan, 1.25, Vec2::ZERO);
         }
-        if round_button(ui, bar.right_center() - Vec2::new(160.0, 0.0), ph::MAGNIFYING_GLASS_MINUS, "zoom-out") {
+        if round_button(ui, bar.right_center() - Vec2::new(160.0, 0.0), ph::MAGNIFYING_GLASS_MINUS, "Zoom out") {
             (viewer.zoom, viewer.pan) = zoom_at(viewer.zoom, viewer.pan, 0.8, Vec2::ZERO);
         }
         // Phones keep the whole width for the image; the arrows sit over it.

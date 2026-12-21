@@ -201,6 +201,11 @@ impl Host for DesktopHost {
         });
     }
 
+    #[cfg(windows)]
+    fn prefers_less_motion(&self) -> bool {
+        crate::app_windows::animations_off()
+    }
+
     fn header_status(&mut self, ui: &mut egui::Ui) {
         if let Status::Mounted(point) = self.drive.status() {
             let t = tma_ui::widgets::tokens(ui);
@@ -208,7 +213,7 @@ impl Host for DesktopHost {
                 .size(12.0)
                 .color(t.positive_text);
             if ui
-                .add(egui::Button::new(text).frame(false))
+                .add(tma_ui::widgets::Button::quiet(text))
                 .on_hover_text("Cloud Drive is connected. Select to open it.")
                 .clicked()
             {

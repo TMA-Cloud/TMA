@@ -102,6 +102,19 @@ pub fn row(ui: &mut Ui, cols: &[Placed], height: f32, mut cell: impl FnMut(&mut 
     }
 }
 
+/// A 13-point line over something `below` tall, `gap` apart and centred in the row:
+/// egui starts a vertical layout at the top of a row, whatever the row's alignment.
+fn stack(ui: &mut Ui, gap: f32, below: f32, add: impl FnOnce(&mut Ui)) {
+    let line = ui.fonts_mut(|f| f.row_height(&FontId::proportional(13.0)));
+    ui.vertical(|ui| {
+        ui.add_space(((ui.available_height() - line - gap - below) / 2.0).max(0.0));
+        ui.spacing_mut().item_spacing.y = gap;
+        // Lines of text, not controls: as tall as their letters, so both fit the row.
+        ui.spacing_mut().interact_size.y = 0.0;
+        add(ui);
+    });
+}
+
 /// An avatar with initials, then the name over the email; sub-users sit
 /// indented under their owner with a smaller, quieter avatar.
 pub fn identity(ui: &mut Ui, user: &AdminUser, sub: bool) {
@@ -114,7 +127,7 @@ pub fn identity(ui: &mut Ui, user: &AdminUser, sub: bool) {
     }
     let radius = if sub { 12.0 } else { 15.0 };
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(radius * 2.0), Sense::hover());
-    let (fill, ink) = if sub { (t.fill_tertiary, t.label_secondary) } else { (t.accent_fill, t.accent) };
+    let (fill, ink) = if sub { (t.fill_tertiary, t.label_secondary) } else { (t.accent_fill, t.accent_text) };
     ui.painter().circle_filled(rect.center(), radius, fill);
     let initials = icons::initials(name.as_deref().unwrap_or(&user.email));
     ui.painter().text(
@@ -125,8 +138,8 @@ pub fn identity(ui: &mut Ui, user: &AdminUser, sub: bool) {
         ink,
     );
     ui.add_space(10.0);
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 1.0;
+    let email = ui.fonts_mut(|f| f.row_height(&FontId::proportional(12.0)));
+    stack(ui, 1.0, email, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let label = name.unwrap_or_else(|| "Unnamed".into());
@@ -152,8 +165,7 @@ pub fn storage(ui: &mut Ui, user: &AdminUser, sub: bool) {
         ui.label(RichText::new(used).size(13.0).color(t.label));
         return;
     };
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 5.0;
+    stack(ui, 5.0, 4.0, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.label(RichText::new(used).size(13.0).color(t.label));
@@ -199,7 +211,7 @@ pub fn adoption(ui: &mut Ui, users: &[AdminUser]) {
             let (bar, _) = ui.allocate_exact_size(Vec2::new(120.0, 4.0), Sense::hover());
             ui.painter().rect_filled(bar, 2.0, t.fill_tertiary);
             let filled = egui::Rect::from_min_size(bar.min, Vec2::new(bar.width() * percent as f32 / 100.0, 4.0));
-            ui.painter().rect_filled(filled, 2.0, t.positive);
+            ui.painter().rect_filled(filled, 2.0, t.positive_text);
         });
     });
 }

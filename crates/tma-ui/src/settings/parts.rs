@@ -1,7 +1,7 @@
 //! Building blocks the Settings pages share: figure tiles, status chips,
 //! collapsible configuration cards, notes, danger groups and the usage meter.
 
-use egui::{Align2, Color32, CornerRadius, FontId, Frame, Margin, RichText, Sense, Stroke, Vec2};
+use egui::{Color32, CornerRadius, Frame, Margin, RichText, Sense, Stroke, Vec2};
 use tma_core::api::StorageUsage;
 
 use crate::icons::ph;
@@ -23,7 +23,7 @@ impl Tone {
             Tone::Success => t.positive_text,
             Tone::Warning => t.warning_text,
             Tone::Neutral => t.label_secondary,
-            Tone::Info => t.accent,
+            Tone::Info => t.accent_text,
             Tone::Danger => t.destructive_text,
         }
     }
@@ -46,20 +46,22 @@ fn tint(color: Color32, alpha: u8) -> Color32 {
 pub fn chip(ui: &mut egui::Ui, tone: Tone, text: &str) -> egui::Response {
     let t = widgets::tokens(ui);
     let color = tone.color(&t);
-    Frame::new()
-        .fill(tint(color, 28))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(8, 3))
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.horizontal(|ui| {
-                if let Some(icon) = tone.icon() {
-                    ui.label(RichText::new(icon).size(12.0).color(color));
-                }
-                ui.label(RichText::new(text).size(12.0).semibold().color(color));
-            });
-        })
-        .response
+    let icon = tone.icon();
+    // Drawn as one piece, so it is level with its row and its icon comes first even in a row laid out from the right.
+    let left = if icon.is_some() { 25.0 } else { 8.0 };
+    let words = RichText::new(text).size(12.0).semibold().color(color);
+    let room = (ui.available_width() - left - 8.0).max(24.0);
+    let galley =
+        egui::WidgetText::from(words).into_galley(ui, Some(egui::TextWrapMode::Truncate), room, egui::TextStyle::Small);
+    let size = Vec2::new(left + galley.size().x + 8.0, 22.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect_filled(rect, crate::theme::RADIUS_SM, tint(color, 28));
+    if let Some(icon) = icon {
+        crate::icons::glyph(ui.painter(), rect.left_center() + Vec2::new(15.0, 0.0), icon, 12.0, color);
+    }
+    let at = egui::pos2(rect.left() + left, rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(at, galley, color);
+    response
 }
 
 /// A read-only figure as a tile; `None` shows a dash while it loads.
@@ -67,7 +69,7 @@ pub fn stat(ui: &mut egui::Ui, width: f32, icon: &str, label: &str, value: Optio
     let t = widgets::tokens(ui);
     Frame::new()
         .stroke(Stroke::new(1.0, t.separator))
-        .corner_radius(CornerRadius::same(14))
+        .corner_radius(CornerRadius::same(crate::theme::RADIUS_MD))
         .inner_margin(Margin::symmetric(14, 12))
         .show(ui, |ui| {
             ui.set_width(width - 30.0);
@@ -81,7 +83,7 @@ pub fn stat(ui: &mut egui::Ui, width: f32, icon: &str, label: &str, value: Optio
                 let loading = value.is_none();
                 let value = value.unwrap_or_else(|| "—".into());
                 let size = if value.starts_with(|c: char| c.is_ascii_digit()) { 22.0 } else { 16.0 };
-                let color = if loading { t.label_quaternary } else { t.label };
+                let color = if loading { t.label_tertiary } else { t.label };
                 ui.label(RichText::new(value).size(size).bold().color(color));
                 if !hint.is_empty() {
                     ui.label(RichText::new(hint).size(12.0).color(t.label_tertiary));
@@ -106,7 +108,7 @@ pub fn note(ui: &mut egui::Ui, tone: Tone, text: &str) {
     let frame = Frame::new()
         .fill(tint(color, 22))
         .stroke(Stroke::new(1.0, tint(color, 70)))
-        .corner_radius(CornerRadius::same(12))
+        .corner_radius(CornerRadius::same(crate::theme::RADIUS_MD))
         .inner_margin(Margin::symmetric(12, 10));
     frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -126,13 +128,20 @@ pub fn danger_group(ui: &mut egui::Ui, title: &str, description: &str, add: impl
 
 /// A list dialog's count line with a Refresh button; true when refresh is clicked.
 pub fn count_header(ui: &mut egui::Ui, text: &str, loading: bool) -> bool {
+    count_header_with(ui, text, loading, |_| ())
+}
+
+/// The same, with something of its own after the Refresh button.
+pub fn count_header_with(ui: &mut egui::Ui, text: &str, loading: bool, own: impl FnOnce(&mut egui::Ui)) -> bool {
     let mut refresh = false;
     ui.horizontal(|ui| {
         ui.label(widgets::muted(ui, text));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            own(ui);
             let label = if loading { "Refreshing…" } else { "Refresh" };
-            refresh =
-                ui.add_enabled(!loading, egui::Button::new(format!("{}  {label}", ph::ARROWS_CLOCKWISE))).clicked();
+            refresh = ui
+                .add_enabled(!loading, widgets::Button::secondary(format!("{}  {label}", ph::ARROWS_CLOCKWISE)))
+                .clicked();
         });
     });
     refresh
@@ -157,12 +166,18 @@ pub fn config_card(
     widgets::row_frame(ui).show(ui, |ui| {
         ui.set_width(ui.available_width());
         let width = ui.available_width();
+        // The tint goes behind the text, so it is drawn first, from where the header was last frame.
+        let header_id = ui.scope_id().with(("card", title));
+        if let Some(last) = ui.ctx().read_response(header_id) {
+            let area = last.rect.expand(8.0);
+            widgets::surface(ui, &last, area, crate::theme::RADIUS_SM, title, widgets::Skin::plain(&t));
+        }
         let header = ui
             .horizontal(|ui| {
                 ui.set_width(width);
                 let (badge, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
-                ui.painter().rect_filled(badge, 10.0, t.accent_fill);
-                ui.painter().text(badge.center(), Align2::CENTER_CENTER, icon, FontId::proportional(17.0), t.accent);
+                ui.painter().rect_filled(badge, crate::theme::RADIUS_SM, t.accent_fill);
+                crate::icons::glyph(ui.painter(), badge.center(), icon, 18.0, t.accent_text);
                 ui.vertical(|ui| {
                     ui.set_max_width((width - 34.0 - status_width - 32.0).max(140.0));
                     ui.spacing_mut().item_spacing.y = 2.0;
@@ -171,7 +186,7 @@ pub fn config_card(
                 });
                 let used = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let caret = if open { ph::CARET_UP } else { ph::CARET_DOWN };
-                    ui.label(RichText::new(caret).size(15.0).color(t.label_tertiary));
+                    ui.label(RichText::new(caret).size(16.0).color(t.label_tertiary));
                     match &status {
                         Some((tone, text)) => {
                             chip(ui, *tone, text);
@@ -188,10 +203,7 @@ pub fn config_card(
                 }
             })
             .response;
-        let response = ui.interact(header.rect, ui.scope_id().with(("card", title)), Sense::click());
-        if response.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
+        let response = ui.interact(header.rect, header_id, Sense::click());
         clicked = response.clicked() && status.is_some();
         // The body opens and closes with an animated height instead of jumping into place.
         let id = egui::Id::unique(("config-card-body", title));
@@ -216,7 +228,6 @@ pub fn hint(ui: &mut egui::Ui, text: &str) {
 /// A password field with an eye inside its right edge to show what was typed,
 /// so it lines up with the plain fields around it.
 pub fn secret_field(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) -> egui::Response {
-    let t = widgets::tokens(ui);
     let id = ui.scope_id().with(("show", label));
     let mut shown = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
     let edit = egui::TextEdit::singleline(value)
@@ -225,10 +236,9 @@ pub fn secret_field(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &s
         .desired_width(f32::INFINITY)
         .margin(Margin { left: 10, right: 34, top: 8, bottom: 8 });
     let response = widgets::labelled(ui, label, |ui| widgets::bordered_field(ui, edit));
-    let eye = egui::Rect::from_center_size(response.rect.right_center() - Vec2::new(17.0, 0.0), Vec2::splat(24.0));
+    let eye = egui::Rect::from_center_size(response.rect.right_center() - Vec2::new(17.0, 0.0), Vec2::splat(28.0));
     let (icon, tip) = if shown { (ph::EYE_SLASH, "Hide") } else { (ph::EYE, "Show") };
-    let button = egui::Button::new(RichText::new(icon).size(15.0).color(t.label_tertiary)).frame(false);
-    if ui.put(eye, button).on_hover_text(tip).clicked() {
+    if ui.put(eye, widgets::IconButton::new(icon, tip)).clicked() {
         shown = !shown;
     }
     ui.data_mut(|d| d.insert_temp(id, shown));
@@ -270,7 +280,7 @@ pub fn usage_color(t: &crate::theme::Tokens, percent: f64) -> egui::Color32 {
     } else if percent >= 80.0 {
         t.warning
     } else {
-        t.accent
+        t.accent_text
     }
 }
 

@@ -1,10 +1,11 @@
 //! An app running without a window: frames on demand, input by what is on screen.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use egui::epaint::Shape;
+use egui::epaint::{ClippedShape, Shape};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect};
 use tma_client::Client;
 use tma_core::api::FileItem;
@@ -85,6 +86,10 @@ pub struct Window {
     ctx: egui::Context,
     time: f64,
     texts: Vec<(String, Rect)>,
+    shapes: Vec<ClippedShape>,
+    size: egui::Vec2,
+    /// What a screen reader is told each control is called.
+    names: HashMap<u64, String>,
     /// Files dropped on the window in the next frame.
     dropped: Vec<egui::DroppedFileHandle>,
 }
@@ -106,10 +111,21 @@ impl Window {
     /// The app as it starts, with what an earlier run saved.
     pub fn start(kind: HostKind, saved: Option<SavedSession>) -> Self {
         let ctx = egui::Context::default();
+        ctx.enable_accesskit();
         let computer = Arc::new(Mutex::new(Computer { saved, ..Computer::default() }));
         let host = TestHost { kind, computer: computer.clone() };
         let app = App::new(&ctx, Box::new(host), Prefs::default(), None);
-        let mut window = Self { app, computer, ctx, time: 0.0, texts: Vec::new(), dropped: Vec::new() };
+        let mut window = Self {
+            app,
+            computer,
+            ctx,
+            time: 0.0,
+            texts: Vec::new(),
+            shapes: Vec::new(),
+            size: egui::vec2(1280.0, 800.0),
+            names: HashMap::new(),
+            dropped: Vec::new(),
+        };
         window.frames(3);
         window
     }
@@ -129,7 +145,7 @@ impl Window {
         self.time += 0.05;
         events.insert(0, Event::ModifiersChanged(modifiers));
         let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
             time: Some(self.time),
             events,
             dropped_files: std::mem::take(&mut self.dropped),
@@ -138,16 +154,77 @@ impl Window {
         let app = &mut self.app;
         let mut output = self.ctx.run_ui(input, |ui| app.ui(ui));
         self.texts.clear();
-        for clipped in std::mem::take(&mut output.shapes) {
+        self.shapes = std::mem::take(&mut output.shapes);
+        for clipped in &self.shapes {
             collect(&clipped.shape, clipped.clip_rect, &mut self.texts);
         }
+        if let Some(update) = output.platform_output.accesskit_update.take() {
+            let named = update.nodes.iter().filter_map(|(id, node)| Some((id.0, node.label()?.to_string())));
+            self.names = named.collect();
+        }
         output.drop_without_applying_deltas();
+    }
+
+    /// The window at another size, such as a phone's.
+    pub fn resize(&mut self, width: f32, height: f32) {
+        self.size = egui::vec2(width, height);
+        self.frames(8);
+    }
+
+    pub fn context(&self) -> &egui::Context {
+        &self.ctx
+    }
+
+    pub fn name(&self, id: egui::Id) -> String {
+        self.names.get(&id.value()).cloned().unwrap_or_default()
+    }
+
+    pub fn size(&self) -> egui::Vec2 {
+        self.size
+    }
+
+    pub fn shapes(&self) -> &[ClippedShape] {
+        &self.shapes
+    }
+
+    /// Where controls that are switched off are.
+    pub fn disabled(&self) -> Vec<Rect> {
+        self.ctx.viewport(|v| {
+            let all = v.prev_pass.widgets.layers().flat_map(|(_, list)| list.iter());
+            all.filter(|w| !w.enabled).map(|w| w.rect).collect()
+        })
+    }
+
+    /// Everything drawn over `area` in the last frame.
+    pub fn drawn(&self, area: Rect) -> Vec<Shape> {
+        let near = |c: &&ClippedShape| c.shape.visual_bounding_rect().intersect(c.clip_rect).intersects(area);
+        self.shapes.iter().filter(near).map(|c| c.shape.clone()).collect()
+    }
+
+    /// Move the pointer to `at` and leave it there until any fade is over.
+    pub fn point(&mut self, at: Pos2) {
+        self.frame(vec![Event::PointerMoved(at)], Modifiers::NONE);
+        self.frames(6);
+    }
+
+    /// Hold the main button down (or let it go) at `at`.
+    pub fn hold(&mut self, at: Pos2, pressed: bool) {
+        let modifiers = Modifiers::NONE;
+        self.frame(
+            vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers }],
+            modifiers,
+        );
+        self.frames(6);
     }
 
     pub fn frames(&mut self, count: usize) {
         for _ in 0..count {
             self.frame(Vec::new(), Modifiers::NONE);
         }
+    }
+
+    pub fn place(&self, text: &str) -> Pos2 {
+        self.find(text).unwrap().center()
     }
 
     fn find(&self, text: &str) -> Option<Rect> {

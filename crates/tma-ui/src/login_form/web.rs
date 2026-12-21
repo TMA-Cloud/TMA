@@ -125,7 +125,7 @@ pub fn field(ctx: &egui::Context, field: Field<'_>, t: &crate::theme::Tokens) ->
              #{FORM_ID} input:autofill{{filter:none;background:transparent;color:{text};}}",
             placeholder = css(t.label_tertiary),
             text = css(t.label),
-            caret = css(t.accent),
+            caret = css(t.accent_text),
         );
         if form.sheet_text != sheet {
             form.sheet.set_text_content(Some(&sheet));
@@ -160,7 +160,7 @@ fn place(doc: &Document, input: &mut Input, field: &Field<'_>, t: &crate::theme:
         r.width(),
         r.height(),
         css(t.label),
-        css(t.accent),
+        css(t.accent_text),
     );
     if input.style != style {
         let _ = input.el.set_attribute("style", &style);

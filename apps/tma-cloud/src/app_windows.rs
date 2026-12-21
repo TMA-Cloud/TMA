@@ -1,14 +1,30 @@
 //! The titles of other programs' visible windows. Almost every program names
 //! the open file in its title ("Notes.txt - Notepad", "Photo.jpg"), so this is
 //! how Edit in app tells a file opened from TMA Cloud is still open, whichever
-//! program took it and however it was started.
+//! program took it and however it was started. Windows' animation setting is read here too.
 #![expect(unsafe_code, reason = "window enumeration is a Win32 callback API")]
 
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+    SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
 use windows::core::BOOL;
+
+/// Whether Windows' "Animation effects" setting is off, which asks apps to keep movement down.
+pub fn animations_off() -> bool {
+    let mut on = BOOL(1);
+    // SAFETY: SPI_GETCLIENTAREAANIMATION writes one BOOL to the pointer, which outlives the call.
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(std::ptr::from_mut(&mut on).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    read.is_ok() && !on.as_bool()
+}
 
 /// Titles of the visible top-level windows of every program but this one.
 pub fn titles() -> Vec<String> {

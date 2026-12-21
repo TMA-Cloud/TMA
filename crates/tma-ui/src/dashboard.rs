@@ -33,16 +33,21 @@ pub fn load(tasks: &Tasks, client: &Client, generation: u64) {
     });
 }
 
-fn card_shape(ui: &Ui, rect: egui::Rect, hovered: bool) {
+fn card_shape(ui: &Ui, rect: egui::Rect) {
     let t = widgets::tokens(ui);
-    let fill = if hovered { t.surface_raised } else { t.surface };
-    ui.painter().rect(rect, CornerRadius::same(18), fill, Stroke::new(1.0, t.separator), egui::StrokeKind::Inside);
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(theme::RADIUS_LG),
+        t.surface,
+        Stroke::new(1.0, t.separator),
+        egui::StrokeKind::Inside,
+    );
 }
 
 fn stat(ui: &mut Ui, value: Option<i64>, label: &str, width: f32) {
     let t = widgets::tokens(ui);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 78.0), Sense::hover());
-    card_shape(ui, rect, false);
+    card_shape(ui, rect);
     let text = value.map(|v| v.to_string()).unwrap_or_else(|| "—".into());
     ui.painter().text(
         rect.left_top() + Vec2::new(18.0, 14.0),
@@ -63,12 +68,13 @@ fn stat(ui: &mut Ui, value: Option<i64>, label: &str, width: f32) {
 fn quick(ui: &mut Ui, icon: &str, color: egui::Color32, label: &str, width: f32) -> bool {
     let t = widgets::tokens(ui);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 80.0), Sense::click());
-    card_shape(ui, rect, response.hovered());
+    card_shape(ui, rect);
+    widgets::surface(ui, &response, rect, theme::RADIUS_LG, label, widgets::Skin::plain(&t));
     ui.painter().text(
         rect.left_top() + Vec2::new(18.0, 18.0),
         Align2::LEFT_TOP,
         icon,
-        FontId::proportional(17.0),
+        FontId::proportional(18.0),
         color,
     );
     ui.painter().text(
@@ -78,9 +84,6 @@ fn quick(ui: &mut Ui, icon: &str, color: egui::Color32, label: &str, width: f32)
         FontId::new(14.0, theme::semibold()),
         t.label,
     );
-    if response.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
     response.clicked()
 }
 
@@ -97,7 +100,7 @@ fn card_width(ui: &Ui) -> f32 {
 
 fn section_title(ui: &mut Ui, text: &str) {
     let t = widgets::tokens(ui);
-    ui.label(RichText::new(text).size(17.0).semibold().color(t.label));
+    ui.label(RichText::new(text).size(18.0).semibold().color(t.label));
     ui.add_space(4.0);
 }
 
@@ -130,15 +133,18 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 ui.add_space(18.0);
                 section_title(ui, "Quick actions");
                 ui.horizontal_wrapped(|ui| {
-                    if main.user.can(Permission::Upload) && quick(ui, ph::UPLOAD_SIMPLE, t.accent, "Upload files", card)
+                    if main.user.can(Permission::Upload)
+                        && quick(ui, ph::UPLOAD_SIMPLE, t.accent_text, "Upload files", card)
                     {
                         actions.push(Action::OpenUpload);
                     }
-                    if main.user.can(Permission::Upload) && quick(ui, ph::FOLDER_PLUS, t.positive, "New folder", card) {
+                    if main.user.can(Permission::Upload)
+                        && quick(ui, ph::FOLDER_PLUS, t.positive_text, "New folder", card)
+                    {
                         go = Some((Section::Files, Place::Folder));
                         actions.push(Action::NewFolder);
                     }
-                    if quick(ui, ph::SHARE_NETWORK, t.accent, "Shared", card) {
+                    if quick(ui, ph::SHARE_NETWORK, t.accent_text, "Shared", card) {
                         go = Some((Section::Shared, Place::Shared));
                     }
                     if quick(ui, ph::STAR, t.warning, "Starred", card) {
@@ -163,7 +169,7 @@ fn recent(main: &crate::app::Main, ui: &mut Ui, t: &crate::theme::Tokens, action
     egui::Frame::new()
         .fill(t.surface)
         .stroke(Stroke::new(1.0, t.separator))
-        .corner_radius(CornerRadius::same(18))
+        .corner_radius(CornerRadius::same(theme::RADIUS_LG))
         .inner_margin(egui::Margin::same(20))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -179,12 +185,10 @@ fn recent(main: &crate::app::Main, ui: &mut Ui, t: &crate::theme::Tokens, action
             let now = jiff::Timestamp::now();
             for item in &main.dashboard.recent {
                 let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 54.0), Sense::click());
-                if response.hovered() {
-                    ui.painter().rect_filled(rect, 12.0, t.fill_quaternary);
-                }
+                widgets::surface(ui, &response, rect, theme::RADIUS_MD, &item.name, widgets::Skin::plain(t));
                 let opening = crate::files::opening::look(ui.ctx(), &item.id);
                 let icon = egui::Rect::from_center_size(rect.left_center() + Vec2::new(21.0, 0.0), Vec2::splat(26.0));
-                crate::files::opening::paint(ui.painter(), rect, 12, icon, opening, t);
+                crate::files::opening::paint(ui.painter(), rect, theme::RADIUS_MD, icon, opening, t);
                 let icon = crate::files::opening::icon_rect(icon, opening);
                 icons::file(ui.painter(), icon, t, &item.name, item.mime_type.as_deref());
                 // A long name stops at the card's edge, as in the file list.
@@ -193,7 +197,7 @@ fn recent(main: &crate::app::Main, ui: &mut Ui, t: &crate::theme::Tokens, action
                     rect.left_center() + Vec2::new(44.0, -10.0),
                     Align2::LEFT_CENTER,
                     &item.name,
-                    FontId::new(15.0, theme::semibold()),
+                    FontId::new(14.0, theme::semibold()),
                     t.label,
                 );
                 let opened = opened_line(item, now, &main.user.id);
@@ -210,17 +214,15 @@ fn recent(main: &crate::app::Main, ui: &mut Ui, t: &crate::theme::Tokens, action
                 }
                 let item = item.clone();
                 response.context_menu(|ui| {
-                    if ui.button(format!("{}  Open", ph::ARROW_SQUARE_OUT)).clicked() {
+                    ui.set_width(200.0);
+                    if widgets::menu_row(ui, ph::ARROW_SQUARE_OUT, "Open", false) {
                         actions.push(Action::Open(item.clone()));
-                        ui.close();
                     }
-                    if ui.button(format!("{}  Show in folder", ph::FOLDER_OPEN)).clicked() {
+                    if widgets::menu_row(ui, ph::FOLDER_OPEN, "Show in folder", false) {
                         actions.push(Action::OpenLocation(item.clone()));
-                        ui.close();
                     }
-                    if ui.button(format!("{}  Download", ph::DOWNLOAD_SIMPLE)).clicked() {
+                    if widgets::menu_row(ui, ph::DOWNLOAD_SIMPLE, "Download", false) {
                         actions.push(Action::Download(vec![item.clone()]));
-                        ui.close();
                     }
                 });
             }

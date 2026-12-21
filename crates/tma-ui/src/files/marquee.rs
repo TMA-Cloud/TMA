@@ -144,9 +144,9 @@ pub fn update(main: &mut Main, ui: &mut Ui, background: &Response, origin: Pos2,
     let view = ui.clip_rect();
     ui.painter().with_clip_rect(view).rect(
         rect.translate(origin.to_vec2()),
-        egui::CornerRadius::same(2),
+        egui::CornerRadius::same(crate::theme::RADIUS_XS),
         t.accent_fill,
-        Stroke::new(1.0, t.accent),
+        Stroke::new(1.0, t.accent_text),
         egui::StrokeKind::Inside,
     );
     // Near the top or bottom edge the list scrolls under the band, by time rather than

@@ -135,6 +135,7 @@ fn dialog_with(
     add: impl FnOnce(&mut egui::Ui),
 ) -> bool {
     let mut closed = false;
+    let width = widgets::dialog_width(ctx, width);
     let response = widgets::modal(ctx, id).show(ctx, |ui| {
         ui.set_min_width(width);
         ui.set_max_width(width);
@@ -167,7 +168,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         Modal::Confirm(c) => {
             let close = dialog(ctx, "confirm", 400.0, &c.title.clone(), |ui| {
                 ui.label(widgets::muted(ui, &c.body));
-                let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                // Enter is a yes only from the dialog itself; on a control, Tab brought it there.
+                let enter = ui.memory(|m| m.focused().is_none()) && ui.input(|i| i.key_pressed(Key::Enter));
                 widgets::dialog_footer(ui, |ui| {
                     let button =
                         if c.danger { widgets::danger(ui, &c.button) } else { widgets::primary(ui, &c.button) };

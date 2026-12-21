@@ -6,6 +6,8 @@
 //! whatever both have is tested for both, and each difference for each.
 #![expect(clippy::unwrap_used, clippy::panic, reason = "tests fail loudly on purpose")]
 
+mod contrast;
+mod feel;
 mod files;
 mod permissions;
 mod server;

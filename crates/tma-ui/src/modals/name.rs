@@ -35,7 +35,10 @@ fn field(ui: &mut Ui, id: &str, name: &mut String, fresh: &mut bool, selected: u
         .margin(egui::Margin::symmetric(10, 8))
         .font(egui::FontId::proportional(14.0));
     let response = widgets::bordered_field(ui, edit);
-    response.request_focus();
+    // The field takes the keyboard back when nothing has it, but Tab may leave for the buttons.
+    if ui.memory(|m| m.focused().is_none()) && !ui.input(|i| i.key_pressed(Key::Tab)) {
+        response.request_focus();
+    }
     // The line under the field keeps its height, so the dialog does not jump as a problem comes and goes.
     ui.add_space(4.0);
     let (text, color) = match problem {

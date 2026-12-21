@@ -1,13 +1,14 @@
 //! The phone and tablet frame, as the web app had it: a compact top bar with
 //! the place's title, upload and the account menu, and a tab bar at the bottom.
 
-use egui::{Align, Align2, CornerRadius, FontId, Layout, Margin, RichText, Sense, Stroke, Vec2};
+use egui::{Align, Align2, FontId, Layout, Margin, RichText, Sense, Stroke, Vec2};
 
 use super::{navigate, round_icon};
 use crate::app::{App, Screen, Section};
 use crate::files::{Action, Place, run_action};
 use crate::icons::{self, ph};
 use crate::theme::{self, ThemeChoice, Weight};
+use crate::widgets::{self, Skin};
 
 const TABS: [(Section, Place, &str, &str); 6] = [
     (Section::Dashboard, Place::Folder, ph::HOUSE, "Home"),
@@ -36,14 +37,17 @@ pub(super) fn top_bar(app: &mut App, root: &mut egui::Ui) {
         .show_separator_line(false)
         .frame(egui::Frame::new().fill(t.canvas).inner_margin(Margin::symmetric(14, 8)))
         .show(root, |ui| {
+            // As tall as its tallest button from the start, so the title is level with them.
+            ui.spacing_mut().interact_size.y = 36.0;
             ui.horizontal(|ui| {
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
                 icons::logo(ui.painter(), rect, &t);
-                ui.add(egui::Label::new(RichText::new(title(main)).size(17.0).semibold().color(t.label)).truncate());
+                ui.add(egui::Label::new(RichText::new(title(main)).size(18.0).semibold().color(t.label)).truncate());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let name =
                         main.user.name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| main.user.email.clone());
-                    let (rect, menu) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+                    let (rect, menu) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
+                    widgets::surface(ui, &menu, rect, rect.height() / 2.0, "Account", Skin::plain(&t));
                     icons::avatar(ui.painter(), rect.center(), 14.0, &name, &t);
                     egui::Popup::menu(&menu).show(|ui| {
                         ui.set_min_width(200.0);
@@ -53,13 +57,10 @@ pub(super) fn top_bar(app: &mut App, root: &mut egui::Ui) {
                         } else {
                             (ph::MOON, "Dark mode", ThemeChoice::Dark)
                         };
-                        if ui.button(format!("{icon}  {label}")).clicked() {
+                        if widgets::menu_row(ui, icon, label, false) {
                             app.prefs.theme = next;
                         }
-                        let out = RichText::new(format!("{}  Sign out", ph::SIGN_OUT)).color(t.destructive_text);
-                        if ui.button(out).clicked() {
-                            sign_out = true;
-                        }
+                        sign_out = widgets::menu_row(ui, ph::SIGN_OUT, "Sign out", true);
                     });
                     if main.user.can(tma_core::Permission::Upload)
                         && round_icon(ui, ph::UPLOAD_SIMPLE, "Upload").clicked()
@@ -73,7 +74,7 @@ pub(super) fn top_bar(app: &mut App, root: &mut egui::Ui) {
             });
             if search_open {
                 let (_, query) =
-                    crate::widgets::search_field(ui, &mut main.search, "Search files and folders", f32::INFINITY, &t);
+                    widgets::search_field(ui, &mut main.search, "Search files and folders", f32::INFINITY, &t);
                 if query.is_some() {
                     search = query;
                 }
@@ -99,7 +100,7 @@ pub(super) fn tab_bar(app: &mut App, root: &mut egui::Ui) {
     let Screen::Main(main) = &mut app.screen else { return };
     let current = main.section;
     egui::Panel::bottom("tab-bar")
-        .exact_size(60.0)
+        .exact_size(widgets::TAB_BAR)
         .show_separator_line(false)
         .frame(egui::Frame::new().fill(t.surface))
         .show(root, |ui| {
@@ -113,19 +114,11 @@ pub(super) fn tab_bar(app: &mut App, root: &mut egui::Ui) {
                 );
                 let response = ui.interact(rect, egui::Id::unique(("tab", i)), Sense::click());
                 let active = current == *section;
-                let color = if active { t.accent } else { t.label_tertiary };
-                if active {
-                    let pill = egui::Rect::from_center_size(rect.center() - Vec2::new(0.0, 9.0), Vec2::new(44.0, 26.0));
-                    ui.painter().rect_filled(pill, CornerRadius::same(13), t.accent_fill);
-                }
-                ui.painter().text(
-                    rect.center() - Vec2::new(0.0, 9.0),
-                    Align2::CENTER_CENTER,
-                    *icon,
-                    FontId::proportional(19.0),
-                    color,
-                );
-                let font = FontId::new(11.0, if active { theme::semibold() } else { egui::FontFamily::Proportional });
+                let color = if active { t.accent_text } else { t.label_tertiary };
+                let pill = egui::Rect::from_center_size(rect.center() - Vec2::new(0.0, 9.0), Vec2::new(44.0, 26.0));
+                widgets::surface(ui, &response, pill, pill.height() / 2.0, label, Skin::choice(&t, active));
+                crate::icons::glyph(ui.painter(), rect.center() - Vec2::new(0.0, 9.0), icon, 20.0, color);
+                let font = FontId::new(12.0, if active { theme::semibold() } else { egui::FontFamily::Proportional });
                 ui.painter().text(rect.center() + Vec2::new(0.0, 15.0), Align2::CENTER_CENTER, *label, font, color);
                 if response.clicked() {
                     go = Some((*section, place.clone()));

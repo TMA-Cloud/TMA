@@ -264,10 +264,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if !menu_in_sidebar {
         let pages = pages(main, host_title);
         let current = pages.iter().find(|p| p.0 == main.settings.page).map_or("Settings", |p| p.2);
-        egui::ComboBox::from_id_salt("settings-menu").selected_text(current).width(220.0).show_ui(ui, |ui| {
+        widgets::dropdown(ui, "settings-menu", "Settings page", current, 220.0, |ui| {
             for (page, icon, label) in &pages {
-                if ui.selectable_label(main.settings.page == *page, format!("{icon}  {label}")).clicked() {
+                if widgets::menu_choice(ui, icon, label, main.settings.page == *page) {
                     switch = Some(*page);
+                    ui.close();
                 }
             }
         });
@@ -279,7 +280,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         egui::Frame::new().inner_margin(margin).show(ui, |ui| {
             // A new page fades in and rises a few points, so switching reads as a change of place.
             ui.set_opacity(arrival);
-            ui.add_space((1.0 - arrival) * 8.0);
+            if !crate::widgets::still(ui.ctx()) {
+                ui.add_space((1.0 - arrival) * 8.0);
+            }
             ui.set_width(page_width(ui.available_width()));
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
             page_body(main, &mut app.prefs, &mut *app.host, &app.tasks, ui);

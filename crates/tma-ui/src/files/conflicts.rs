@@ -53,13 +53,13 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let mut choice = None;
     let count = pending.clashes.len();
     let response = widgets::modal(ctx, "upload-conflicts").show(ctx, |ui| {
-        ui.set_width(460.0);
+        ui.set_width(widgets::dialog_width(ctx, 460.0));
         let title = if count == 1 {
             "A file with this name already exists".to_string()
         } else {
             format!("{count} files with these names already exist")
         };
-        ui.label(RichText::new(title).size(17.0).semibold());
+        ui.label(RichText::new(title).size(18.0).semibold());
         ui.add_space(4.0);
         ui.label("Replace keeps the existing file's link and shares. Keep both adds a number to the new file's name.");
         ui.add_space(10.0);
@@ -68,8 +68,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 ui.horizontal(|ui| {
                     ui.add(egui::Label::new(&clash.file.name).truncate()).on_hover_text(&clash.file.name);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.selectable_value(&mut clash.replace, false, "Keep both");
-                        ui.selectable_value(&mut clash.replace, true, "Replace");
+                        widgets::option(ui, &mut clash.replace, false, "Keep both");
+                        widgets::option(ui, &mut clash.replace, true, "Replace");
                     });
                 });
             }

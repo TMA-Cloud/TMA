@@ -53,7 +53,7 @@ fn dashed_border(ui: &Ui, rect: Rect, stroke: Stroke) {
 
 /// A picker button of a fixed width, so a pair centres without measuring.
 fn pick(ui: &mut Ui, icon: &str, label: &str) -> bool {
-    ui.add_sized([PICK_WIDTH, 32.0], egui::Button::new(format!("{icon}  {label}")).corner_radius(16)).clicked()
+    ui.add(widgets::Button::secondary(format!("{icon}  {label}")).min_width(PICK_WIDTH)).clicked()
 }
 
 /// The drop zone, tall and explanatory while the list is empty, a strip after.
@@ -63,16 +63,14 @@ fn zone(ui: &mut Ui, empty: bool, outcome: &mut Option<Outcome>) {
     let height = if empty { 190.0 } else { 52.0 };
     let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
     let active = hovering || response.hovered();
-    ui.painter().rect_filled(rect, 14.0, if active { t.accent_fill } else { t.fill_quaternary });
-    dashed_border(ui, rect.shrink(1.0), Stroke::new(1.5, if active { t.accent } else { t.separator_strong }));
-    if response.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
+    let rest = if hovering { t.accent_fill } else { t.fill_quaternary };
+    let skin = widgets::Skin { rest, selected: None, ..widgets::Skin::choice(&t, true) };
+    widgets::surface(ui, &response, rect, crate::theme::RADIUS_MD, "Choose files to upload", skin);
+    dashed_border(ui, rect.shrink(1.0), Stroke::new(1.5, if active { t.accent_text } else { t.separator_strong }));
     if empty {
         let top = rect.center_top();
         ui.painter().circle_filled(top + Vec2::new(0.0, 44.0), 24.0, t.accent_fill);
-        let font = FontId::proportional(24.0);
-        ui.painter().text(top + Vec2::new(0.0, 44.0), Align2::CENTER_CENTER, ph::CLOUD_ARROW_UP, font, t.accent);
+        crate::icons::glyph(ui.painter(), top + Vec2::new(0.0, 44.0), ph::CLOUD_ARROW_UP, 24.0, t.accent_text);
         let title = FontId::new(14.0, crate::theme::semibold());
         ui.painter().text(
             top + Vec2::new(0.0, 88.0),
@@ -129,7 +127,7 @@ fn pickers(ui: &mut Ui, outcome: &mut Option<Outcome>) {
 fn row(ui: &mut Ui, t: &Tokens, file: &UploadFile, max: i64) -> bool {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW), Sense::hover());
     if response.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(8), t.fill_quaternary);
+        ui.painter().rect_filled(rect, CornerRadius::same(crate::theme::RADIUS_SM), t.fill_quaternary);
     }
     let icon = Rect::from_center_size(rect.left_center() + Vec2::new(18.0, 0.0), Vec2::splat(20.0));
     icons::file(ui.painter(), icon, t, &file.name, None);
@@ -156,10 +154,8 @@ fn row(ui: &mut Ui, t: &Tokens, file: &UploadFile, max: i64) -> bool {
         let limit = tma_core::format::file_size(max);
         response.on_hover_text(format!("Larger than the {limit} upload limit; it will be skipped"));
     }
-    let remove = Rect::from_center_size(egui::pos2(rect.right() - 16.0, rect.center().y), Vec2::splat(24.0));
-    ui.put(remove, egui::Button::new(RichText::new(ph::X).size(13.0).color(t.label_tertiary)).frame(false))
-        .on_hover_text("Remove")
-        .clicked()
+    let remove = Rect::from_center_size(egui::pos2(rect.right() - 16.0, rect.center().y), Vec2::splat(28.0));
+    ui.put(remove, widgets::IconButton::new(ph::X, "Remove")).clicked()
 }
 
 fn list(ui: &mut Ui, staged: &mut Vec<UploadFile>, max: i64) {
@@ -168,7 +164,7 @@ fn list(ui: &mut Ui, staged: &mut Vec<UploadFile>, max: i64) {
     egui::Frame::new()
         .fill(t.surface_raised)
         .stroke(Stroke::new(1.0, t.separator))
-        .corner_radius(CornerRadius::same(12))
+        .corner_radius(CornerRadius::same(crate::theme::RADIUS_MD))
         .inner_margin(egui::Margin::same(4))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -205,7 +201,7 @@ fn footer(ui: &mut Ui, staged: &mut Vec<UploadFile>, max: i64, outcome: &mut Opt
             if over > 0 {
                 ui.label(RichText::new(format!("· {over} too large")).size(13.0).color(t.destructive_text));
             }
-            if ui.add(egui::Button::new(RichText::new("Clear").size(13.0).color(t.accent)).frame(false)).clicked() {
+            if widgets::ghost(ui, RichText::new("Clear").size(13.0).color(t.accent_text)).clicked() {
                 staged.clear();
             }
         }
