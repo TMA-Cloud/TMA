@@ -7,6 +7,8 @@ use tma_server::cache::Cache;
 #[tokio::test]
 async fn invalidation_blocks_stale_fills() {
     let Some(url) = std::env::var("TMA_TEST_REDIS_URL").ok().filter(|v| !v.is_empty()) else {
+        let required = std::env::var("TMA_TEST_REQUIRED").is_ok_and(|v| !v.is_empty());
+        assert!(!required, "TMA_TEST_REDIS_URL is not set");
         eprintln!("skipped: TMA_TEST_REDIS_URL not set");
         return;
     };

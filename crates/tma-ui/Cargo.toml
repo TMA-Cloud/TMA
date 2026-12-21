@@ -31,3 +31,5 @@ js-sys = "0.3"
 web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlElement", "HtmlAnchorElement", "Location", "File", "FileList", "Blob", "Url", "Node", "HtmlFormElement", "HtmlHeadElement", "HtmlInputElement", "EventTarget", "DomRect", "Event", "KeyboardEvent", "PageTransitionEvent"] }
 
 [dev-dependencies]
+axum = "0.8"
+tokio = { workspace = true }

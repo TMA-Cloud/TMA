@@ -272,7 +272,9 @@ fn libreoffice_saves_replace_in_place() {
     let id = mock.find(None, "notes.odt").unwrap();
     save(&core, "\\lu12345.tmp", b"v2");
     assert!(mock.find(None, "lu12345.tmp").is_none(), "the temporary copy stays local");
-    core.rename("\\lu12345.tmp", "\\notes.odt").unwrap();
+    core.rename("\\lu12345.tmp", "\\lu67890.tmp").unwrap();
+    assert!(mock.find(None, "lu67890.tmp").is_none(), "under another temporary name too");
+    core.rename("\\lu67890.tmp", "\\notes.odt").unwrap();
     assert_eq!(names(&mock), ["notes.odt"]);
     assert_eq!(mock.bytes(&id), b"v2");
 }

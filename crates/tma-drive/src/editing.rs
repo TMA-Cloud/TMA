@@ -100,7 +100,7 @@ mod tests {
         assert!(window_shows("Quarterly Report - Paint", "Quarterly Report.png"));
         assert!(!window_shows("Quarterly Reports - Paint", "Quarterly Report.png"), "a longer word is another name");
         assert!(!window_shows("Notepad", "a.txt"));
-        assert!(!window_shows("Docs - Google Chrome", "doc.txt"), "short stems never match alone");
+        assert!(!window_shows("Doc - Google Chrome", "doc.txt"), "short stems never match alone");
     }
 
     #[test]

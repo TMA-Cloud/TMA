@@ -136,8 +136,12 @@ Layers: `routes → services / models → storage / crypto / util / config`.
   at build time and applied at startup under an advisory lock, each atomically.
   Never edit a migration that has shipped; add a new one.
 - Dynamic SQL goes through `sqlx::AssertSqlSafe` and never interpolates input.
-- Tests: unit tests next to the code; `tests/api.rs` is the end-to-end suite
-  (real Postgres, Redis and an S3 bucket via `TMA_TEST_*` variables).
+- Tests: unit tests next to the code; `tests/api/` is the end-to-end suite (real
+  Postgres, Redis and an S3 bucket via `TMA_TEST_*` variables). Each test starts
+  its own server on its own database and bucket (`harness.rs`). Without the
+  variables the suite skips itself; `TMA_TEST_REQUIRED=1` makes that a failure.
+- **Every new route needs an end-to-end test**: `zz_routes.rs` fails while a
+  registered route has not given some test a good answer.
 
 ## crates/tma-ui
 
@@ -159,6 +163,10 @@ Layers: `routes → services / models → storage / crypto / util / config`.
 - Host differences (sessions, links, Cloud Drive, edit in app) go through the
   `Host` trait; platform differences (pickers, downloads) through `platform.rs`.
 - Everything must build for `wasm32-unknown-unknown` (`cargo xtask wasm`).
+- **`tests/apps/` clicks through the interface as both apps** (web and desktop)
+  against an in-memory server, with no window. A feature, or a difference between
+  the two apps, gets its test there; the API client's transfers are tested in
+  `crates/tma-client/tests/`.
 
 ## crates/tma-drive
 
@@ -208,7 +216,7 @@ The wiki is a separate repo (TMA-Cloud/Wiki), checked out next to this one. Its
 | Format, lint, test | `cargo xtask ci` (rustfmt and Prettier, house rules, clippy `-D warnings`, tests, wasm lint) |
 | Format everything  | `cargo xtask fmt` (Prettier 3.10.1 through npx for Markdown, YAML, JSON, HTML, CSS)          |
 | Demo instance      | `cargo xtask demo [--desktop]` (Docker): seeded server on :3100; test UI changes there       |
-| Server end to end  | `cargo test -p tma-server --test api` with the `TMA_TEST_*` vars                             |
+| Server end to end  | `cargo test -p tma-server --test api --test cache` with the `TMA_TEST_*` vars                |
 | Web app            | `cd apps/tma-cloud-web && trunk build --release`                                             |
 | Desktop installers | `cargo xtask package` (needs `cargo install cargo-packager`)                                 |
 | Dependencies       | `cargo deny check` (advisories, licenses, sources; see `deny.toml`)                          |

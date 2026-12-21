@@ -1,93 +1,10 @@
-//! End-to-end API tests: the real server and worker against Postgres, Redis and
-//! an S3 bucket, driven through the same client the apps use.
-//!
-//! Skipped unless `TMA_TEST_DATABASE_URL` and `TMA_TEST_REDIS_URL` are set. The
-//! database is wiped first, so its name must contain "test". Uploads need
-//! `TMA_TEST_S3_ENDPOINT`, `TMA_TEST_S3_ACCESS_KEY`, `TMA_TEST_S3_SECRET_KEY`
-//! and `TMA_TEST_S3_BUCKET` (CI runs RustFS; the bucket is created if missing).
-#![expect(clippy::unwrap_used, clippy::expect_used, reason = "tests fail loudly on purpose")]
+//! The everyday path through one account, from the first sign-up to signing
+//! out everywhere, with the checks that need the state it builds up.
 
-use std::net::SocketAddr;
+use tma_client::{Client, ListQuery, Progress, UploadOptions, View};
+use tma_core::api::{CreateSubUserRequest, SortBy, SortOrder};
 
-use tma_client::{Client, ListQuery, Progress, Source, UploadFile, UploadOptions, View};
-use tma_core::api::{CreateSubUserRequest, SortBy, SortOrder, StorageSettingsInput};
-use tma_server::config::Config;
-use tma_server::crypto::{Keyring, generate_key};
-use tma_server::server::{Role, build_state_with_keyring};
-
-struct Env {
-    database: String,
-    redis: String,
-    s3: Option<(String, String, String, String)>,
-}
-
-fn env() -> Option<Env> {
-    let var = |n: &str| std::env::var(n).ok().filter(|v| !v.is_empty());
-    let database = var("TMA_TEST_DATABASE_URL")?;
-    let redis = var("TMA_TEST_REDIS_URL")?;
-    let s3 = match (
-        var("TMA_TEST_S3_ENDPOINT"),
-        var("TMA_TEST_S3_ACCESS_KEY"),
-        var("TMA_TEST_S3_SECRET_KEY"),
-        var("TMA_TEST_S3_BUCKET"),
-    ) {
-        (Some(e), Some(a), Some(s), Some(b)) => Some((e, a, s, b)),
-        _ => None,
-    };
-    Some(Env { database, redis, s3 })
-}
-
-/// Start the server and worker on a free port; returns its base URL.
-async fn start(env: &Env) -> String {
-    assert!(env.database.contains("test"), "refusing to wipe a database whose name lacks \"test\"");
-    let pool = sqlx::PgPool::connect(&env.database).await.unwrap();
-    sqlx::raw_sql("DROP SCHEMA public CASCADE; CREATE SCHEMA public;").execute(&pool).await.unwrap();
-    pool.close().await;
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let config = Config {
-        production: false,
-        port: addr.port(),
-        listen_address: None,
-        backend_url: Some(format!("http://{addr}")),
-        database_url: env.database.clone(),
-        redis_url: env.redis.clone(),
-        jwt_secret: "integration-test-secret".into(),
-        force_insecure_cookies: true,
-        metrics_allowed_ips: vec!["127.0.0.1".into()],
-        versions_url: "https://tma-cloud.github.io/updates/versions.json".into(),
-        worker_concurrency: 4,
-        web_dist_dir: None,
-        onlyoffice_reject_unauthorized: true,
-        held_cursor_limit: 3,
-    };
-    let keyring = Keyring::from_text(&format!("1:{}", generate_key()), true).unwrap();
-    let state = build_state_with_keyring(config, keyring, Role::Both).await.unwrap();
-    // As `serve` does: opens are written behind by this flusher.
-    state.access.spawn_flusher();
-    let (_tx, rx) = tokio::sync::watch::channel(false);
-    let worker_state = state.clone();
-    tokio::spawn(async move {
-        let _keep = _tx;
-        let _ = tma_server::jobs::worker::run(worker_state, rx).await;
-    });
-    let app = tma_server::routes::router(state);
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await;
-    });
-    format!("http://{addr}")
-}
-
-fn text_file(name: &str, body: &str, dir: Option<&str>) -> UploadFile {
-    UploadFile {
-        name: name.into(),
-        size: body.len() as u64,
-        source: Source::Bytes(body.as_bytes().to_vec().into()),
-        modified_ms: None,
-        relative_dir: dir.map(String::from),
-    }
-}
+use crate::harness::{Server, text_file};
 
 /// A non-ASCII extension still gets an attachment header, and stored bytes run in a sandbox.
 async fn assert_download_is_sandboxed(client: &Client) {
@@ -407,7 +324,6 @@ async fn assert_refusals_are_heard(owner: &Client, base: &str) {
     assert_eq!(refused.map(|f| f.id).map_err(|e| e.status), Err(403), "the refusal arrives, not a network error");
 }
 
-/// Restoring from the trash and deleting forever are granted separately.
 /// Share links: the public page lists the file and the Shared view shows it;
 /// unsharing removes both. Every listing view builds its own SQL, so each is read.
 async fn assert_share_links(owner: &Client, id: &str) {
@@ -425,6 +341,7 @@ async fn assert_share_links(owner: &Client, id: &str) {
     assert!(!in_shared().await);
 }
 
+/// Restoring from the trash and deleting forever are granted separately.
 async fn assert_trash_grants_are_separate(owner: &Client, base: &str, id: &str) {
     let request = CreateSubUserRequest {
         email: "riley@example.test".into(),
@@ -446,11 +363,9 @@ async fn assert_trash_grants_are_separate(owner: &Client, base: &str, id: &str) 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn full_workflow() {
-    let Some(env) = env() else {
-        eprintln!("skipped: TMA_TEST_DATABASE_URL / TMA_TEST_REDIS_URL not set");
-        return;
-    };
-    let base = start(&env).await;
+    let Some(server) = Server::start("workflow").await else { return };
+    let base = server.base.clone();
+    let database = server.services.database.clone();
     let health = reqwest::get(format!("{base}/health")).await.unwrap();
     assert!(health.status().is_success());
 
@@ -486,33 +401,7 @@ async fn full_workflow() {
     assert_name_order(&admin).await;
     assert_names_are_unique(&admin).await;
 
-    let Some((endpoint, access, secret, bucket)) = env.s3.clone() else {
-        eprintln!("bucket not configured: skipping upload checks");
-        return;
-    };
-    // A fresh S3 server has no buckets; make the test one.
-    let s3 = aws_sdk_s3::Client::from_conf(
-        aws_sdk_s3::Config::builder()
-            .behavior_version_latest()
-            .region(aws_sdk_s3::config::Region::new("us-east-1"))
-            .endpoint_url(&endpoint)
-            .credentials_provider(aws_credential_types::Credentials::new(&access, &secret, None, None, "test"))
-            .force_path_style(true)
-            .build(),
-    );
-    let _ = s3.create_bucket().bucket(&bucket).send().await;
-    let input = StorageSettingsInput {
-        provider: "s3".into(),
-        endpoint: Some(endpoint),
-        region: Some("us-east-1".into()),
-        bucket: Some(bucket),
-        force_path_style: Some(true),
-        access_key_id: Some(access),
-        secret_access_key: Some(secret),
-        expected_version: None,
-    };
-    assert!(admin.test_storage_config(&input).await.unwrap().ok);
-    admin.save_storage_config(&input).await.unwrap();
+    server.connect_bucket(&admin).await;
 
     // Upload, list, download (decrypted), and a folder upload that creates its folders.
     let body = "hello, encrypted world";
@@ -547,8 +436,8 @@ async fn full_workflow() {
     let _ = std::fs::remove_file(&dest);
     assert_stale_saves_are_refused(&admin, &deep.id, replaced.content_version).await;
     assert_edit_locks(&admin, &base, &deep.id).await;
-    assert_browser_sessions_lock(&admin, &env.database, &deep.id).await;
-    assert_change_feed(&admin, &env.database, &docs.id, &item.id).await;
+    assert_browser_sessions_lock(&admin, &database, &deep.id).await;
+    assert_change_feed(&admin, &database, &docs.id, &item.id).await;
     assert_refusals_are_heard(&admin, &base).await;
 
     // Search, stats, star.
@@ -618,7 +507,7 @@ async fn full_workflow() {
     assert_recent_names_opener(&admin, &sam, &item.id).await;
     assert_trash_grants_are_separate(&admin, &base, &item.id).await;
 
-    assert_counters_stay_exact(&admin, &env.database).await;
+    assert_counters_stay_exact(&admin, &database).await;
 
     // Sessions: signing out everywhere ends this client's session too.
     assert!(!admin.sessions(false).await.unwrap().sessions.is_empty());

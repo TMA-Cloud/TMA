@@ -1,0 +1,224 @@
+//! An app running without a window: frames on demand, input by what is on screen.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use egui::epaint::Shape;
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect};
+use tma_client::Client;
+use tma_core::api::FileItem;
+use tma_ui::{App, Host, HostKind, Prefs, SavedSession, Tasks};
+
+use crate::server::Server;
+
+/// What the app asked of the computer it runs on.
+#[derive(Default)]
+pub struct Computer {
+    pub opened_urls: Vec<String>,
+    pub edited: Vec<String>,
+    pub saved: Option<SavedSession>,
+    /// Files another app copied, and how often the clipboard was written.
+    pub clipboard: (Vec<PathBuf>, u64),
+}
+
+struct TestHost {
+    kind: HostKind,
+    computer: Arc<Mutex<Computer>>,
+}
+
+impl Host for TestHost {
+    fn kind(&self) -> HostKind {
+        self.kind
+    }
+
+    fn open_url(&self, url: &str) {
+        self.computer.lock().unwrap().opened_urls.push(url.to_string());
+    }
+
+    fn saved_session(&self) -> Option<SavedSession> {
+        self.computer.lock().unwrap().saved.clone()
+    }
+
+    fn save_session(&mut self, session: Option<&SavedSession>) {
+        self.computer.lock().unwrap().saved = session.cloned();
+    }
+
+    fn settings_title(&self) -> Option<&'static str> {
+        (self.kind == HostKind::Desktop).then_some("Desktop app")
+    }
+
+    fn edit_in_app(&mut self, _client: &Client, file: &FileItem, _tasks: &Tasks) -> bool {
+        self.computer.lock().unwrap().edited.push(file.name.clone());
+        self.kind == HostKind::Desktop
+    }
+
+    fn clipboard_has_files(&self) -> bool {
+        !self.computer.lock().unwrap().clipboard.0.is_empty()
+    }
+
+    fn clipboard_files(&self) -> Vec<PathBuf> {
+        self.computer.lock().unwrap().clipboard.0.clone()
+    }
+
+    fn clipboard_sequence(&self) -> u64 {
+        self.computer.lock().unwrap().clipboard.1
+    }
+}
+
+pub struct Window {
+    pub app: App,
+    pub computer: Arc<Mutex<Computer>>,
+    ctx: egui::Context,
+    time: f64,
+    texts: Vec<(String, Rect)>,
+}
+
+fn collect(shape: &Shape, clip: Rect, out: &mut Vec<(String, Rect)>) {
+    match shape {
+        Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, clip, out)),
+        Shape::Text(text) => {
+            let rect = text.visual_bounding_rect();
+            if clip.intersects(rect) {
+                out.push((text.galley.text().to_string(), rect));
+            }
+        }
+        _ => {}
+    }
+}
+
+impl Window {
+    /// The app as it starts, with what an earlier run saved.
+    pub fn start(kind: HostKind, saved: Option<SavedSession>) -> Self {
+        let ctx = egui::Context::default();
+        let computer = Arc::new(Mutex::new(Computer { saved, ..Computer::default() }));
+        let host = TestHost { kind, computer: computer.clone() };
+        let app = App::new(&ctx, Box::new(host), Prefs::default(), None);
+        let mut window = Self { app, computer, ctx, time: 0.0, texts: Vec::new() };
+        window.frames(3);
+        window
+    }
+
+    /// The app already signed in to `server`, showing My Files.
+    pub fn signed_in(kind: HostKind, server: &Server) -> Self {
+        let mut window = Self::start(kind, None);
+        let client = Client::new(&server.base).unwrap();
+        client.restore_session("signed-in");
+        let user = server.state().user.clone();
+        window.app.enter(client, user);
+        window.see("Budget.xlsx");
+        window
+    }
+
+    fn frame(&mut self, mut events: Vec<Event>, modifiers: Modifiers) {
+        self.time += 0.05;
+        events.insert(0, Event::ModifiersChanged(modifiers));
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+            time: Some(self.time),
+            events,
+            ..egui::RawInput::default()
+        };
+        let app = &mut self.app;
+        let mut output = self.ctx.run_ui(input, |ui| app.ui(ui));
+        self.texts.clear();
+        for clipped in std::mem::take(&mut output.shapes) {
+            collect(&clipped.shape, clipped.clip_rect, &mut self.texts);
+        }
+        output.drop_without_applying_deltas();
+    }
+
+    pub fn frames(&mut self, count: usize) {
+        for _ in 0..count {
+            self.frame(Vec::new(), Modifiers::NONE);
+        }
+    }
+
+    fn find(&self, text: &str) -> Option<Rect> {
+        // What is drawn last is on top, so a dialog's button wins over one behind it.
+        let exact = self.texts.iter().rev().find(|(t, _)| t == text);
+        exact.or_else(|| self.texts.iter().rev().find(|(t, _)| t.ends_with(text))).map(|(_, rect)| *rect)
+    }
+
+    /// Whether `text` is on screen now, as part of any line.
+    pub fn shows(&self, text: &str) -> bool {
+        self.texts.iter().any(|(t, _)| t.contains(text))
+    }
+
+    /// Whether `text` is a whole line on screen, apart from an icon before it.
+    pub fn shows_line(&self, text: &str) -> bool {
+        self.texts.iter().any(|(t, _)| t == text || t.rsplit("  ").next() == Some(text))
+    }
+
+    /// Run frames until `check` holds; requests are answered in the background meanwhile.
+    pub fn until(&mut self, what: &str, check: impl Fn(&Self) -> bool) {
+        for _ in 0..600 {
+            if check(self) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            self.frames(1);
+        }
+        let texts: Vec<&str> = self.texts.iter().map(|(t, _)| t.as_str()).collect();
+        panic!("never happened: {what}. On screen: {texts:?}");
+    }
+
+    pub fn see(&mut self, text: &str) {
+        self.until(&format!("showing {text:?}"), |w| w.shows(text));
+    }
+
+    pub fn see_gone(&mut self, text: &str) {
+        self.until(&format!("{text:?} going away"), |w| !w.shows(text));
+    }
+
+    fn press(&mut self, at: Pos2, button: PointerButton, modifiers: Modifiers) {
+        self.frame(vec![Event::PointerMoved(at)], modifiers);
+        for pressed in [true, false] {
+            self.frame(vec![Event::PointerButton { pos: at, button, pressed, modifiers }], modifiers);
+        }
+    }
+
+    fn click_with(&mut self, text: &str, button: PointerButton, modifiers: Modifiers) {
+        self.see(text);
+        let at = self.find(text).unwrap_or_else(|| panic!("{text:?} is only part of a line")).center();
+        self.press(at, button, modifiers);
+        self.frames(8);
+    }
+
+    pub fn click(&mut self, text: &str) {
+        self.click_with(text, PointerButton::Primary, Modifiers::NONE);
+    }
+
+    pub fn right_click(&mut self, text: &str) {
+        self.click_with(text, PointerButton::Secondary, Modifiers::NONE);
+    }
+
+    pub fn double_click(&mut self, text: &str) {
+        let at = self.find(text).unwrap().center();
+        self.press(at, PointerButton::Primary, Modifiers::NONE);
+        self.press(at, PointerButton::Primary, Modifiers::NONE);
+        self.frames(8);
+    }
+
+    pub fn key(&mut self, modifiers: Modifiers, key: Key) {
+        for pressed in [true, false] {
+            let event = Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+            self.frame(vec![event], modifiers);
+        }
+        self.frames(8);
+    }
+
+    pub fn type_text(&mut self, text: &str) {
+        self.frame(vec![Event::Text(text.to_string())], Modifiers::NONE);
+        self.frames(2);
+    }
+
+    /// Type into the field under the label `label`, replacing what it holds.
+    pub fn fill(&mut self, label: &str, text: &str) {
+        self.see(label);
+        let at = self.find(label).unwrap().left_bottom() + egui::vec2(40.0, 26.0);
+        self.press(at, PointerButton::Primary, Modifiers::NONE);
+        self.key(Modifiers::COMMAND, Key::A);
+        self.type_text(text);
+    }
+}

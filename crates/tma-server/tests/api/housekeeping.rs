@@ -1,0 +1,151 @@
+//! What the worker cleans up by itself, orphan review, and the audit log.
+
+use serde_json::{Value, json};
+use tma_client::View;
+use tma_server::jobs::queues;
+
+use crate::harness::{ADMIN, Server, eventually, names, put, read};
+
+/// Run one scheduled task now and return what it did.
+async fn run_task(server: &Server, task: &str) -> Value {
+    let id = server.state.jobs.send(queues::MAINTENANCE, json!({ "task": task }), None, 0).await.unwrap();
+    for _ in 0..100 {
+        let job = server.state.jobs.get(queues::MAINTENANCE, id).await.unwrap().unwrap();
+        match job.state.as_str() {
+            "completed" => return job.output.unwrap_or_default(),
+            "failed" => panic!("{task} failed: {:?}", job.error),
+            _ => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+        }
+    }
+    let job = server.state.jobs.get(queues::MAINTENANCE, id).await.unwrap().unwrap();
+    panic!("{task} never finished: {} {:?}", job.state, job.error);
+}
+
+/// A job whose wake-up was lost with the worker's connection runs once that is back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_wake_up_does_not_delay_jobs() {
+    let Some((server, _)) = Server::with_storage("lost_wake_up").await else { return };
+    run_task(&server, "cleanup-audit-log").await;
+    let pause = || tokio::time::sleep(std::time::Duration::from_millis(500));
+    pause().await;
+    // Written without the NOTIFY that `send` adds, as if it had gone unheard.
+    let unheard = r#"(gen_random_uuid(), 'background-maintenance', '{"task":"cleanup-audit-log"}', 'unheard')"#;
+    server.sql(&format!("INSERT INTO job_queue(id, queue, data, singleton_key) VALUES {unheard}")).await;
+    pause().await;
+    let done = "SELECT COUNT(*) FROM job_queue WHERE singleton_key = 'unheard' AND state = 'completed'";
+    assert_eq!(server.count(done).await, 0, "the idle worker does not know of it");
+    let listening = "FROM pg_stat_activity WHERE datname = current_database() AND query LIKE 'LISTEN%'";
+    assert_eq!(server.sql(&format!("SELECT pg_terminate_backend(pid) {listening}")).await, 1);
+    eventually("the job runs", || async { server.count(done).await == 1 }).await;
+}
+
+/// Each task removes what is past its time and nothing younger.
+#[tokio::test(flavor = "multi_thread")]
+async fn scheduled_tasks_remove_only_what_is_old() {
+    let Some((server, admin)) = Server::with_storage("housekeeping").await else { return };
+    let old = put(&admin, "old.txt", "old", None).await.id;
+    let recent = put(&admin, "recent.txt", "recent", None).await.id;
+    let expired = put(&admin, "expired.txt", "expired", None).await.id;
+    let shared = put(&admin, "shared.txt", "shared", None).await.id;
+    admin.trash(&[old.clone(), recent.clone()]).await.unwrap();
+    server.sql(&format!("UPDATE files SET deleted_at = NOW() - INTERVAL '16 days' WHERE id = '{old}'")).await;
+    server.sql(&format!("UPDATE files SET deleted_at = NOW() - INTERVAL '14 days' WHERE id = '{recent}'")).await;
+    assert_eq!(run_task(&server, "cleanup-expired-trash").await["files"], 1);
+    assert_eq!(names(&admin, View::Trash).await, ["recent.txt"]);
+    assert_eq!(server.objects().await.len(), 3);
+
+    admin.share(&[expired.clone(), shared.clone()], true, None).await.unwrap();
+    let past = "UPDATE share_links SET expires_at = NOW() - INTERVAL '1 hour' WHERE file_id";
+    server.sql(&format!("{past} = '{expired}'")).await;
+    assert_eq!(run_task(&server, "cleanup-expired-share-links").await["deleted"], 1);
+    assert_eq!(names(&admin, View::Shared).await, ["shared.txt"]);
+
+    let idle = server.sign_in(ADMIN).await;
+    let idle_id = idle.sessions(false).await.unwrap().sessions.into_iter().find(|s| s.is_current).unwrap().id;
+    server.sql(&format!("UPDATE sessions SET last_activity = NOW() - INTERVAL '31 days' WHERE id = '{idle_id}'")).await;
+    assert_eq!(run_task(&server, "cleanup-old-sessions").await["deleted"], 1);
+    admin.profile().await.unwrap();
+
+    admin.session_heartbeat().await.unwrap();
+    assert_eq!(run_task(&server, "cleanup-client-heartbeats").await["deleted"], 0);
+    server.sql("UPDATE client_heartbeats SET last_seen_at = NOW() - INTERVAL '11 minutes'").await;
+    assert_eq!(run_task(&server, "cleanup-client-heartbeats").await["deleted"], 1);
+
+    eventually("the audit log is written", || async { server.count("SELECT COUNT(*) FROM audit_log").await > 0 }).await;
+    let insert = "INSERT INTO audit_log(request_id, action, status, created_at) VALUES";
+    server.sql(&format!("{insert} ('old', 'test', 'success', NOW() - INTERVAL '31 days')")).await;
+    server.sql(&format!("{insert} ('new', 'test', 'success', NOW() - INTERVAL '29 days')")).await;
+    assert_eq!(run_task(&server, "cleanup-audit-log").await["deleted"], 1);
+    assert_eq!(server.count("SELECT COUNT(*) FROM audit_log WHERE request_id = 'new'").await, 1);
+
+    assert_eq!(run_task(&server, "reconcile-folder-aggregates").await["corrected"], 0);
+    for task in [
+        "cleanup-file-operation-results",
+        "cleanup-bulk-import-manifests",
+        "cleanup-file-changes",
+        "cleanup-storage-reservations",
+    ] {
+        run_task(&server, task).await;
+    }
+    assert_eq!(read(&admin, &shared).await, "shared");
+}
+
+/// An orphan is reported and deleted only when it is old, unreferenced and picked.
+#[tokio::test(flavor = "multi_thread")]
+async fn orphans_are_found_and_deleted_on_request() {
+    let Some((server, admin)) = Server::with_storage("orphans").await else { return };
+    let lost = put(&admin, "lost.txt", "lost", None).await.id;
+    let fine = put(&admin, "fine.txt", "fine", None).await.id;
+    let (s3, bucket) = (server.s3(), server.services.bucket.clone());
+    let path: String = sqlx::query_scalar("SELECT path FROM files WHERE id = $1")
+        .bind(&lost)
+        .fetch_one(&server.state.pool)
+        .await
+        .unwrap();
+    s3.delete_object().bucket(&bucket).key(&path).send().await.unwrap();
+    s3.put_object().bucket(&bucket).key("stray.bin").body(b"stray".to_vec().into()).send().await.unwrap();
+    server.sql("UPDATE files SET created_at = NOW() - INTERVAL '2 days'").await;
+
+    let report = admin.scan_orphans(None).await.unwrap();
+    assert_eq!(report.grace_minutes, 1440);
+    let missing: Vec<&str> = report.database_orphans.items.iter().map(|o| o.id.as_str()).collect();
+    assert_eq!(missing, [lost.as_str()]);
+    assert!(report.storage_orphans.items.is_empty(), "the stray object may be an upload still going");
+    assert_eq!(report.totals.skipped_too_recent, 1);
+
+    let fine_path = server.objects().await.into_iter().find(|k| k != "stray.bin").unwrap();
+    let keys = ["stray.bin".to_string(), fine_path.clone()];
+    let outcome = admin.delete_orphans(&keys, &[lost, fine.clone()], 60).await.unwrap();
+    assert_eq!(outcome.storage.deleted, 0, "one too recent, one in use: {outcome:?}");
+    assert_eq!(outcome.database.deleted, 1, "only the row whose bytes are gone: {outcome:?}");
+    assert!(server.objects().await.contains(&fine_path));
+    assert_eq!(names(&admin, View::Folder(None)).await, ["fine.txt"]);
+    assert_eq!(read(&admin, &fine).await, "fine");
+
+    assert_eq!(server.call(Some(&admin), "GET", "/api/user/orphans?graceMinutes=59", Value::Null).await.0, 422);
+    assert_eq!(server.call(Some(&admin), "POST", "/api/user/orphans/delete", json!({})).await.0, 400);
+}
+
+/// Who did what, including what was refused, with no secrets in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn actions_are_audited() {
+    let Some((server, admin)) = Server::with_storage("audit").await else { return };
+    let (sam, created) = server.sub_user(&admin, "sam@example.test", &["files.download"]).await;
+    let file = put(&admin, "a.txt", "a", None).await.id;
+    read(&sam, &file).await;
+    sam.create_folder("No", None).await.unwrap_err();
+    server.client().login(ADMIN, "a-wrong-password", None).await.unwrap_err();
+    let row = |action: &'static str, status: &'static str, user: Option<String>| {
+        let sql =
+            "SELECT COUNT(*) FROM audit_log WHERE action = $1 AND status = $2 AND user_id IS NOT DISTINCT FROM $3";
+        let query = sqlx::query_scalar::<_, i64>(sql).bind(action).bind(status).bind(user);
+        async { query.fetch_one(&server.state.pool).await.unwrap() == 1 }
+    };
+    let me = admin.profile().await.unwrap().id;
+    eventually("the upload", || row("file.upload.bulk", "success", Some(me.clone()))).await;
+    eventually("the sub-user's download", || row("file.download", "success", Some(created.id.clone()))).await;
+    eventually("the refusal", || row("account.permission_denied", "failure", Some(created.id.clone()))).await;
+    eventually("the failed sign-in", || row("auth.login.failure", "failure", None)).await;
+    let leaks = "SELECT COUNT(*) FROM audit_log WHERE audit_log::text LIKE '%a-wrong-password%'";
+    assert_eq!(server.count(leaks).await, 0);
+}

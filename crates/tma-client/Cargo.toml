@@ -33,3 +33,6 @@ wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 web-sys = { version = "0.3", features = ["Window", "Location", "EventSource", "EventSourceInit", "MessageEvent", "Event", "RequestInit", "RequestCredentials", "Headers"] }
 gloo-timers = { version = "0.4", features = ["futures"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+axum = "0.8"
