@@ -26,6 +26,6 @@ pub mod widgets;
 
 pub use app::{App, Prefs};
 pub use files::opening;
-pub use host::{Host, HostKind, SavedSession, UpdateMode, WebHost};
+pub use host::{Host, HostKind, SavedSession, UpdateMode, WebHost, session_ended};
 pub use tasks::{Apply, Tasks};
 pub use toast::Toasts;

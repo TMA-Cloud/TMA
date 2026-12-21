@@ -109,14 +109,8 @@ impl Host for DesktopHost {
                 if let Err(err) = client.client_heartbeat(env!("CARGO_PKG_VERSION"), platform(), &client_id).await
                     && err.is_unauthorized()
                 {
-                    // Ended elsewhere (password change, sign out everywhere): show sign-in now, not on the next click.
                     if !stop.load(Ordering::Relaxed) {
-                        notifier.apply(move |app| {
-                            if !stop.load(Ordering::Relaxed) {
-                                app.sign_out();
-                                app.toasts.info("Your session ended. Sign in again.");
-                            }
-                        });
+                        notifier.apply(tma_ui::session_ended(stop));
                     }
                     return;
                 }

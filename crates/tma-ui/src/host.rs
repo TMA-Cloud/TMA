@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tma_client::Client;
 use tma_core::api::{FileItem, User};
 
+use crate::app::App;
 use crate::tasks::Tasks;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +111,18 @@ pub trait Host {
     fn tick(&mut self, _ctx: &egui::Context, _tasks: &Tasks) {}
 }
 
+/// What a heartbeat refused as signed out does: the session ended elsewhere (a password change,
+/// sign out everywhere, a demo seeded afresh), so show sign-in now, not on the next click. `stop`
+/// is the heartbeat's own flag, so a sign-out that already happened isn't repeated.
+pub fn session_ended(stop: Arc<AtomicBool>) -> impl FnOnce(&mut App) + Send + 'static {
+    move |app| {
+        if !stop.load(Ordering::Relaxed) {
+            app.sign_out();
+            app.toasts.info("Your session ended. Sign in again.");
+        }
+    }
+}
+
 /// Active Sessions shows a tab as online while its last heartbeat is under three minutes old.
 const PRESENCE_EVERY: std::time::Duration = std::time::Duration::from_secs(120);
 
@@ -128,15 +141,21 @@ impl Host for WebHost {
         crate::platform::open_url(url);
     }
 
-    fn signed_in(&mut self, client: &Client, _user: &User, _tasks: &Tasks) {
+    fn signed_in(&mut self, client: &Client, _user: &User, tasks: &Tasks) {
         self.signed_out();
         let stop = Arc::new(AtomicBool::new(false));
         self.presence_stop = Some(stop.clone());
-        let client = client.clone();
+        let (client, tx, ctx) = (client.clone(), tasks.sender(), tasks.ctx().clone());
         tma_client::rt::spawn(async move {
             while !stop.load(Ordering::Relaxed) {
-                if let Err(err) = client.session_heartbeat().await {
-                    log::debug!("Session heartbeat failed: {err}");
+                match client.session_heartbeat().await {
+                    Err(err) if err.is_unauthorized() => {
+                        let _ = tx.send(Box::new(session_ended(stop)));
+                        ctx.request_repaint();
+                        return;
+                    }
+                    Err(err) => log::debug!("Session heartbeat failed: {err}"),
+                    Ok(()) => {}
                 }
                 tma_client::rt::sleep(PRESENCE_EVERY).await;
             }
