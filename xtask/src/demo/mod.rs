@@ -1,7 +1,9 @@
 //! `cargo xtask demo`: a complete local instance with sample accounts and files,
 //! for trying the UI by hand or letting an AI agent drive it in a browser.
 //! Postgres, Redis and an S3 bucket run in Docker (docker-compose.demo.yml); the
-//! server runs from this checkout, is seeded through its API, and keeps running.
+//! server runs from this checkout and is seeded through its API. Each run starts
+//! from empty data and removes everything when it stops, so every test sees the
+//! same fresh instance.
 
 mod content;
 mod seed;
@@ -11,23 +13,25 @@ use std::process::{Child, Command};
 use std::time::Duration;
 
 const COMPOSE: &str = "docker-compose.demo.yml";
+/// The processes a run started, so `demo down` can stop them after the run itself was killed.
+const PIDS: &str = "target/demo.pids";
 const DEFAULT_PORT: u16 = 3100;
-/// A fixed, full-strength key: demo data is throwaway, and a fixed key keeps it readable across runs.
+/// A fixed, full-strength key: demo data is throwaway, and `--keep` reads it on the next run.
 const DEMO_KEY: &str = "7d3c1f0e9b8a76543210fedcba9876543210fedcba9876543210fedcba987654";
 
 struct Options {
-    reset: bool,
+    keep: bool,
     seed_only: bool,
     desktop: bool,
     port: u16,
 }
 
 fn parse(args: &[String]) -> Option<Options> {
-    let mut options = Options { reset: false, seed_only: false, desktop: false, port: DEFAULT_PORT };
+    let mut options = Options { keep: false, seed_only: false, desktop: false, port: DEFAULT_PORT };
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
-            "--reset" => options.reset = true,
+            "--keep" => options.keep = true,
             "--seed-only" => options.seed_only = true,
             "--desktop" => options.desktop = true,
             "--port" => options.port = rest.next()?.parse().ok()?,
@@ -37,12 +41,12 @@ fn parse(args: &[String]) -> Option<Options> {
     Some(options)
 }
 
-const USAGE: &str = "usage: cargo xtask demo [--reset] [--port N] [--seed-only] [--desktop] | demo down";
+const USAGE: &str = "usage: cargo xtask demo [--keep] [--port N] [--seed-only] [--desktop] | demo down";
 
 /// Entry point for `cargo xtask demo ...`; blocks while the server runs.
 pub fn run(args: &[String]) -> bool {
     if args.first().map(String::as_str) == Some("down") {
-        return compose(&["down", "-v"]);
+        return teardown();
     }
     let Some(options) = parse(args) else {
         eprintln!("{USAGE}");
@@ -50,9 +54,13 @@ pub fn run(args: &[String]) -> bool {
     };
     let url = format!("http://localhost:{}", options.port);
     if options.seed_only {
-        return seed_and_report(&url) && (!options.desktop || desktop(&url));
+        return seed_and_report(&url) && (!options.desktop || desktop(&url).is_some());
     }
-    if !services_up(options.reset) {
+    // Whatever a stopped or killed run left behind goes first.
+    if !options.keep && !teardown() {
+        return false;
+    }
+    if !services_up() {
         return false;
     }
     web_app();
@@ -62,13 +70,94 @@ pub fn run(args: &[String]) -> bool {
     let Some(mut server) = start_server(options.port) else {
         return false;
     };
-    let ok = wait_healthy(&url) && seed_and_report(&url) && (!options.desktop || desktop(&url));
-    if !ok {
-        let _ = server.kill();
-        return false;
+    record(&[std::process::id(), server.id()]);
+    let mut app = None;
+    let ok = wait_healthy(&url)
+        && seed_and_report(&url)
+        && (!options.desktop || {
+            app = desktop(&url);
+            if let Some(child) = &app {
+                record(&[std::process::id(), server.id(), child.id()]);
+            }
+            app.is_some()
+        });
+    if ok {
+        println!("Server running at {url}. Ctrl+C stops it and removes the demo.");
+        wait_for_stop(&mut server);
     }
-    println!("Server running at {url} (Ctrl+C stops it; `cargo xtask demo down` deletes the data).");
-    server.wait().map(|s| s.success()).unwrap_or(false)
+    for child in [Some(&mut server), app.as_mut()].into_iter().flatten() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let cleaned = options.keep || teardown();
+    ok && cleaned
+}
+
+/// Until Ctrl+C, or until the server exits on its own.
+fn wait_for_stop(server: &mut Child) {
+    let Some(rt) = runtime() else { return };
+    rt.block_on(async {
+        let ctrl_c = tokio::signal::ctrl_c();
+        tokio::pin!(ctrl_c);
+        loop {
+            tokio::select! {
+                _ = &mut ctrl_c => return,
+                () = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+            if !matches!(server.try_wait(), Ok(None)) {
+                return;
+            }
+        }
+    });
+}
+
+fn record(pids: &[u32]) {
+    let text: Vec<String> = pids.iter().map(u32::to_string).collect();
+    let _ = std::fs::write(PIDS, text.join("\n"));
+}
+
+/// Stop what an earlier run left running (other than this process), by the ids it recorded.
+fn stop_recorded() {
+    let Ok(text) = std::fs::read_to_string(PIDS) else { return };
+    for pid in text.lines().filter_map(|l| l.trim().parse::<u32>().ok()).filter(|p| *p != std::process::id()) {
+        let pid = pid.to_string();
+        // The system may have given a dead run's id to another program since.
+        if !is_demo_process(&pid) {
+            continue;
+        }
+        let _ = if cfg!(windows) {
+            Command::new("taskkill").args(["/PID", &pid, "/F"]).output()
+        } else {
+            Command::new("kill").arg(&pid).output()
+        };
+    }
+    let _ = std::fs::remove_file(PIDS);
+}
+
+fn is_demo_process(pid: &str) -> bool {
+    let output = if cfg!(windows) {
+        Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"]).output()
+    } else {
+        Command::new("ps").args(["-p", pid, "-o", "comm="]).output()
+    };
+    let name = output.map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase()).unwrap_or_default();
+    ["xtask", "tma-server", "tma-cloud"].iter().any(|n| name.contains(n))
+}
+
+/// Remove the demo: its processes, the desktop demo's Cloud Drive folder, then the
+/// containers and their data.
+fn teardown() -> bool {
+    stop_recorded();
+    let app = app_binary();
+    if cfg!(windows) && app.is_file() {
+        // The demo profile unregisters only its own folder; a real drive stays.
+        let _ = Command::new(&app).arg("--forget-drive").env("TMA_CLOUD_DEMO", "http://localhost").status();
+    }
+    compose(&["down", "-v", "--remove-orphans"])
+}
+
+fn app_binary() -> std::path::PathBuf {
+    Path::new("target/debug").join(if cfg!(windows) { "tma-cloud.exe" } else { "tma-cloud" })
 }
 
 fn compose(args: &[&str]) -> bool {
@@ -77,10 +166,7 @@ fn compose(args: &[&str]) -> bool {
     super::run("docker", &all)
 }
 
-fn services_up(reset: bool) -> bool {
-    if reset && !compose(&["down", "-v"]) {
-        return false;
-    }
+fn services_up() -> bool {
     compose(&["up", "-d", "--wait", "postgres", "redis", "rustfs"]) && compose(&["run", "--rm", "bucket"])
 }
 
@@ -131,21 +217,21 @@ fn start_server(port: u16) -> Option<Child> {
 
 /// Build the desktop app and open it in its demo profile ("TMA Cloud Demo"), which keeps
 /// its own settings, saved sign-in and Cloud Drive folder apart from a real install.
-fn desktop(url: &str) -> bool {
+fn desktop(url: &str) -> Option<Child> {
     if !super::run("cargo", &["build", "-p", "tma-cloud"]) {
-        return false;
+        return None;
     }
-    let binary = Path::new("target/debug").join(if cfg!(windows) { "tma-cloud.exe" } else { "tma-cloud" });
+    let binary = app_binary();
     // Signed in as the first user here, so the app opens on its files with no typing.
     let token = runtime().and_then(|rt| rt.block_on(seed::session(url))).unwrap_or_default();
     match Command::new(&binary).env("TMA_CLOUD_DEMO", url).env("TMA_CLOUD_DEMO_TOKEN", &token).spawn() {
-        Ok(_) => {
+        Ok(child) => {
             println!("Desktop app opened as \"TMA Cloud Demo\" on {url}, signed in as {}.", seed::ACCOUNTS[0].2);
-            true
+            Some(child)
         }
         Err(e) => {
             eprintln!("Cannot start {}: {e}", binary.display());
-            false
+            None
         }
     }
 }
@@ -204,7 +290,7 @@ mod tests {
 
     #[test]
     fn parses_flags() {
-        let options = parse(&args(&["--reset", "--port", "3200", "--desktop"])).map(|o| (o.reset, o.desktop, o.port));
+        let options = parse(&args(&["--keep", "--port", "3200", "--desktop"])).map(|o| (o.keep, o.desktop, o.port));
         assert_eq!(options, Some((true, true, 3200)));
         assert!(parse(&args(&["--port"])).is_none());
         assert!(parse(&args(&["--bogus"])).is_none());

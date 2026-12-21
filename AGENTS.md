@@ -160,8 +160,14 @@ bucket in Docker (`docker-compose.demo.yml`), the server from this checkout at
 `http://localhost:3100`, seeded through the API (`xtask/src/demo/`). Accounts:
 `admin@demo.test` (first user), `jordan@demo.test` (member, 1 GB limit),
 `editor@demo.test` and `viewer@demo.test` (sub-users of the admin with different
-permissions); the password is `demo-password`. `--reset` reseeds from scratch,
-`--seed-only` seeds a running server, `cargo xtask demo down` deletes the data.
+permissions); the password is `demo-password`.
+
+The demo is throwaway and yours to manage; no person should have to start or clean
+it up. Every run starts from empty data. Run it as a background task, test, then
+always finish with `cargo xtask demo down`, even when the test failed or you stopped
+the task: it stops the server and the demo app, unregisters the demo's Cloud Drive
+folder, and deletes the containers and their data. Ctrl+C on the run does the same.
+`--keep` keeps the data between runs, `--seed-only` seeds a running server.
 
 - **Web app:** open `http://localhost:3100` in the browser (the `demo` entry in
   `.claude/launch.json` starts everything).
@@ -169,7 +175,7 @@ permissions); the password is `demo-password`. `--reset` reseeds from scratch,
   the admin, with its own settings, saved sign-in and Cloud Drive folder
   (`~/TMA Cloud Demo`), so it runs beside a real install without touching it. egui
   takes only real mouse and keyboard input, so drive it with full-screen computer use.
-  Build first with `cargo build -p tma-cloud`; close the demo window before rebuilding.
+  To rebuild the app, stop the demo first (`cargo xtask demo down`) and start it again.
 
 When a task changes anything the user sees (UI, UX, API responses shown in the UI, Cloud
 Drive), testing it is part of the task:
@@ -182,7 +188,8 @@ Drive), testing it is part of the task:
 3. Look at each screenshot and judge it: is the expected result there, is the text
    right, is anything clipped, overlapping, misaligned or unreadable, does the console
    or server log show errors? Fix what is wrong and screenshot again.
-4. Report what you checked and whether it passed; a task with a failing or unchecked
+4. Run `cargo xtask demo down`.
+5. Report what you checked and whether it passed; a task with a failing or unchecked
    screen is not done. Keep the seed covering new features (settings, file kinds,
    permissions) so the next check can find them.
 

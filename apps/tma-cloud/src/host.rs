@@ -57,10 +57,10 @@ impl Host for DesktopHost {
 
     fn saved_session(&self) -> Option<SavedSession> {
         let server = self.server.clone()?;
-        let token = Self::entry(&server)
-            .and_then(|e| e.get_password().ok())
-            .filter(|t| !t.is_empty())
-            .or_else(|| crate::profile::demo_token().map(String::from));
+        // A demo is seeded fresh each run, so its new session wins over one saved last time.
+        let token = crate::profile::demo_token()
+            .map(String::from)
+            .or_else(|| Self::entry(&server).and_then(|e| e.get_password().ok()).filter(|t| !t.is_empty()));
         Some(SavedSession { server, token })
     }
 

@@ -77,6 +77,15 @@ pub fn forget_all() -> Result<(), String> {
     Ok(())
 }
 
+/// Unregister the drive folder at `folder` only, leaving every other one
+/// registered (the desktop app's demo profile uses this on teardown).
+pub fn forget_folder(folder: &Path) -> Result<(), String> {
+    for path in unregister(Some(folder), None)? {
+        let _ = std::fs::remove_dir(&path);
+    }
+    Ok(())
+}
+
 /// The file in `dir` that stands for server item `id`, by its stamp rather than its name:
 /// a file the server renamed keeps its old name here while a program holds it open.
 pub fn find(dir: &Path, id: &str) -> Option<PathBuf> {

@@ -159,9 +159,14 @@ impl Paths {
 
 /// `tma-cloud --forget-drive`, run by the uninstaller: unregister the Cloud Files
 /// folder so no placeholders are left that can never open again.
+/// In the demo profile only the demo folder goes, so a real drive stays connected.
 #[cfg(windows)]
 pub fn forget() {
-    if let Err(err) = tma_drive::cloud_files::forget_all() {
+    let result = match crate::profile::drive_folder() {
+        Some(folder) => tma_drive::cloud_files::forget_folder(std::path::Path::new(&folder)),
+        None => tma_drive::cloud_files::forget_all(),
+    };
+    if let Err(err) = result {
         log::warn!("Cloud Drive forget: {err}");
     }
 }

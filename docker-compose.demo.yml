@@ -1,6 +1,6 @@
 # Throwaway services for the demo instance that `cargo xtask demo` runs and seeds
 # for people and AI agents to try the app. Development only: fixed passwords,
-# ports bound to 127.0.0.1. Wipe everything with `cargo xtask demo --reset`.
+# ports bound to 127.0.0.1. Each run starts empty; `cargo xtask demo down` removes it all.
 
 name: tma-demo
 
