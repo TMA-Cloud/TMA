@@ -50,7 +50,7 @@ impl Core {
                 Ok(Saved::Replaced(version))
             }
             Err(err) if err == CONFLICT => {
-                let when = chrono::Local::now().format("%Y-%m-%d %H%M").to_string();
+                let when = jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H%M").to_string();
                 let copy = sync_plan::conflict_name(server_name, &when);
                 self.backend.upload(parent, &copy, src)?;
                 log::warn!("{path} changed on the server since it was opened; kept this save as {copy}");

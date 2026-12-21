@@ -115,7 +115,7 @@ pub fn build_session(
     req: &SessionRequest<'_>,
 ) -> anyhow::Result<EditorSession> {
     let file = req.file;
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     let file_token =
         jwt::sign_value(secret, &json!({ "fileId": file.id, "userId": req.owner_id, "iat": now, "exp": now + 600 }))?;
     let base = state.config.backend_url.clone().unwrap_or_else(|| req.request_origin.to_string());
@@ -132,7 +132,7 @@ pub fn build_session(
         Some("light") => customization["uiTheme"] = json!("theme-light"),
         _ => {}
     }
-    let key = format!("{}-{}-{}", req.owner_id, file.id, chrono::Utc::now().timestamp_millis());
+    let key = format!("{}-{}-{}", req.owner_id, file.id, jiff::Timestamp::now().as_millisecond());
     let config = json!({
         "document": { "fileType": file_type, "key": key, "title": file.name, "url": download_url },
         "editorConfig": {

@@ -176,7 +176,7 @@ fn recent(main: &crate::app::Main, ui: &mut Ui, t: &crate::theme::Tokens, action
             if !main.dashboard.loaded {
                 ui.spinner();
             }
-            let now = chrono::Utc::now();
+            let now = jiff::Timestamp::now();
             for item in &main.dashboard.recent {
                 let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 54.0), Sense::click());
                 if response.hovered() {
@@ -229,7 +229,7 @@ fn recent(main: &crate::app::Main, ui: &mut Ui, t: &crate::theme::Tokens, action
 
 /// "Opened 2:18 AM by Sam Rivera": when, and which of the account's people
 /// (the owner or a sub-user) opened it; "by you" for the one signed in.
-fn opened_line(item: &FileItem, now: chrono::DateTime<chrono::Utc>, me: &str) -> String {
+fn opened_line(item: &FileItem, now: jiff::Timestamp, me: &str) -> String {
     let Some(at) = item.accessed_at else { return String::new() };
     let when = format!("Opened {}", tma_core::format::relative_date(at, now));
     match &item.opened_by {
@@ -246,9 +246,11 @@ mod tests {
 
     #[test]
     fn recent_files_say_who_opened_them() {
-        let now = chrono::Utc::now();
-        let mut item = FileItem { accessed_at: Some(now - chrono::Duration::days(30)), ..FileItem::default() };
-        let when = format!("Opened {}", tma_core::format::relative_date(now - chrono::Duration::days(30), now));
+        let now = jiff::Timestamp::now();
+        let mut item =
+            FileItem { accessed_at: Some(now - jiff::SignedDuration::from_hours(24 * 30)), ..FileItem::default() };
+        let when =
+            format!("Opened {}", tma_core::format::relative_date(now - jiff::SignedDuration::from_hours(24 * 30), now));
         assert_eq!(opened_line(&item, now, "me"), when);
         item.opened_by = Some(Opener { id: "sub".into(), name: "Sam Rivera".into() });
         assert_eq!(opened_line(&item, now, "me"), format!("{when} by Sam Rivera"));

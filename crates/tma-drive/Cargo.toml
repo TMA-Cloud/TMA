@@ -19,7 +19,7 @@ mount = ["dep:notify", "dep:windows", "dep:fuser", "dep:libc", "dep:nfsserve", "
 [dependencies]
 tma-client = { workspace = true }
 tma-core = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 log = { workspace = true }
 uuid = { workspace = true }
 thiserror = { workspace = true }

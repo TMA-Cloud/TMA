@@ -202,7 +202,6 @@ pub fn uploads(local: &[Local], server: &[Entry]) -> Vec<Upload> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{TimeZone, Utc};
 
     fn entry(id: &str, name: &str, folder: bool, ms: i64) -> Entry {
         Entry {
@@ -210,7 +209,7 @@ mod tests {
             name: name.into(),
             is_folder: folder,
             size: 3,
-            modified: Utc.timestamp_millis_opt(ms).single().unwrap(),
+            modified: jiff::Timestamp::from_millisecond(ms).unwrap(),
             accessed: None,
             version: ms,
             editor: None,

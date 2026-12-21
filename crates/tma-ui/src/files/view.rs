@@ -172,7 +172,7 @@ pub(super) fn interact(
 }
 
 /// When the item was shared and how long its link lasts, on hovering the link badge.
-pub(super) fn share_tip(ui: &Ui, item: &FileItem, badge: Rect, now: chrono::DateTime<chrono::Utc>) {
+pub(super) fn share_tip(ui: &Ui, item: &FileItem, badge: Rect, now: jiff::Timestamp) {
     let hovered = ui.rect_contains_pointer(badge.expand(3.0));
     if hovered {
         let since = item.shared_at.map(|at| format!("Shared {}", tma_core::format::full_date(at)));
@@ -217,7 +217,7 @@ pub(super) fn paint_item_fill(
 }
 
 /// "35.9 KB · Sep 24": size for files, then the modified (or deleted) date.
-pub(super) fn meta_line(main: &Main, item: &FileItem, now: chrono::DateTime<chrono::Utc>) -> String {
+pub(super) fn meta_line(main: &Main, item: &FileItem, now: jiff::Timestamp) -> String {
     let date =
         if main.browser.place == Place::Trash { item.deleted_at.unwrap_or(item.modified) } else { item.modified };
     let date = tma_core::format::relative_date(date, now);
@@ -234,7 +234,7 @@ pub(super) fn meta_line(main: &Main, item: &FileItem, now: chrono::DateTime<chro
 fn list(main: &mut Main, ui: &mut Ui, t: &Tokens, desktop: bool, actions: &mut Vec<Action>) {
     let width = ui.available_width();
     main.browser.drop_target = None;
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let count = main.browser.items.len();
     let more = main.browser.cursor.is_some();
     // Dragging on empty space draws a selection band rather than scrolling.

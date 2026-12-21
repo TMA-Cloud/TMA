@@ -1,6 +1,6 @@
 //! Instance settings the first user manages, user administration and sub-users.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::permissions::PermissionInfo;
@@ -104,7 +104,8 @@ pub struct AdminUser {
     pub email: String,
     #[serde(default)]
     pub name: Option<String>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "crate::time::wire")]
+    pub created_at: Timestamp,
     #[serde(default)]
     pub mfa_enabled: bool,
     #[serde(default)]
@@ -152,8 +153,8 @@ pub struct StorageSettingsSummary {
     pub force_path_style: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_key_id_masked: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "crate::time::wire::option")]
+    pub updated_at: Option<Timestamp>,
 }
 
 /// Body of `PUT /api/user/storage-config` (and its test). Blank credentials keep the saved pair.
@@ -207,8 +208,10 @@ pub struct ActiveClient {
     pub platform: Option<String>,
     #[serde(default)]
     pub ip_address: Option<String>,
-    pub last_seen_at: DateTime<Utc>,
-    pub connected_since: DateTime<Utc>,
+    #[serde(with = "crate::time::wire")]
+    pub last_seen_at: Timestamp,
+    #[serde(with = "crate::time::wire")]
+    pub connected_since: Timestamp,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -235,7 +238,8 @@ pub struct SubUser {
     pub name: Option<String>,
     #[serde(default)]
     pub permissions: Vec<String>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "crate::time::wire")]
+    pub created_at: Timestamp,
     #[serde(default)]
     pub mfa_enabled: bool,
 }
@@ -273,8 +277,8 @@ pub struct UpdateSubUserRequest {
 pub struct StorageOrphan {
     pub key: String,
     pub size: i64,
-    #[serde(default)]
-    pub last_modified: Option<DateTime<Utc>>,
+    #[serde(default, with = "crate::time::wire::option")]
+    pub last_modified: Option<Timestamp>,
 }
 
 /// A file row whose object is missing from the bucket.
@@ -287,9 +291,10 @@ pub struct DatabaseOrphan {
     pub size: i64,
     #[serde(default)]
     pub mime_type: Option<String>,
-    #[serde(default)]
-    pub modified: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
+    #[serde(default, with = "crate::time::wire::option")]
+    pub modified: Option<Timestamp>,
+    #[serde(with = "crate::time::wire")]
+    pub created_at: Timestamp,
     pub trashed: bool,
     #[serde(default)]
     pub owner_email: Option<String>,
@@ -317,7 +322,8 @@ pub struct OrphanTotals {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct OrphanReport {
-    pub scanned_at: DateTime<Utc>,
+    #[serde(with = "crate::time::wire")]
+    pub scanned_at: Timestamp,
     pub grace_minutes: i64,
     pub driver: String,
     pub totals: OrphanTotals,

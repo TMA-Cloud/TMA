@@ -1,6 +1,6 @@
 //! Files, folders, uploads, shares and live events.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -33,11 +33,12 @@ pub struct FileItem {
     pub item_type: ItemType,
     #[serde(default)]
     pub size: Option<i64>,
-    pub modified: DateTime<Utc>,
-    #[serde(rename = "accessedAt", default)]
-    pub accessed_at: Option<DateTime<Utc>>,
-    #[serde(rename = "sharedAt", default)]
-    pub shared_at: Option<DateTime<Utc>>,
+    #[serde(with = "crate::time::wire")]
+    pub modified: Timestamp,
+    #[serde(rename = "accessedAt", default, with = "crate::time::wire::option")]
+    pub accessed_at: Option<Timestamp>,
+    #[serde(rename = "sharedAt", default, with = "crate::time::wire::option")]
+    pub shared_at: Option<Timestamp>,
     #[serde(rename = "mimeType", default)]
     pub mime_type: Option<String>,
     #[serde(default)]
@@ -45,10 +46,15 @@ pub struct FileItem {
     #[serde(default)]
     pub shared: bool,
     /// Share expiry: `null` while unshared or shared without expiry.
-    #[serde(rename = "expiresAt", default)]
-    pub expires_at: Option<DateTime<Utc>>,
-    #[serde(rename = "deletedAt", default, skip_serializing_if = "Option::is_none")]
-    pub deleted_at: Option<DateTime<Utc>>,
+    #[serde(rename = "expiresAt", default, with = "crate::time::wire::option")]
+    pub expires_at: Option<Timestamp>,
+    #[serde(
+        rename = "deletedAt",
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::time::wire::option"
+    )]
+    pub deleted_at: Option<Timestamp>,
     #[serde(rename = "parentId", default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
     /// Raised by every content replace; a save names the one it started from
@@ -74,8 +80,10 @@ pub struct FileLock {
     pub user_id: String,
     /// The display name, or the email when the user has no name.
     pub name: String,
-    pub since: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "crate::time::wire")]
+    pub since: Timestamp,
+    #[serde(with = "crate::time::wire")]
+    pub expires_at: Timestamp,
     /// The desktop install holding it, so the same person on another computer is kept out too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_id: Option<String>,
@@ -154,17 +162,18 @@ pub struct FileInfo {
     pub parent_id: Option<String>,
     #[serde(default)]
     pub size: Option<i64>,
-    pub modified: DateTime<Utc>,
-    #[serde(default)]
-    pub accessed_at: Option<DateTime<Utc>>,
+    #[serde(with = "crate::time::wire")]
+    pub modified: Timestamp,
+    #[serde(default, with = "crate::time::wire::option")]
+    pub accessed_at: Option<Timestamp>,
     #[serde(default)]
     pub starred: bool,
     #[serde(default)]
     pub shared: bool,
-    #[serde(default)]
-    pub shared_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "crate::time::wire::option")]
+    pub shared_at: Option<Timestamp>,
+    #[serde(default, with = "crate::time::wire::option")]
+    pub expires_at: Option<Timestamp>,
     #[serde(default)]
     pub location_path: Vec<String>,
     /// The ids of the `location_path` folders, so the app can open the item's folder with its crumbs.
@@ -323,5 +332,49 @@ impl SortOrder {
             "DESC" => Some(Self::Desc),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(second: i64, nanos: i32) -> Timestamp {
+        Timestamp::new(second, nanos).unwrap()
+    }
+
+    /// Timestamps go out exactly as chrono wrote them, so clients built before
+    /// the move to jiff keep reading listings.
+    #[test]
+    fn wire_timestamps() {
+        let item = FileItem {
+            modified: at(1_700_000_000, 123_456_000),
+            shared_at: Some(at(1_700_000_000, 120_000_000)),
+            expires_at: Some(at(1_700_000_000, 0)),
+            deleted_at: Some(at(1_700_000_000, 1)),
+            lock: Some(FileLock {
+                since: at(1_700_000_000, 0),
+                expires_at: at(1_700_000_060, 0),
+                ..FileLock::default()
+            }),
+            ..FileItem::default()
+        };
+        let json = serde_json::to_value(&item).unwrap();
+        assert_eq!(json["modified"], "2023-11-14T22:13:20.123456Z");
+        assert_eq!(json["accessedAt"], serde_json::Value::Null);
+        assert_eq!(json["sharedAt"], "2023-11-14T22:13:20.120Z");
+        assert_eq!(json["expiresAt"], "2023-11-14T22:13:20Z");
+        assert_eq!(json["deletedAt"], "2023-11-14T22:13:20.000000001Z");
+        assert_eq!(json["lock"]["since"], "2023-11-14T22:13:20Z");
+        assert_eq!(json["lock"]["expiresAt"], "2023-11-14T22:14:20Z");
+        assert_eq!(serde_json::from_value::<FileItem>(json).unwrap(), item);
+
+        // Other offsets, as Postgres JSON writes them, read as the same instant.
+        let old: FileItem = serde_json::from_str(
+            r#"{"id":"1","name":"a","type":"file","modified":"2023-11-15T00:13:20.5+02:00","sharedAt":null}"#,
+        )
+        .unwrap();
+        assert_eq!(old.modified, at(1_700_000_000, 500_000_000));
+        assert_eq!((old.accessed_at, old.shared_at, old.expires_at), (None, None, None));
     }
 }

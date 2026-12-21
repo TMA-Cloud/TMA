@@ -1,13 +1,13 @@
 //! Cron schedules: the worker enqueues one job per due occurrence. Claiming a
 //! schedule row with SKIP LOCKED makes two workers fire each occurrence once.
 
-use std::str::FromStr;
-
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
 use super::{JobQueue, queues};
+use crate::db::ToSqlx;
 
 /// Maintenance tasks and their (UTC) crontab lines, spread so they never pile up.
 pub const MAINTENANCE: [(&str, &str); 10] = [
@@ -23,16 +23,15 @@ pub const MAINTENANCE: [(&str, &str); 10] = [
     ("cleanup-storage-reservations", "37 * * * *"),
 ];
 
-/// A five-field crontab line as the six-field form the cron crate parses.
-fn parse(cron: &str) -> Option<cron::Schedule> {
-    let fields = cron.split_whitespace().count();
-    let six = if fields == 5 { format!("0 {cron}") } else { cron.to_string() };
-    cron::Schedule::from_str(&six).ok()
+/// A five-field crontab line (day names allowed; times in UTC).
+fn parse(cron: &str) -> Option<croner::Cron> {
+    cron.parse().ok()
 }
 
 /// The first occurrence after `after`.
-pub fn next_after(cron: &str, after: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    parse(cron)?.after(&after).next()
+pub fn next_after(cron: &str, after: Timestamp) -> Option<Timestamp> {
+    let after = after.to_zoned_datetime(TimeZone::UTC);
+    parse(cron)?.find_next_occurrence(&after, false).ok().map(|at| at.timestamp())
 }
 
 /// Register the built-in maintenance schedules (idempotent).
@@ -49,12 +48,14 @@ struct ScheduleRow {
     queue: String,
     cron: String,
     data: Value,
-    last_run_at: Option<DateTime<Utc>>,
-    created_at: DateTime<Utc>,
+    #[sqlx(try_from = "crate::db::OptTs")]
+    last_run_at: Option<Timestamp>,
+    #[sqlx(try_from = "crate::db::Ts")]
+    created_at: Timestamp,
 }
 
 /// Whether `row`'s next occurrence has come by `now`.
-fn is_due(row: &ScheduleRow, now: DateTime<Utc>) -> bool {
+fn is_due(row: &ScheduleRow, now: Timestamp) -> bool {
     match next_after(&row.cron, row.last_run_at.unwrap_or(row.created_at)) {
         Some(due) => due <= now,
         None => {
@@ -68,7 +69,7 @@ fn is_due(row: &ScheduleRow, now: DateTime<Utc>) -> bool {
 /// Rows are read without locks and only a due one is locked and checked again:
 /// locking them all on every tick wrote to the table while nothing was due.
 pub async fn fire_due(pool: &PgPool, queue: &JobQueue) -> anyhow::Result<usize> {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let rows =
         sqlx::query_as::<_, ScheduleRow>("SELECT name, queue, cron, data, last_run_at, created_at FROM job_schedules")
             .fetch_all(pool)
@@ -89,7 +90,7 @@ pub async fn fire_due(pool: &PgPool, queue: &JobQueue) -> anyhow::Result<usize> 
         queue.send_unique(&row.queue, row.data.clone(), &row.name).await?;
         sqlx::query("UPDATE job_schedules SET last_run_at = $2 WHERE name = $1")
             .bind(&row.name)
-            .bind(now)
+            .bind(now.to_sqlx())
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
@@ -101,15 +102,18 @@ pub async fn fire_due(pool: &PgPool, queue: &JobQueue) -> anyhow::Result<usize> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
     #[test]
     fn crontab_lines() {
         for (_, cron) in MAINTENANCE {
             assert!(parse(cron).is_some(), "{cron}");
         }
-        let from = Utc.with_ymd_and_hms(2026, 1, 1, 1, 0, 0).single().unwrap();
-        assert_eq!(next_after("0 2 * * *", from), Utc.with_ymd_and_hms(2026, 1, 1, 2, 0, 0).single());
-        assert_eq!(next_after("*/5 * * * *", from), Utc.with_ymd_and_hms(2026, 1, 1, 1, 5, 0).single());
+        let at = |s: &str| s.parse::<Timestamp>().ok();
+        let from = at("2026-01-01T01:00:00Z").unwrap();
+        assert_eq!(next_after("0 2 * * *", from), at("2026-01-01T02:00:00Z"));
+        assert_eq!(next_after("*/5 * * * *", from), at("2026-01-01T01:05:00Z"));
+        // Day names, and an occurrence exactly at `after` is not the next one.
+        assert_eq!(next_after("15 1 * * Sun", from), at("2026-01-04T01:15:00Z"));
+        assert_eq!(next_after("0 1 * * *", from), at("2026-01-02T01:00:00Z"));
     }
 }

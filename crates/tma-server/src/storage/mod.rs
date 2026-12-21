@@ -58,7 +58,7 @@ pub type ByteStreamBox = Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>;
 #[derive(Debug, Clone, Copy)]
 pub struct ObjectStat {
     pub size: u64,
-    pub last_modified: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_modified: Option<jiff::Timestamp>,
 }
 
 /// One listed object.
@@ -66,7 +66,7 @@ pub struct ObjectStat {
 pub struct ListedObject {
     pub key: String,
     pub size: i64,
-    pub last_modified: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_modified: Option<jiff::Timestamp>,
 }
 
 #[derive(Clone)]
@@ -168,7 +168,7 @@ impl Storage {
                 size: out.content_length().unwrap_or(0).max(0) as u64,
                 last_modified: out
                     .last_modified()
-                    .and_then(|t| chrono::DateTime::from_timestamp(t.secs(), t.subsec_nanos())),
+                    .and_then(|t| jiff::Timestamp::new(t.secs(), t.subsec_nanos() as i32).ok()),
             })),
             Err(err) if is_not_found(&err) => Ok(None),
             Err(err) => Err(anyhow::Error::from(err).context(format!("HeadObject failed for {key}"))),
@@ -353,7 +353,7 @@ impl Storage {
                     size: o.size().unwrap_or(0),
                     last_modified: o
                         .last_modified()
-                        .and_then(|t| chrono::DateTime::from_timestamp(t.secs(), t.subsec_nanos())),
+                        .and_then(|t| jiff::Timestamp::new(t.secs(), t.subsec_nanos() as i32).ok()),
                 })
             })
             .collect();

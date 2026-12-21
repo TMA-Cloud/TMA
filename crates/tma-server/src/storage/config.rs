@@ -214,7 +214,8 @@ struct StorageRow {
     storage_access_key_id: Option<String>,
     storage_secret_encrypted: Option<Vec<u8>>,
     storage_secret_kek_version: Option<i32>,
-    storage_updated_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[sqlx(try_from = "crate::db::OptTs")]
+    storage_updated_at: Option<jiff::Timestamp>,
     storage_config_version: i32,
 }
 

@@ -1,6 +1,6 @@
 //! Sign-in, sessions, MFA and the signed-in profile.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// The signed-in identity, as `/api/profile` and login return it.
@@ -12,8 +12,8 @@ pub struct User {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_version: Option<i32>,
-    #[serde(default)]
-    pub created_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "crate::time::wire::option")]
+    pub created_at: Option<Timestamp>,
     #[serde(default)]
     pub mfa_enabled: bool,
     #[serde(rename = "isSubUser", default)]
@@ -71,8 +71,10 @@ pub struct SessionInfo {
     pub user_agent: Option<String>,
     #[serde(default)]
     pub ip_address: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub last_activity: DateTime<Utc>,
+    #[serde(with = "crate::time::wire")]
+    pub created_at: Timestamp,
+    #[serde(with = "crate::time::wire")]
+    pub last_activity: Timestamp,
     #[serde(default)]
     pub is_online: bool,
     #[serde(rename = "isCurrent", default)]

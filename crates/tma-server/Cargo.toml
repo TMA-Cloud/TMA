@@ -26,10 +26,9 @@ axum = { version = "0.8", features = ["multipart", "macros"] }
 base64 = { workspace = true }
 bcrypt = "0.19"
 bytes = { workspace = true }
-chrono = { workspace = true }
 clap = { version = "4", features = ["derive", "env"] }
 crc32fast = "1"
-cron = "0.17"
+croner = { version = "5.1", default-features = false, features = ["std", "jiff"] }
 dashmap = "6"
 data-encoding = "2"
 dotenvy = "0.15"
@@ -38,6 +37,8 @@ futures = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["png"] }
 infer = "0.22"
 ipnet = "2"
+jiff = { workspace = true }
+jiff-sqlx = { version = "1", features = ["postgres"] }
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 mime_guess = { workspace = true }
 percent-encoding = { workspace = true }
@@ -51,7 +52,7 @@ reqwest = { workspace = true }
 ring = "0.17"
 serde = { workspace = true }
 serde_json = { workspace = true }
-sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki", "chrono", "json", "uuid", "macros"] }
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki", "json", "uuid", "macros"] }
 subtle = "2"
 thiserror = { workspace = true }
 tokio = { workspace = true }

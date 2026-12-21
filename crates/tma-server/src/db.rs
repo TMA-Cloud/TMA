@@ -1,10 +1,41 @@
-//! The Postgres pool and the startup migration runner.
+//! The Postgres pool, the startup migration runner and how timestamps are read.
 
 use std::str::FromStr;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
+use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgTypeInfo, PgValueRef};
+use sqlx::{Decode, Postgres, Type};
+
+/// A `timestamptz` value: bind `at.to_sqlx()`, and mark a row field
+/// `#[sqlx(try_from = "Ts")]` (or `"OptTs"` when the column may be NULL) to read
+/// it as a `jiff::Timestamp`, which sqlx does not know itself.
+pub use jiff_sqlx::{Timestamp as Ts, ToSqlx};
+
+/// A nullable `timestamptz` column, read into an `Option<jiff::Timestamp>` field.
+pub struct OptTs(Option<Ts>);
+
+impl Type<Postgres> for OptTs {
+    fn type_info() -> PgTypeInfo {
+        Ts::type_info()
+    }
+
+    fn compatible(ty: &PgTypeInfo) -> bool {
+        Ts::compatible(ty)
+    }
+}
+
+impl<'r> Decode<'r, Postgres> for OptTs {
+    fn decode(value: PgValueRef<'r>) -> Result<Self, sqlx::error::BoxDynError> {
+        Ok(Self(Option::<Ts>::decode(value)?))
+    }
+}
+
+impl From<OptTs> for Option<jiff::Timestamp> {
+    fn from(value: OptTs) -> Self {
+        value.0.map(Ts::to_jiff)
+    }
+}
 
 include!(concat!(env!("OUT_DIR"), "/migrations.rs"));
 

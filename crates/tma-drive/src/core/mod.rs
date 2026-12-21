@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::backend::{Backend, Entry};
 use crate::paths::{self, ROOT};
@@ -56,8 +56,8 @@ pub struct Node {
     pub name: String,
     pub is_folder: bool,
     pub size: u64,
-    pub modified: DateTime<Utc>,
-    pub accessed: Option<DateTime<Utc>>,
+    pub modified: Timestamp,
+    pub accessed: Option<Timestamp>,
     pub path: String,
     /// The server's content version (0 for something only local).
     pub version: i64,
@@ -72,7 +72,7 @@ impl Node {
             name: String::new(),
             is_folder: true,
             size: 0,
-            modified: Utc::now(),
+            modified: Timestamp::now(),
             accessed: None,
             path: ROOT.into(),
             version: 0,
@@ -264,7 +264,7 @@ impl Core {
                 name,
                 is_folder: false,
                 size: 0,
-                modified: Utc::now(),
+                modified: Timestamp::now(),
                 accessed: None,
                 path,
                 version: 0,

@@ -1,6 +1,6 @@
 //! Auth tokens (HS256 JWTs) and the cookies that carry them.
 
-use chrono::Utc;
+use jiff::Timestamp;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 
@@ -31,7 +31,7 @@ pub fn issue(
     session_id: Option<&str>,
     ttl_secs: i64,
 ) -> anyhow::Result<String> {
-    let now = Utc::now().timestamp();
+    let now = Timestamp::now().as_second();
     let claims = Claims {
         id: user_id.into(),
         v: Some(version),
@@ -63,13 +63,13 @@ pub fn verify_value(secret: &str, token: &str, require_exp: bool) -> Option<serd
     jsonwebtoken::decode::<serde_json::Value>(token, &key, &v).ok().map(|d| d.claims)
 }
 
-fn http_date(at: chrono::DateTime<Utc>) -> String {
-    at.format("%a, %d %b %Y %H:%M:%S GMT").to_string()
+fn http_date(at: Timestamp) -> String {
+    at.strftime("%a, %d %b %Y %H:%M:%S GMT").to_string()
 }
 
 /// A `Set-Cookie` value for an HttpOnly, SameSite=Lax cookie.
 pub fn cookie(name: &str, value: &str, max_age_secs: i64, secure: bool) -> String {
-    let expires = http_date(Utc::now() + chrono::Duration::seconds(max_age_secs));
+    let expires = http_date(Timestamp::now() + jiff::SignedDuration::from_secs(max_age_secs));
     format!(
         "{name}={value}; Max-Age={max_age_secs}; Path=/; Expires={expires}; HttpOnly{}; SameSite=Lax",
         if secure { "; Secure" } else { "" }

@@ -54,12 +54,12 @@ fn with_dialog(main: &mut Main, change: impl FnOnce(&mut MfaDialog)) {
 
 /// Save the codes as a text file through the browser or a save dialog.
 fn save_codes(tasks: &Tasks, main: &Main, codes: &[String]) {
-    let now = chrono::Local::now();
+    let now = jiff::ZonedDateTime::now();
     let (name, content) = forms::backup_codes_file(
         codes,
         &main.user.email,
-        &now.format("%B %-d, %Y, %I:%M:%S %p").to_string(),
-        &now.format("%Y-%m-%d").to_string(),
+        &now.strftime("%B %-d, %Y, %I:%M:%S %p").to_string(),
+        &now.strftime("%Y-%m-%d").to_string(),
     );
     tasks.run(crate::platform::save_text(name, content), |app, result| match result {
         Ok(true) => app.toasts.success("Backup codes saved"),

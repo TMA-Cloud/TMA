@@ -10,7 +10,7 @@ use crate::modals::Modal;
 pub(super) fn info(app: &mut App, item: FileItem) {
     let Screen::Main(main) = &mut app.screen else { return };
     let (client, generation) = (main.client.clone(), main.generation);
-    main.modal = Some(Modal::Info { item: item.clone(), info: None });
+    main.modal = Some(Modal::Info { item: Box::new(item.clone()), info: None });
     let id = item.id.clone();
     app.tasks.run(async move { client.info(&id).await }, move |app, result| {
         app.finish(generation, result, |main, _, info| {

@@ -1,13 +1,15 @@
 //! Shared, platform-free building blocks for TMA Cloud. Nothing here touches
-//! the network, the file system or a clock beyond `chrono::Utc::now`, so the
+//! the network, the file system or a clock beyond `jiff::Timestamp::now`, so the
 //! same code runs in the server, the desktop app and the browser build.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![cfg_attr(test, expect(clippy::unwrap_used, reason = "tests fail loudly on purpose"))]
 
 pub mod api;
 pub mod format;
 pub mod kind;
 pub mod names;
 pub mod permissions;
+pub mod time;
 
 pub use kind::{FileKind, file_kind};
 pub use permissions::Permission;

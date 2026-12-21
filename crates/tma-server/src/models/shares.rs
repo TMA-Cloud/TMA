@@ -5,12 +5,13 @@
 use std::collections::BTreeMap;
 
 use base64::Engine as _;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tma_core::api::{ItemType, SharedItem, SharedPage};
 
 use crate::cache::{self, Cache, DEFAULT_TTL};
+use crate::db::ToSqlx;
 use crate::util::generate_id;
 
 /// Create or extend links for the roots and add their whole subtrees in one statement.
@@ -19,7 +20,7 @@ pub async fn upsert_roots(
     pool: &PgPool,
     roots: &[String],
     owner: &str,
-    expires_at: Option<DateTime<Utc>>,
+    expires_at: Option<Timestamp>,
 ) -> anyhow::Result<(BTreeMap<String, String>, BTreeMap<String, i64>, Vec<String>)> {
     let mut tx = pool.begin().await?;
     // Serialises share creation for the account: the schema allows several links per root.
@@ -66,7 +67,7 @@ pub async fn upsert_roots(
     .bind(roots)
     .bind(&share_ids)
     .bind(owner)
-    .bind(expires_at)
+    .bind(expires_at.map(ToSqlx::to_sqlx))
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -194,7 +195,9 @@ pub struct SharedRoot {
     pub mime_type: Option<String>,
     pub size: Option<i64>,
     pub user_id: String,
-    pub expires_at: Option<DateTime<Utc>>,
+    #[sqlx(try_from = "crate::db::OptTs")]
+    #[serde(default, with = "tma_core::time::wire::option")]
+    pub expires_at: Option<Timestamp>,
 }
 
 pub enum TokenLookup {
@@ -206,7 +209,7 @@ pub enum TokenLookup {
 /// Resolve a token; the cached entry never outlives the link's expiry.
 pub async fn by_token(pool: &PgPool, cache: &Cache, token: &str) -> anyhow::Result<TokenLookup> {
     let key = cache::keys::share_by_token(token);
-    let now = Utc::now();
+    let now = Timestamp::now();
     if let Some(root) = cache.get::<SharedRoot>(&key).await {
         if root.expires_at.is_some_and(|e| e < now) {
             cache.invalidate(&[key]).await;
@@ -226,7 +229,7 @@ pub async fn by_token(pool: &PgPool, cache: &Cache, token: &str) -> anyhow::Resu
     if root.expires_at.is_some_and(|e| e < now) {
         return Ok(TokenLookup::Expired);
     }
-    let ttl = root.expires_at.map(|e| ((e - now).num_seconds().max(1) as u64).min(DEFAULT_TTL)).unwrap_or(DEFAULT_TTL);
+    let ttl = root.expires_at.map(|e| ((e - now).as_secs().max(1) as u64).min(DEFAULT_TTL)).unwrap_or(DEFAULT_TTL);
     cache.fill(&key, &root, ttl).await;
     Ok(TokenLookup::Found(root))
 }

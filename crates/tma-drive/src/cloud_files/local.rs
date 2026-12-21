@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::backend::Entry;
 use crate::cloud_files::cfapi::{self, FileTime, Handle, Metadata, NewPlaceholder, Update};
@@ -13,8 +13,8 @@ use crate::sync_plan::{Local, Stamp};
 /// 100 ns ticks between 1601 (Windows) and 1970 (Unix).
 const EPOCH_DIFF_MS: i64 = 11_644_473_600_000;
 
-pub fn file_time(at: DateTime<Utc>) -> FileTime {
-    (at.timestamp_millis() + EPOCH_DIFF_MS).max(0) * 10_000
+pub fn file_time(at: Timestamp) -> FileTime {
+    (at.as_millisecond() + EPOCH_DIFF_MS).max(0) * 10_000
 }
 
 /// A listing node as a planner entry; the root and local-only nodes have no id.

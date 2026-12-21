@@ -70,7 +70,7 @@ pub fn profile(main: &mut Main, ui: &mut egui::Ui) {
     let user = main.user.clone();
     // The card already shows the address; two-factor authentication lives on the Security page.
     section(ui, "Account details", "", |ui| {
-        let since = user.created_at.map(|c| c.format("%B %-d, %Y").to_string()).unwrap_or_else(|| "Unknown".into());
+        let since = user.created_at.map(|c| c.strftime("%B %-d, %Y").to_string()).unwrap_or_else(|| "Unknown".into());
         row(ui, "Member since", "", &since);
         let description = if user.is_sub_user {
             "You work in the account owner's files and storage, with the permissions they gave you"

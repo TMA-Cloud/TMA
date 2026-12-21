@@ -48,8 +48,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn system_time(at: chrono::DateTime<chrono::Utc>) -> SystemTime {
-    SystemTime::UNIX_EPOCH + Duration::from_millis(at.timestamp_millis().max(0) as u64)
+fn system_time(at: jiff::Timestamp) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_millis(at.as_millisecond().max(0) as u64)
 }
 
 impl CloudFuse {

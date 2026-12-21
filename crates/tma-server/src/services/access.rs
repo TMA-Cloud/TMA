@@ -7,10 +7,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use sqlx::PgPool;
 use tokio::sync::Mutex;
 
+use crate::db::ToSqlx;
 use crate::settings::SettingsCache;
 
 const MAX_PENDING: usize = 2000;
@@ -20,7 +21,7 @@ const MAX_SUPPRESSED: usize = 50_000;
 /// An item on an account: (owner, item id).
 type Item = (String, String);
 /// When an item was read, and by which signed-in user (None for share links).
-type Read = (DateTime<Utc>, Option<String>);
+type Read = (Timestamp, Option<String>);
 
 #[derive(Default)]
 struct Buffers {
@@ -68,7 +69,7 @@ impl AccessTracker {
                         continue;
                     }
                     b.suppressed.insert(window_key, now + window);
-                    b.pending.insert(key, (Utc::now(), reader.clone()));
+                    b.pending.insert(key, (Timestamp::now(), reader.clone()));
                 }
                 if b.suppressed.len() > MAX_SUPPRESSED {
                     b.suppressed.retain(|_, until| *until > now);
@@ -104,7 +105,7 @@ impl AccessTracker {
         for chunk in batch.chunks(CHUNK) {
             let ids: Vec<&str> = chunk.iter().map(|((_, id), _)| id.as_str()).collect();
             let owners: Vec<&str> = chunk.iter().map(|((o, _), _)| o.as_str()).collect();
-            let times: Vec<DateTime<Utc>> = chunk.iter().map(|(_, (t, _))| *t).collect();
+            let times: Vec<crate::db::Ts> = chunk.iter().map(|(_, (t, _))| t.to_sqlx()).collect();
             let readers: Vec<Option<&str>> = chunk.iter().map(|(_, (_, r))| r.as_deref()).collect();
             // Rows a save or upload holds right now are skipped, never waited for: those
             // writers lock folders in ancestor order, and waiting on them from a batch

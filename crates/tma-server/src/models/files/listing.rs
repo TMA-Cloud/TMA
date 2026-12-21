@@ -1,7 +1,7 @@
 //! Read paths: folder listings, the starred/shared/trash/recent views, search,
 //! dashboard counts and Get Info.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use sqlx::{PgPool, QueryBuilder};
 use tma_core::api::{FileInfo, FileItem, FileStats, FolderInfo, ItemType};
 
@@ -174,12 +174,16 @@ struct InfoRow {
     item_type: String,
     parent_id: Option<String>,
     size: Option<i64>,
-    modified: DateTime<Utc>,
-    accessed_at: Option<DateTime<Utc>>,
+    #[sqlx(try_from = "crate::db::Ts")]
+    modified: Timestamp,
+    #[sqlx(try_from = "crate::db::OptTs")]
+    accessed_at: Option<Timestamp>,
     starred: Option<bool>,
     shared: Option<bool>,
-    shared_at: Option<DateTime<Utc>>,
-    expires_at: Option<DateTime<Utc>>,
+    #[sqlx(try_from = "crate::db::OptTs")]
+    shared_at: Option<Timestamp>,
+    #[sqlx(try_from = "crate::db::OptTs")]
+    expires_at: Option<Timestamp>,
     aggregate_size: i64,
     aggregate_file_count: i32,
     aggregate_folder_count: i32,

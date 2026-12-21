@@ -20,7 +20,7 @@ tma-ui = { workspace = true }
 tma-client = { workspace = true }
 tma-core = { workspace = true }
 tma-drive = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 egui = { workspace = true }
 # clipboard: copy, cut and paste in text fields (its own feature since eframe 0.37).
 eframe = { workspace = true, features = ["clipboard", "default_fonts", "wgpu", "accesskit", "persistence", "wayland", "x11"] }

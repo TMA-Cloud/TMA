@@ -7,10 +7,11 @@ use std::io::Write;
 use axum::http::{HeaderValue, header};
 use axum::response::Response;
 use bytes::{BufMut, Bytes, BytesMut};
-use chrono::{DateTime, Datelike, Timelike, Utc};
 use flate2::Compression;
 use flate2::write::DeflateEncoder;
 use futures::{Stream, StreamExt};
+use jiff::Timestamp;
+use jiff::tz::Offset;
 
 use crate::crypto::Decryptor;
 use crate::error::ApiError;
@@ -39,7 +40,8 @@ pub struct ZipWriter {
     entries: Vec<CdEntry>,
 }
 
-fn dos_time(at: DateTime<Utc>) -> (u16, u16) {
+fn dos_time(at: Timestamp) -> (u16, u16) {
+    let at = Offset::UTC.to_datetime(at);
     let year = at.year().clamp(1980, 2107) as u16;
     let date = ((year - 1980) << 9) | ((at.month() as u16) << 5) | at.day() as u16;
     let time = ((at.hour() as u16) << 11) | ((at.minute() as u16) << 5) | (at.second() as u16 / 2);
@@ -48,7 +50,7 @@ fn dos_time(at: DateTime<Utc>) -> (u16, u16) {
 
 impl ZipWriter {
     /// The local header for an entry; `name` ends with "/" for a directory.
-    pub fn begin(&mut self, name: &str, method: u16, modified: DateTime<Utc>) -> Bytes {
+    pub fn begin(&mut self, name: &str, method: u16, modified: Timestamp) -> Bytes {
         let (time, date) = dos_time(modified);
         let name_bytes = name.as_bytes().to_vec();
         let mut b = BytesMut::with_capacity(30 + name_bytes.len());
@@ -274,7 +276,7 @@ mod tests {
     #[test]
     fn single_stored_entry_layout() {
         let mut zip = ZipWriter::default();
-        let header = zip.begin("a.txt", 0, Utc::now());
+        let header = zip.begin("a.txt", 0, Timestamp::now());
         assert_eq!(header.len(), 30 + 5);
         zip.wrote(3);
         let descriptor = zip.end(crc32fast::hash(b"abc"), 3, 3);

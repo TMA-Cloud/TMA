@@ -70,7 +70,7 @@ fn user_json(
     id: &str,
     email: &str,
     name: Option<String>,
-    created: Option<chrono::DateTime<chrono::Utc>>,
+    created: Option<jiff::Timestamp>,
     mfa: bool,
     account: Option<&users::Account>,
 ) -> User {

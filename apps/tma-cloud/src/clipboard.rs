@@ -151,7 +151,7 @@ fn in_memory() -> Result<Vec<UploadFile>, String> {
         let files = crate::clipboard_ole::read_all(MAX_IN_MEMORY)?;
         return Ok(files.into_iter().filter_map(|(path, bytes)| bytes_upload(&path, bytes)).collect());
     }
-    let name = clip_plan::image_name(&chrono::Local::now().format("%Y-%m-%d %H%M%S").to_string());
+    let name = clip_plan::image_name(&jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H%M%S").to_string());
     Ok(image_png()?.and_then(|png| bytes_upload(std::path::Path::new(&name), png)).into_iter().collect())
 }
 

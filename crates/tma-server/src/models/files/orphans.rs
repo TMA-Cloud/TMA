@@ -5,13 +5,14 @@
 
 use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use sqlx::PgPool;
 use tma_core::api::{
     DatabaseOrphan, OrphanCategory, OrphanDeleteOutcome, OrphanDeleteReport, OrphanItemResult, OrphanReport,
     OrphanTotals, StorageOrphan,
 };
 
+use crate::db::ToSqlx;
 use crate::storage::Storage;
 
 pub const DEFAULT_GRACE_MINUTES: i64 = 24 * 60;
@@ -39,9 +40,12 @@ struct DbOrphanRow {
     path: String,
     size: Option<i64>,
     mime_type: Option<String>,
-    modified: Option<DateTime<Utc>>,
-    created_at: DateTime<Utc>,
-    deleted_at: Option<DateTime<Utc>>,
+    #[sqlx(try_from = "crate::db::OptTs")]
+    modified: Option<Timestamp>,
+    #[sqlx(try_from = "crate::db::Ts")]
+    created_at: Timestamp,
+    #[sqlx(try_from = "crate::db::OptTs")]
+    deleted_at: Option<Timestamp>,
     user_email: Option<String>,
     user_name: Option<String>,
 }
@@ -49,7 +53,7 @@ struct DbOrphanRow {
 /// Inventory the bucket into a temporary table (bounded memory) and compare.
 pub async fn scan(pool: &PgPool, storage: &Storage, grace_minutes: Option<i64>) -> anyhow::Result<OrphanReport> {
     let grace = normalize_grace(grace_minutes);
-    let cutoff = Utc::now() - chrono::Duration::minutes(grace);
+    let cutoff = Timestamp::now() - jiff::SignedDuration::from_mins(grace);
     let mut conn = pool.acquire().await?;
     sqlx::query("DROP TABLE IF EXISTS orphan_storage_inventory").execute(&mut *conn).await?;
     sqlx::query("CREATE TEMP TABLE orphan_storage_inventory (key TEXT PRIMARY KEY, size BIGINT NOT NULL, last_modified TIMESTAMPTZ)")
@@ -64,7 +68,7 @@ pub async fn scan(pool: &PgPool, storage: &Storage, grace_minutes: Option<i64>) 
             if !page.is_empty() {
                 let keys: Vec<&str> = page.iter().map(|o| o.key.as_str()).collect();
                 let sizes: Vec<i64> = page.iter().map(|o| o.size).collect();
-                let times: Vec<Option<DateTime<Utc>>> = page.iter().map(|o| o.last_modified).collect();
+                let times: Vec<Option<crate::db::Ts>> = page.iter().map(|o| o.last_modified.map(ToSqlx::to_sqlx)).collect();
                 sqlx::query(
                     "INSERT INTO orphan_storage_inventory(key, size, last_modified) SELECT * FROM unnest($1::text[], $2::bigint[], $3::timestamptz[])
                      ON CONFLICT (key) DO UPDATE SET size = EXCLUDED.size, last_modified = EXCLUDED.last_modified",
@@ -84,13 +88,13 @@ pub async fn scan(pool: &PgPool, storage: &Storage, grace_minutes: Option<i64>) 
         let (s_count, s_bytes): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT COUNT(*), COALESCE(SUM(i.size), 0)::bigint FROM orphan_storage_inventory i WHERE {storage_filter}"
         )))
-        .bind(cutoff)
+        .bind(cutoff.to_sqlx())
         .fetch_one(&mut *conn)
         .await?;
-        let s_items: Vec<(String, i64, Option<DateTime<Utc>>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        let s_items: Vec<(String, i64, Option<crate::db::Ts>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT i.key, i.size, i.last_modified FROM orphan_storage_inventory i WHERE {storage_filter} ORDER BY i.key LIMIT $2"
         )))
-        .bind(cutoff)
+        .bind(cutoff.to_sqlx())
         .bind(MAX_REPORTED)
         .fetch_all(&mut *conn)
         .await?;
@@ -99,14 +103,14 @@ pub async fn scan(pool: &PgPool, storage: &Storage, grace_minutes: Option<i64>) 
         );
         let (d_count, d_bytes): (i64, i64) =
             sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT COUNT(*), COALESCE(SUM(f.size), 0)::bigint FROM files f WHERE {db_filter}")))
-                .bind(cutoff)
+                .bind(cutoff.to_sqlx())
                 .fetch_one(&mut *conn)
                 .await?;
         let d_items = sqlx::query_as::<_, DbOrphanRow>(sqlx::AssertSqlSafe(format!(
             "SELECT f.id, f.name, f.path, f.size, f.mime_type, f.modified, f.created_at, f.deleted_at, u.email AS user_email, u.name AS user_name
                FROM files f LEFT JOIN users u ON u.id = f.user_id WHERE {db_filter} ORDER BY f.id LIMIT $2"
         )))
-        .bind(cutoff)
+        .bind(cutoff.to_sqlx())
         .bind(MAX_REPORTED)
         .fetch_all(&mut *conn)
         .await?;
@@ -117,11 +121,11 @@ pub async fn scan(pool: &PgPool, storage: &Storage, grace_minutes: Option<i64>) 
                   + (SELECT COUNT(*) FROM files f WHERE {DB_KEY_FILTER} AND f.created_at > $1
                        AND NOT EXISTS (SELECT 1 FROM orphan_storage_inventory i WHERE i.key = f.path))"
         )))
-        .bind(cutoff)
+        .bind(cutoff.to_sqlx())
         .fetch_one(&mut *conn)
         .await?;
         let storage_orphans: Vec<StorageOrphan> =
-            s_items.into_iter().map(|(key, size, last_modified)| StorageOrphan { key, size, last_modified }).collect();
+            s_items.into_iter().map(|(key, size, last_modified)| StorageOrphan { key, size, last_modified: last_modified.map(crate::db::Ts::to_jiff) }).collect();
         let database_orphans: Vec<DatabaseOrphan> = d_items
             .into_iter()
             .map(|r| DatabaseOrphan {
@@ -139,7 +143,7 @@ pub async fn scan(pool: &PgPool, storage: &Storage, grace_minutes: Option<i64>) 
             .collect();
         tracing::info!(grace, total_objects, database_rows, s_count, d_count, skipped, "[Orphans] Scan completed");
         anyhow::Ok(OrphanReport {
-            scanned_at: Utc::now(),
+            scanned_at: Timestamp::now(),
             grace_minutes: grace,
             driver: "s3".into(),
             totals: OrphanTotals { stored_objects: total_objects, database_rows, skipped_too_recent: skipped },
@@ -165,7 +169,7 @@ pub async fn delete(
     grace_minutes: Option<i64>,
 ) -> anyhow::Result<OrphanDeleteReport> {
     let grace = normalize_grace(grace_minutes);
-    let cutoff = Utc::now() - chrono::Duration::minutes(grace);
+    let cutoff = Timestamp::now() - jiff::SignedDuration::from_mins(grace);
     let keys: Vec<String> = keys.iter().cloned().collect::<HashSet<_>>().into_iter().take(MAX_DELETE_BATCH).collect();
     let ids: Vec<String> = ids.iter().cloned().collect::<HashSet<_>>().into_iter().take(MAX_DELETE_BATCH).collect();
 
@@ -226,13 +230,13 @@ pub async fn delete(
         }
     }
 
-    let rows: Vec<(String, Option<String>, DateTime<Utc>)> =
+    let rows: Vec<(String, Option<String>, crate::db::Ts)> =
         sqlx::query_as("SELECT id, path, created_at FROM files WHERE id = ANY($1::text[]) AND type = 'file'")
             .bind(&ids)
             .fetch_all(pool)
             .await?;
-    let rows: HashMap<String, (Option<String>, DateTime<Utc>)> =
-        rows.into_iter().map(|(id, p, c)| (id, (p, c))).collect();
+    let rows: HashMap<String, (Option<String>, Timestamp)> =
+        rows.into_iter().map(|(id, p, c)| (id, (p, c.to_jiff()))).collect();
     let mut db_results: HashMap<String, OrphanItemResult> = HashMap::new();
     let mut missing = Vec::new();
     for id in &ids {
@@ -259,7 +263,7 @@ pub async fn delete(
             "DELETE FROM files WHERE id = ANY($1::text[]) AND type = 'file' AND created_at <= $2 RETURNING id",
         )
         .bind(&missing)
-        .bind(cutoff)
+        .bind(cutoff.to_sqlx())
         .fetch_all(pool)
         .await?
         .into_iter()

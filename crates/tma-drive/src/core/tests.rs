@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-use chrono::Utc;
+use jiff::Timestamp;
 
 use super::*;
 use crate::backend::{Backend, BackendResult, CONFLICT, Entry, Lock, Space};
@@ -58,7 +58,7 @@ impl Backend for Mock {
                 name: v.1.clone(),
                 is_folder: v.2,
                 size: v.3.len() as u64,
-                modified: Utc::now(),
+                modified: Timestamp::now(),
                 accessed: None,
                 version: self.version(k),
                 editor: self.locks.lock().unwrap().get(k).filter(|h| *h != "me").cloned(),

@@ -359,7 +359,7 @@ pub enum Editor<'a> {
 }
 
 pub fn editor<'a>(item: &'a FileItem, me: &str) -> Option<Editor<'a>> {
-    let lock = item.lock.as_ref().filter(|l| l.expires_at > chrono::Utc::now())?;
+    let lock = item.lock.as_ref().filter(|l| l.expires_at > jiff::Timestamp::now())?;
     Some(if lock.user_id != me {
         Editor::Someone(&lock.name)
     } else if lock.in_browser() {
@@ -398,7 +398,7 @@ pub fn read_only_notice(item: &FileItem, me: &str) -> Option<String> {
 
 /// Shared, and the link has not expired.
 pub fn is_shared(item: &FileItem) -> bool {
-    item.shared && item.expires_at.is_none_or(|at| at > chrono::Utc::now())
+    item.shared && item.expires_at.is_none_or(|at| at > jiff::Timestamp::now())
 }
 
 fn apply_page(

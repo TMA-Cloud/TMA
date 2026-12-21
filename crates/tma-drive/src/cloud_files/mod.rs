@@ -141,7 +141,7 @@ fn release_folder(folder: &Path, keep: &str) -> Result<(), String> {
         let aside = folder.with_file_name(format!(
             "{} (previous account {})",
             folder.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
-            chrono::Local::now().format("%Y-%m-%d %H%M")
+            jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H%M")
         ));
         std::fs::rename(folder, &aside).map_err(|e| format!("Cannot move the old drive folder aside: {e}"))?;
         std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;

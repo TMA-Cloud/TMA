@@ -37,11 +37,11 @@ pub fn link(base: &str, token: &str) -> String {
     format!("{}/s/{}", base.trim_end_matches('/'), crate::util::encode_component(token))
 }
 
-fn expires_at(expiry: Option<&str>) -> Option<chrono::DateTime<chrono::Utc>> {
+fn expires_at(expiry: Option<&str>) -> Option<jiff::Timestamp> {
     match expiry {
         Some("never") => None,
-        Some("30d") => Some(chrono::Utc::now() + chrono::Duration::days(30)),
-        _ => Some(chrono::Utc::now() + chrono::Duration::days(7)),
+        Some("30d") => Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24 * 30)),
+        _ => Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24 * 7)),
     }
 }
 

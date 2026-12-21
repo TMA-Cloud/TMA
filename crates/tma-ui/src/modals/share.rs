@@ -45,7 +45,7 @@ pub(super) fn share_body(ui: &mut egui::Ui, share: &mut Share, outcome: &mut Opt
         ui.add_space(8.0);
         return;
     }
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let item = share.items.first();
     status(ui, &expiry_text(item, share.expiry, now));
     ui.add_space(12.0);
@@ -91,7 +91,7 @@ fn status(ui: &mut egui::Ui, expiry: &str) {
 
 /// How long the link lasts: from the item when it was already shared, else
 /// from the expiry just chosen.
-fn expiry_text(item: Option<&FileItem>, chosen: &str, now: chrono::DateTime<chrono::Utc>) -> String {
+fn expiry_text(item: Option<&FileItem>, chosen: &str, now: jiff::Timestamp) -> String {
     match (item, chosen) {
         (Some(item), _) if item.shared => tma_core::format::share_remaining(item.expires_at, now),
         (_, "7d") => "7 days remaining".into(),

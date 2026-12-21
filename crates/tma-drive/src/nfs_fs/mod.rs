@@ -56,8 +56,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn time(at: chrono::DateTime<chrono::Utc>) -> nfstime3 {
-    nfstime3 { seconds: at.timestamp().max(0) as u32, nseconds: at.timestamp_subsec_nanos() }
+fn time(at: jiff::Timestamp) -> nfstime3 {
+    nfstime3 { seconds: at.as_second().max(0) as u32, nseconds: at.subsec_nanosecond().max(0) as u32 }
 }
 
 impl Inner {

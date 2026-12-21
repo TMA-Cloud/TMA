@@ -30,7 +30,7 @@ pub struct Thumbs {
 
 /// One version of a file: an edited image gets a new thumbnail.
 fn key(item: &FileItem) -> String {
-    format!("{}:{}", item.id, item.modified.timestamp_millis())
+    format!("{}:{}", item.id, item.modified.as_millisecond())
 }
 
 pub fn wants_thumbnail(item: &FileItem) -> bool {

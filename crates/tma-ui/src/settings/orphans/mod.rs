@@ -94,7 +94,7 @@ fn entry(ui: &mut egui::Ui, checked: bool, title: &str, details: &[String], size
     toggled || ui.interact(r.rect, ui.scope_id().with(("orphan", title)), egui::Sense::click()).clicked()
 }
 
-fn date(d: Option<chrono::DateTime<chrono::Utc>>) -> String {
+fn date(d: Option<jiff::Timestamp>) -> String {
     d.map(tma_core::format::full_date).unwrap_or_else(|| "Unknown".into())
 }
 

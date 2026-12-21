@@ -1,10 +1,11 @@
 //! Bulk import bookkeeping: every folder and file an import run creates is
 //! recorded (migration 045) so a failed run can be rolled back completely.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::db::ToSqlx;
 use crate::storage::Storage;
 use crate::util::generate_id;
 
@@ -15,7 +16,7 @@ pub async fn create_folder(
     owner: &str,
     name: &str,
     parent: Option<&str>,
-    modified: Option<DateTime<Utc>>,
+    modified: Option<Timestamp>,
     depth: i32,
 ) -> anyhow::Result<String> {
     let id = generate_id();
@@ -25,7 +26,7 @@ pub async fn create_folder(
         .bind(name)
         .bind(parent)
         .bind(owner)
-        .bind(modified)
+        .bind(modified.map(ToSqlx::to_sqlx))
         .execute(&mut *tx)
         .await?;
     sqlx::query(

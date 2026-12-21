@@ -3,8 +3,8 @@
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
 use dashmap::DashMap;
+use jiff::Timestamp;
 use sqlx::PgPool;
 use tma_core::api::SessionInfo;
 
@@ -53,7 +53,7 @@ pub async fn is_valid(
     idle_secs: i64,
 ) -> anyhow::Result<bool> {
     let key = cache::keys::session(session_id, user_id, token_version);
-    let cutoff = Utc::now().timestamp_millis() - idle_secs * 1000;
+    let cutoff = Timestamp::now().as_millisecond() - idle_secs * 1000;
     match state.cache.get::<serde_json::Value>(&key).await {
         Some(serde_json::Value::Bool(false)) => return Ok(false),
         Some(serde_json::Value::Number(n)) if n.as_i64().is_some_and(|ms| ms > cutoff) => return Ok(true),
@@ -113,8 +113,10 @@ struct SessionRow {
     token_version: i32,
     user_agent: Option<String>,
     ip_address: Option<String>,
-    created_at: DateTime<Utc>,
-    last_activity: DateTime<Utc>,
+    #[sqlx(try_from = "crate::db::Ts")]
+    created_at: Timestamp,
+    #[sqlx(try_from = "crate::db::Ts")]
+    last_activity: Timestamp,
     is_online: bool,
 }
 

@@ -93,7 +93,7 @@ pub async fn bulk_ticket(
     }
     let claims = json!({
         "purpose": TICKET_PURPOSE, "ids": ids, "userId": auth.user_id, "ownerId": auth.owner_id,
-        "sessionId": auth.session_id, "exp": chrono::Utc::now().timestamp() + TICKET_SECONDS,
+        "sessionId": auth.session_id, "exp": jiff::Timestamp::now().as_second() + TICKET_SECONDS,
     });
     let ticket = jwt::sign_value(&state.config.jwt_secret, &claims)?;
     Ok(Json(json!({ "ticket": ticket, "expiresIn": TICKET_SECONDS })))
@@ -139,7 +139,7 @@ async fn stream_selection(
     let name = if files.len() == 1 {
         files[0].name.clone()
     } else {
-        format!("download_{}", chrono::Utc::now().timestamp_millis())
+        format!("download_{}", jiff::Timestamp::now().as_millisecond())
     };
     let roots: Vec<String> = files.iter().map(|f| f.id.clone()).collect();
     state.audit.log(

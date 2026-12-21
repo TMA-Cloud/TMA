@@ -57,8 +57,8 @@ fn parent_of(relative: &str) -> &str {
     relative.rsplit_once('/').map(|(p, _)| p).unwrap_or("")
 }
 
-fn mtime(path: &Path) -> Option<chrono::DateTime<chrono::Utc>> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok().map(chrono::DateTime::<chrono::Utc>::from)
+fn mtime(path: &Path) -> Option<jiff::Timestamp> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| jiff::Timestamp::try_from(t).ok())
 }
 
 /// A name the app accepts: reserved characters become "_".
@@ -68,7 +68,7 @@ fn clean_name(name: &str) -> String {
         .map(|c| if matches!(c, '<' | '>' | ':' | '"' | '\\' | '/' | '|' | '?' | '*') { '_' } else { c })
         .collect();
     let cleaned = cleaned.trim_matches('.').to_string();
-    if cleaned.is_empty() { format!("file_{}", chrono::Utc::now().timestamp_millis()) } else { cleaned }
+    if cleaned.is_empty() { format!("file_{}", jiff::Timestamp::now().as_millisecond()) } else { cleaned }
 }
 
 async fn store_file(state: &AppState, item: &Item, max: u64, index: usize) -> anyhow::Result<crud::StreamedUpload> {

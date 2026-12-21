@@ -1,6 +1,8 @@
 //! Human-readable sizes and dates, shared by every screen and the share pages.
 
-use chrono::{DateTime, Datelike, Local, Utc};
+use jiff::Timestamp;
+
+use crate::time;
 
 const UNITS: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
 
@@ -60,44 +62,44 @@ pub fn share_size(bytes: i64) -> String {
 }
 
 /// "2:30 PM" today, "Yesterday", "3 days ago" within a week, else "Jan 5, 2026".
-pub fn relative_date(date: DateTime<Utc>, now: DateTime<Utc>) -> String {
-    let local = date.with_timezone(&Local);
-    let local_now = now.with_timezone(&Local);
-    let day_diff = local_now.date_naive().signed_duration_since(local.date_naive()).num_days();
+pub fn relative_date(date: Timestamp, now: Timestamp) -> String {
+    let local = time::local(date);
+    let local_now = time::local(now);
+    let day_diff = local.date().until(local_now.date()).map_or(0, |span| span.get_days());
     if day_diff == 0 {
-        return local.format("%-I:%M %p").to_string();
+        return local.strftime("%-I:%M %p").to_string();
     }
     if day_diff == 1 {
         return "Yesterday".into();
     }
-    let days = (now - date).num_days();
+    let days = (now - date).as_secs() / 86_400;
     if (0..7).contains(&days) {
         return if days <= 1 { "1 day ago".into() } else { format!("{days} days ago") };
     }
     if local.year() == local_now.year() {
-        return local.format("%b %-d").to_string();
+        return local.strftime("%b %-d").to_string();
     }
-    local.format("%b %-d, %Y").to_string()
+    local.strftime("%b %-d, %Y").to_string()
 }
 
 /// The calendar day alone: "Jan 5, 2026".
-pub fn day(date: DateTime<Utc>) -> String {
-    date.with_timezone(&Local).format("%b %-d, %Y").to_string()
+pub fn day(date: Timestamp) -> String {
+    time::local(date).strftime("%b %-d, %Y").to_string()
 }
 
 /// Full timestamp for Get Info: "Jan 5, 2026 at 2:30 PM".
-pub fn full_date(date: DateTime<Utc>) -> String {
-    date.with_timezone(&Local).format("%b %-d, %Y at %-I:%M %p").to_string()
+pub fn full_date(date: Timestamp) -> String {
+    time::local(date).strftime("%b %-d, %Y at %-I:%M %p").to_string()
 }
 
 /// Long share countdown for Get Info: "6 days, 3 hours remaining".
-pub fn share_remaining(expires_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
+pub fn share_remaining(expires_at: Option<Timestamp>, now: Timestamp) -> String {
     let Some(at) = expires_at else { return "Never expires".into() };
-    let ms = (at - now).num_milliseconds();
+    let ms = (at - now).as_millis();
     if ms <= 0 {
         return "Expired".into();
     }
-    let total = (ms + 59_999) / 60_000;
+    let total = ((ms + 59_999) / 60_000) as i64;
     let (days, hours, minutes) = (total / 1440, (total % 1440) / 60, total % 60);
     let plural = |n: i64, unit: &str| format!("{n} {unit}{}", if n == 1 { "" } else { "s" });
     let mut parts = Vec::new();
@@ -134,7 +136,10 @@ mod tests {
 
     #[test]
     fn countdowns() {
-        let now = Utc::now();
-        assert_eq!(share_remaining(Some(now + chrono::Duration::minutes(90)), now), "1 hour, 30 minutes remaining");
+        let now = Timestamp::now();
+        assert_eq!(
+            share_remaining(Some(now + jiff::SignedDuration::from_mins(90)), now),
+            "1 hour, 30 minutes remaining"
+        );
     }
 }

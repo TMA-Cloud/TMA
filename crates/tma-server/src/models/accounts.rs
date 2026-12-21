@@ -2,18 +2,20 @@
 //! each owner's sub-users. A sub-user acts on its owner's files and quota.
 
 use base64::Engine as _;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tma_core::api::{AdminUser, SubUser};
 
+use crate::db::ToSqlx;
 use crate::error::DomainError;
 use crate::util::generate_id;
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UserCursor {
-    created_at: DateTime<Utc>,
+    #[serde(with = "tma_core::time::wire")]
+    created_at: Timestamp,
     id: String,
 }
 
@@ -22,7 +24,8 @@ struct AdminRow {
     id: String,
     email: String,
     name: Option<String>,
-    created_at: Option<DateTime<Utc>>,
+    #[sqlx(try_from = "crate::db::OptTs")]
+    created_at: Option<Timestamp>,
     mfa_enabled: Option<bool>,
     storage_limit: Option<i64>,
     parent_user_id: Option<String>,
@@ -40,18 +43,19 @@ pub async fn list_users(
     let decoded: Option<UserCursor> = cursor
         .and_then(|c| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(c.trim_end_matches('=')).ok())
         .and_then(|b| serde_json::from_slice(&b).ok());
-    let owners: Vec<(String, DateTime<Utc>)> = sqlx::query_as(
+    let owners: Vec<(String, crate::db::Ts)> = sqlx::query_as(
         "SELECT id, created_at FROM users WHERE parent_user_id IS NULL
            AND ($1::timestamptz IS NULL OR (created_at, id) > ($1::timestamptz, $2::text))
          ORDER BY created_at, id LIMIT $3",
     )
-    .bind(decoded.as_ref().map(|c| c.created_at))
+    .bind(decoded.as_ref().map(|c| c.created_at.to_sqlx()))
     .bind(decoded.as_ref().map(|c| c.id.clone()))
     .bind(page + 1)
     .fetch_all(pool)
     .await?;
     let has_more = owners.len() as i64 > page;
-    let owners: Vec<(String, DateTime<Utc>)> = owners.into_iter().take(page as usize).collect();
+    let owners: Vec<(String, Timestamp)> =
+        owners.into_iter().take(page as usize).map(|(id, at)| (id, at.to_jiff())).collect();
     if owners.is_empty() {
         return Ok((Vec::new(), None));
     }
@@ -77,7 +81,7 @@ pub async fn list_users(
                 id: r.id.clone(),
                 email: r.email.clone(),
                 name: r.name.clone(),
-                created_at: r.created_at.unwrap_or_else(Utc::now),
+                created_at: r.created_at.unwrap_or_else(Timestamp::now),
                 mfa_enabled: r.mfa_enabled.unwrap_or(false),
                 storage_limit: r.storage_limit,
                 storage_used: r.storage_used,
@@ -154,7 +158,8 @@ struct SubUserRow {
     email: String,
     name: Option<String>,
     permissions: Vec<String>,
-    created_at: Option<DateTime<Utc>>,
+    #[sqlx(try_from = "crate::db::OptTs")]
+    created_at: Option<Timestamp>,
     mfa_enabled: Option<bool>,
 }
 
@@ -165,7 +170,7 @@ impl From<SubUserRow> for SubUser {
             email: r.email,
             name: r.name,
             permissions: tma_core::permissions::normalize(&r.permissions),
-            created_at: r.created_at.unwrap_or_else(Utc::now),
+            created_at: r.created_at.unwrap_or_else(Timestamp::now),
             mfa_enabled: r.mfa_enabled.unwrap_or(false),
         }
     }
@@ -278,8 +283,10 @@ struct ClientRow {
     app_version: String,
     platform: Option<String>,
     ip_address: Option<String>,
-    last_seen_at: DateTime<Utc>,
-    created_at: DateTime<Utc>,
+    #[sqlx(try_from = "crate::db::Ts")]
+    last_seen_at: Timestamp,
+    #[sqlx(try_from = "crate::db::Ts")]
+    created_at: Timestamp,
 }
 
 /// Desktop apps seen within the window (web presence excluded).

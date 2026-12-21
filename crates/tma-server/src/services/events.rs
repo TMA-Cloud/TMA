@@ -85,7 +85,7 @@ impl EventHub {
     /// Publish one event to an account's channel.
     pub async fn publish(&self, user_id: &str, event_type: &str, data: Value) {
         let message =
-            json!({ "type": event_type, "timestamp": chrono::Utc::now().to_rfc3339(), "data": data }).to_string();
+            json!({ "type": event_type, "timestamp": tma_core::time::rfc3339(jiff::Timestamp::now(), false), "data": data }).to_string();
         self.send(user_id, message).await;
     }
 
@@ -100,7 +100,7 @@ impl EventHub {
         if events.is_empty() {
             return;
         }
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = tma_core::time::rfc3339(jiff::Timestamp::now(), false);
         let items: Vec<Value> =
             events.into_iter().map(|(t, d)| json!({ "type": t, "timestamp": now, "data": d })).collect();
         let message = json!({ "type": "file.batch", "timestamp": now, "data": { "events": items } }).to_string();

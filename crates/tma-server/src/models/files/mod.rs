@@ -12,11 +12,12 @@ pub mod orphans;
 pub mod trash;
 
 use base64::Engine as _;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, QueryBuilder};
 use tma_core::api::{FileItem, FileLock, ItemType, Opener, SortBy, SortOrder};
 
+use crate::db::ToSqlx;
 use crate::error::DomainError;
 
 /// The columns every listing selects, so one row type serves them all.
@@ -56,16 +57,21 @@ pub struct ListRow {
     #[sqlx(rename = "type")]
     pub item_type: String,
     pub size: Option<i64>,
-    pub modified: DateTime<Utc>,
-    pub accessed_at: Option<DateTime<Utc>>,
-    pub shared_at: Option<DateTime<Utc>>,
+    #[sqlx(try_from = "crate::db::Ts")]
+    pub modified: Timestamp,
+    #[sqlx(try_from = "crate::db::OptTs")]
+    pub accessed_at: Option<Timestamp>,
+    #[sqlx(try_from = "crate::db::OptTs")]
+    pub shared_at: Option<Timestamp>,
     pub mime_type: Option<String>,
     pub starred: Option<bool>,
     pub shared: Option<bool>,
     #[sqlx(default)]
-    pub expires_at: Option<DateTime<Utc>>,
+    #[sqlx(try_from = "crate::db::OptTs")]
+    pub expires_at: Option<Timestamp>,
     #[sqlx(default)]
-    pub deleted_at: Option<DateTime<Utc>>,
+    #[sqlx(try_from = "crate::db::OptTs")]
+    pub deleted_at: Option<Timestamp>,
     #[sqlx(default)]
     pub parent_id: Option<String>,
     #[sqlx(default)]
@@ -75,9 +81,11 @@ pub struct ListRow {
     #[sqlx(default)]
     pub lock_name: Option<String>,
     #[sqlx(default)]
-    pub lock_since: Option<DateTime<Utc>>,
+    #[sqlx(try_from = "crate::db::OptTs")]
+    pub lock_since: Option<Timestamp>,
     #[sqlx(default)]
-    pub lock_expires: Option<DateTime<Utc>>,
+    #[sqlx(try_from = "crate::db::OptTs")]
+    pub lock_expires: Option<Timestamp>,
     #[sqlx(default)]
     pub lock_device: Option<String>,
     #[sqlx(default)]
@@ -179,9 +187,8 @@ impl Keyset {
                 qb.push_bind(c.value.as_i64().or_else(|| c.value.as_str().and_then(|s| s.parse().ok())).unwrap_or(0));
             }
             _ => {
-                let at =
-                    c.value.as_str().and_then(|s| DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&Utc));
-                qb.push_bind(at.unwrap_or_else(Utc::now));
+                let at = c.value.as_str().and_then(|s| tma_core::time::parse(s).ok());
+                qb.push_bind(at.unwrap_or_else(Timestamp::now).to_sqlx());
             }
         };
         qb.push(" AND (f.type < ").push_bind(c.item_type.clone()).push(" OR (f.type = ").push_bind(c.item_type.clone());
@@ -207,13 +214,15 @@ impl Keyset {
                 let value = match self.sort {
                     SortBy::Name => serde_json::Value::String(last.name.clone()),
                     SortBy::Size => serde_json::json!(last.size.unwrap_or(0)),
-                    SortBy::Modified => serde_json::Value::String(last.modified.to_rfc3339()),
-                    SortBy::AccessedAt => {
-                        serde_json::Value::String(last.accessed_at.unwrap_or(last.modified).to_rfc3339())
-                    }
-                    SortBy::DeletedAt => {
-                        serde_json::Value::String(last.deleted_at.unwrap_or(last.modified).to_rfc3339())
-                    }
+                    SortBy::Modified => serde_json::Value::String(tma_core::time::rfc3339(last.modified, false)),
+                    SortBy::AccessedAt => serde_json::Value::String(tma_core::time::rfc3339(
+                        last.accessed_at.unwrap_or(last.modified),
+                        false,
+                    )),
+                    SortBy::DeletedAt => serde_json::Value::String(tma_core::time::rfc3339(
+                        last.deleted_at.unwrap_or(last.modified),
+                        false,
+                    )),
                 };
                 let cursor = Cursor { item_type: last.item_type.as_str().into(), value, id: last.id.clone() };
                 base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&cursor).unwrap_or_default())
@@ -296,7 +305,7 @@ mod tests {
             name: id.into(),
             item_type: "file".into(),
             size: Some(1),
-            modified: Utc::now(),
+            modified: Timestamp::now(),
             accessed_at: None,
             shared_at: None,
             mime_type: None,

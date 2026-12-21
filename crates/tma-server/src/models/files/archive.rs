@@ -18,7 +18,8 @@ pub struct ArchiveEntry {
     pub path: Option<String>,
     pub archive_path: String,
     pub mime_type: Option<String>,
-    pub modified: chrono::DateTime<chrono::Utc>,
+    #[sqlx(try_from = "crate::db::Ts")]
+    pub modified: jiff::Timestamp,
     pub dek_wrapped: Option<Vec<u8>>,
     pub dek_kek_version: Option<i32>,
 }

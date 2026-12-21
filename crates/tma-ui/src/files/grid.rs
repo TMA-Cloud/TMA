@@ -39,7 +39,7 @@ pub(super) fn grid(main: &mut Main, ui: &mut Ui, t: &Tokens, desktop: bool, acti
         let background = super::marquee::background(ui);
         let origin = egui::pos2(ui.max_rect().left(), ui.max_rect().top() - range.start as f32 * pitch.y);
         let layout = super::marquee::Layout::Tiles { per_row, pitch, tile };
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         for row in range {
             ui.horizontal(|ui| {
                 ui.set_min_height(row_height);

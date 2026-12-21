@@ -215,14 +215,14 @@ pub fn json_for_script(value: &serde_json::Value) -> String {
 
 /// Validate a client-supplied modification time in epoch milliseconds: before
 /// 1980 is a broken clock (dropped), a future time is clamped to now.
-pub fn client_mtime(value: Option<&str>) -> Option<chrono::DateTime<chrono::Utc>> {
+pub fn client_mtime(value: Option<&str>) -> Option<jiff::Timestamp> {
     let ms: i64 = value?.trim().parse().ok()?;
     const MIN_MS: i64 = 315_532_800_000;
     if ms < MIN_MS {
         return None;
     }
-    let now = chrono::Utc::now();
-    let when = chrono::DateTime::from_timestamp_millis(ms)?;
+    let now = jiff::Timestamp::now();
+    let when = jiff::Timestamp::from_millisecond(ms).ok()?;
     Some(if when > now { now } else { when })
 }
 

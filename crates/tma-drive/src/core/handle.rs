@@ -6,7 +6,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use chrono::Utc;
+use jiff::Timestamp;
 
 use super::{Core, FsError, FsResult, Node, lock, scratch};
 use crate::paths;
@@ -111,7 +111,7 @@ impl Core {
                 name,
                 is_folder: true,
                 size: 0,
-                modified: Utc::now(),
+                modified: Timestamp::now(),
                 accessed: None,
                 path,
                 version: 0,
@@ -126,7 +126,7 @@ impl Core {
             name,
             is_folder: false,
             size: 0,
-            modified: Utc::now(),
+            modified: Timestamp::now(),
             accessed: None,
             path,
             version: 0,
@@ -203,7 +203,7 @@ impl Core {
             }
         }
         state.dirty = true;
-        state.node.modified = Utc::now();
+        state.node.modified = Timestamp::now();
         state.node.accessed = None;
         Ok(())
     }

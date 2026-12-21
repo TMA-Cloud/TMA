@@ -52,6 +52,6 @@ pub(super) fn info_body(ui: &mut egui::Ui, item: &FileItem, info: Option<&FileIn
         info_row(ui, "Last opened", tma_core::format::full_date(at));
     }
     if info.shared {
-        info_row(ui, "Shared", tma_core::format::share_remaining(info.expires_at, chrono::Utc::now()));
+        info_row(ui, "Shared", tma_core::format::share_remaining(info.expires_at, jiff::Timestamp::now()));
     }
 }

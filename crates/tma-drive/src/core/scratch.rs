@@ -9,7 +9,7 @@
 
 use std::path::PathBuf;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use super::save::Saved;
 use super::{Core, FsError, FsResult, Node, lock};
@@ -23,7 +23,7 @@ pub(super) struct Scratch {
     /// The server file this is a backup of; its contents until `staging` holds them.
     pub backup_of: Option<String>,
     pub size: u64,
-    pub modified: DateTime<Utc>,
+    pub modified: Timestamp,
 }
 
 pub(super) fn is_scratch_name(path: &str) -> bool {
@@ -43,7 +43,13 @@ impl Core {
     pub(super) fn add_scratch(&self, path: &str, staging: PathBuf) {
         let old = lock(&self.scratch).insert(
             paths::key(path),
-            Scratch { path: path.to_string(), staging: Some(staging), backup_of: None, size: 0, modified: Utc::now() },
+            Scratch {
+                path: path.to_string(),
+                staging: Some(staging),
+                backup_of: None,
+                size: 0,
+                modified: Timestamp::now(),
+            },
         );
         if let Some(old) = old.and_then(|s| s.staging) {
             let _ = std::fs::remove_file(old);
@@ -56,7 +62,7 @@ impl Core {
     pub(super) fn keep_scratch(&self, path: &str, staging: PathBuf) {
         if let Some(s) = lock(&self.scratch).get_mut(&paths::key(path)) {
             s.staging = Some(staging);
-            s.modified = Utc::now();
+            s.modified = Timestamp::now();
         }
     }
 

@@ -72,7 +72,7 @@ pub enum Modal {
     },
     Confirm(Confirm),
     Info {
-        item: FileItem,
+        item: Box<FileItem>,
         info: Option<FileInfo>,
     },
     Share(Share),

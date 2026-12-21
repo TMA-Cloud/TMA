@@ -62,7 +62,7 @@ impl Metrics {
     pub fn audit_processed(&self, count: usize, seconds: f64) {
         self.audit_processed.inc_by(count as u64);
         self.audit_duration.observe(seconds);
-        self.audit_last.set(chrono::Utc::now().timestamp());
+        self.audit_last.set(jiff::Timestamp::now().as_second());
     }
 
     pub fn audit_failed(&self, count: usize, reason: &str) {

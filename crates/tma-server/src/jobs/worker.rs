@@ -115,7 +115,7 @@ async fn claim_loop(
 /// How long an idle queue can sleep: until its next delayed job, at most `IDLE_POLL`.
 async fn idle_wait(state: &AppState, queue: &str) -> Duration {
     match state.jobs.next_due(queue).await {
-        Ok(Some(due)) => (due - chrono::Utc::now()).to_std().unwrap_or(Duration::ZERO).min(IDLE_POLL),
+        Ok(Some(due)) => Duration::try_from(due - jiff::Timestamp::now()).unwrap_or(Duration::ZERO).min(IDLE_POLL),
         Ok(None) => IDLE_POLL,
         Err(err) => {
             tracing::warn!(queue, error = %err, "Failed to read the next job time");

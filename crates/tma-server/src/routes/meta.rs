@@ -31,7 +31,7 @@ pub fn mark_started() {
 
 pub async fn health() -> Json<Value> {
     Json(
-        json!({ "status": "ok", "timestamp": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true), "uptime": started().elapsed().as_secs_f64() }),
+        json!({ "status": "ok", "timestamp": tma_core::time::rfc3339_millis(jiff::Timestamp::now()), "uptime": started().elapsed().as_secs_f64() }),
     )
 }
 

@@ -31,7 +31,7 @@ fn code_at(key: &[u8], step: i64) -> u32 {
 }
 
 pub fn current_step() -> i64 {
-    chrono::Utc::now().timestamp().div_euclid(PERIOD)
+    jiff::Timestamp::now().as_second().div_euclid(PERIOD)
 }
 
 /// The time step `token` matches, accepting the current and the previous step

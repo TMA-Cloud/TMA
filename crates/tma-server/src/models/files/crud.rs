@@ -3,11 +3,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use sqlx::{PgPool, Postgres, Transaction};
 use tma_core::api::FileItem;
 
 use super::{ListRow, allocate_name, assert_live_folders, clash_pattern};
+use crate::db::ToSqlx;
 use crate::error::DomainError;
 use crate::util::generate_id;
 
@@ -169,7 +170,7 @@ pub struct StreamedUpload {
 pub struct PlannedUpload {
     pub upload: StreamedUpload,
     pub parent_id: Option<String>,
-    pub modified: Option<DateTime<Utc>>,
+    pub modified: Option<Timestamp>,
     pub client_id: Option<String>,
 }
 
@@ -261,7 +262,7 @@ pub async fn insert_uploads(
                 .push_bind(e.parent_id.clone())
                 .push_bind(owner.to_string())
                 .push("COALESCE(")
-                .push_bind_unseparated(e.modified)
+                .push_bind_unseparated(e.modified.map(ToSqlx::to_sqlx))
                 .push_unseparated("::timestamptz, NOW())")
                 .push_bind(e.upload.dek_wrapped.clone())
                 .push_bind(e.upload.dek_kek_version)
@@ -335,7 +336,7 @@ pub async fn replace_data(
     id: &str,
     owner: &str,
     upload: &StreamedUpload,
-    modified: Option<DateTime<Utc>>,
+    modified: Option<Timestamp>,
     base: Option<i64>,
     actor: super::locks::Actor<'_>,
 ) -> anyhow::Result<Option<(FileItem, Option<String>, Option<String>)>> {
@@ -375,7 +376,7 @@ pub async fn replace_data(
         .bind(upload.size)
         .bind(&upload.mime_type)
         .bind(&upload.storage_name)
-        .bind(modified)
+        .bind(modified.map(ToSqlx::to_sqlx))
         .bind(&upload.dek_wrapped)
         .bind(upload.dek_kek_version)
         .bind(id)

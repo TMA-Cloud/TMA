@@ -180,14 +180,14 @@ pub async fn claim_regeneration(pool: &PgPool, user_id: &str) -> anyhow::Result<
     if claimed > 0 {
         return Ok(Ok(()));
     }
-    let last: Option<Option<chrono::DateTime<chrono::Utc>>> =
+    let last: Option<Option<crate::db::Ts>> =
         sqlx::query_scalar("SELECT last_backup_code_regeneration FROM users WHERE id = $1")
             .bind(user_id)
             .fetch_optional(pool)
             .await?;
     let remaining = last
         .flatten()
-        .map(|t| REGENERATION_COOLDOWN_SECS * 1000 - (chrono::Utc::now() - t).num_milliseconds())
+        .map(|t| REGENERATION_COOLDOWN_SECS * 1000 - (jiff::Timestamp::now() - t.to_jiff()).as_millis() as i64)
         .unwrap_or(0);
     Ok(Err(remaining.max(0)))
 }

@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use tma_client::{Client, ListQuery, Progress, Source, UploadFile, UploadOptions, View};
 use tma_core::api::{Changes, FileLock};
 
@@ -15,8 +15,8 @@ pub struct Entry {
     pub name: String,
     pub is_folder: bool,
     pub size: u64,
-    pub modified: DateTime<Utc>,
-    pub accessed: Option<DateTime<Utc>>,
+    pub modified: Timestamp,
+    pub accessed: Option<Timestamp>,
     /// The server's content version, raised by every save (0 from a server without it).
     pub version: i64,
     /// Who else has it open for editing (never the signed-in user).

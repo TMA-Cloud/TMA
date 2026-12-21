@@ -251,13 +251,14 @@ impl JobQueue {
     }
 
     /// When the next delayed job of `queue` comes due; new and unblocked jobs announce themselves.
-    pub async fn next_due(&self, queue: &str) -> anyhow::Result<Option<chrono::DateTime<chrono::Utc>>> {
-        Ok(sqlx::query_scalar(
+    pub async fn next_due(&self, queue: &str) -> anyhow::Result<Option<jiff::Timestamp>> {
+        let due: Option<crate::db::Ts> = sqlx::query_scalar(
             "SELECT MIN(start_after) FROM job_queue WHERE queue = $1 AND state = 'created' AND start_after > NOW()",
         )
         .bind(queue)
         .fetch_one(&self.pool)
-        .await?)
+        .await?;
+        Ok(due.map(crate::db::Ts::to_jiff))
     }
 
     /// Jobs left active past their expiry (a worker died) go back to waiting.

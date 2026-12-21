@@ -216,7 +216,7 @@ pub async fn ticket(
         return Err(ApiError::bad_request("Invalid file ID"));
     }
     crud::get(&state.pool, &id, &auth.owner_id).await?.ok_or_else(|| ApiError::not_found("File not found"))?;
-    let exp = chrono::Utc::now().timestamp() + TICKET_SECONDS;
+    let exp = jiff::Timestamp::now().as_second() + TICKET_SECONDS;
     let claims = json!({
         "purpose": TICKET_PURPOSE, "fileId": id, "userId": auth.user_id, "ownerId": auth.owner_id,
         "canWrite": auth.can(Permission::Edit), "exp": exp,

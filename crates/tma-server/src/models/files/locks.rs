@@ -21,8 +21,10 @@ pub const HOLDER_SQL: &str =
 struct Row {
     user_id: String,
     name: String,
-    acquired_at: chrono::DateTime<chrono::Utc>,
-    expires_at: chrono::DateTime<chrono::Utc>,
+    #[sqlx(try_from = "crate::db::Ts")]
+    acquired_at: jiff::Timestamp,
+    #[sqlx(try_from = "crate::db::Ts")]
+    expires_at: jiff::Timestamp,
     device_id: Option<String>,
 }
 

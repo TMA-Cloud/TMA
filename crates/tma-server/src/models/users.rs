@@ -1,7 +1,7 @@
 //! Accounts: identity, credentials, token versions and the account context
 //! (the owner whose files a login identity acts on).
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
@@ -16,7 +16,8 @@ pub struct AuthRow {
     pub email: String,
     pub password: Option<String>,
     pub name: Option<String>,
-    pub created_at: Option<DateTime<Utc>>,
+    #[sqlx(try_from = "crate::db::OptTs")]
+    pub created_at: Option<Timestamp>,
     pub mfa_enabled: Option<bool>,
 }
 
@@ -27,7 +28,9 @@ pub struct ProfileRow {
     pub email: String,
     pub name: Option<String>,
     pub token_version: i32,
-    pub created_at: Option<DateTime<Utc>>,
+    #[sqlx(try_from = "crate::db::OptTs")]
+    #[serde(default, with = "tma_core::time::wire::option")]
+    pub created_at: Option<Timestamp>,
     pub mfa_enabled: Option<bool>,
 }
 
@@ -122,7 +125,8 @@ pub struct NewUser {
     pub id: String,
     pub email: String,
     pub name: Option<String>,
-    pub created_at: Option<DateTime<Utc>>,
+    #[sqlx(try_from = "crate::db::OptTs")]
+    pub created_at: Option<Timestamp>,
     pub mfa_enabled: Option<bool>,
 }
 

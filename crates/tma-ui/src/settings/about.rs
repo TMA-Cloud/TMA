@@ -68,7 +68,7 @@ pub fn show(main: &mut Main, ui: &mut Ui, tasks: &Tasks, host: &mut dyn Host) {
     let t = widgets::tokens(ui);
     ui.vertical_centered(|ui| {
         // The clock's year, so the notice never needs a yearly edit.
-        let year = chrono::Datelike::year(&chrono::Local::now());
+        let year = i32::from(jiff::ZonedDateTime::now().year());
         ui.label(RichText::new(copyright(year)).size(12.0).color(t.label_tertiary));
     });
 }

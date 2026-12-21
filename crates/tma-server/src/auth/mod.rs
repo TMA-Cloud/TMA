@@ -147,7 +147,7 @@ pub async fn require_auth(State(state): State<AppState>, mut req: Request, next:
 /// active session slides forward instead of expiring on a fixed schedule.
 async fn renew_if_needed(state: &AppState, claims: &jwt::Claims, response: &mut Response) {
     let idle = idle_secs(state).await;
-    let remaining = claims.exp - chrono::Utc::now().timestamp();
+    let remaining = claims.exp - jiff::Timestamp::now().as_second();
     if remaining > idle * 8 / 10 {
         return;
     }
