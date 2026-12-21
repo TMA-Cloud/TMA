@@ -170,7 +170,9 @@ fn frames(command: Command) -> Vec<Input> {
                         (true, egui::Key::X) => Some(Event::Cut),
                         _ => None,
                     };
-                    std::iter::once(event).chain(extra).collect()
+                    // Held keys are an event of their own; code that asks "is Shift down?" reads only that.
+                    let held = if pressed { modifiers } else { egui::Modifiers::NONE };
+                    [Event::ModifiersChanged(held), event].into_iter().chain(extra).collect()
                 })
             })
             .collect(),

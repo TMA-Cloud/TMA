@@ -176,12 +176,10 @@ fn services_up() -> bool {
     compose(&["up", "-d", "--wait", "postgres", "redis", "rustfs"]) && compose(&["run", "--rm", "bucket"])
 }
 
-/// The server serves the web app from apps/tma-cloud-web/dist; build it once if trunk is there.
+/// The server serves the web app from apps/tma-cloud-web/dist. Built on every run (Cargo
+/// skips what is unchanged), or the demo would show an interface older than the code.
 fn web_app() {
     let dir = Path::new("apps/tma-cloud-web");
-    if dir.join("dist/index.html").is_file() {
-        return;
-    }
     let built = Command::new("trunk")
         .args(["build", "--release", "--cargo-profile", "wasm-release"])
         .current_dir(dir)
@@ -189,7 +187,9 @@ fn web_app() {
         .map(|s| s.success())
         .unwrap_or(false);
     if !built {
-        println!("The web app is not built (needs trunk); the server will answer the API only.");
+        let shows =
+            if dir.join("dist/index.html").is_file() { "shows an OLDER web app" } else { "answers the API only" };
+        println!("WARNING: the web app was not built (it needs trunk and code that compiles); the demo {shows}.");
     }
 }
 
