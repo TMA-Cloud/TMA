@@ -11,6 +11,8 @@ use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::error::{ApiError, DomainError};
+
 pub const NOTIFY_CHANNEL: &str = "tma_jobs";
 
 pub mod queues {
@@ -112,8 +114,19 @@ pub struct JobState {
     pub id: Uuid,
     pub state: String,
     pub data: Value,
+    /// The result, or the `DomainError` that refused the job.
     pub output: Option<Value>,
     pub error: Option<String>,
+}
+
+impl JobState {
+    /// What to answer about a job that failed: the reason it was refused, else only `message`.
+    pub fn failure(self, message: &str) -> ApiError {
+        match self.output.and_then(|o| serde_json::from_value::<DomainError>(o).ok()) {
+            Some(refusal) => refusal.into(),
+            None => ApiError::internal_msg(message, self.error.unwrap_or_default()),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -226,9 +239,9 @@ impl JobQueue {
         Ok(())
     }
 
-    /// Retry with (exponential) backoff, or mark the job failed when `retry` is
-    /// false or retries run out.
-    pub async fn fail(&self, id: Uuid, error: &str, retry: bool) -> anyhow::Result<()> {
+    /// Retry with (exponential) backoff, or mark the job failed when it was
+    /// refused for good or retries run out.
+    pub async fn fail(&self, id: Uuid, error: &str, refusal: Option<&DomainError>) -> anyhow::Result<()> {
         sqlx::query(
             "WITH done AS (
                UPDATE job_queue SET
@@ -238,7 +251,8 @@ impl JobQueue {
                    CASE WHEN retry_backoff THEN retry_delay_seconds * POWER(2, retry_count) ELSE retry_delay_seconds END)),
                  retry_count = retry_count + 1,
                  started_at = NULL,
-                 error = $2
+                 error = $2,
+                 output = $5
                WHERE id = $1
                RETURNING queue, singleton_key
              ) SELECT pg_notify($3, queue) FROM done WHERE singleton_key IS NOT NULL",
@@ -246,7 +260,8 @@ impl JobQueue {
         .bind(id)
         .bind(error)
         .bind(NOTIFY_CHANNEL)
-        .bind(retry)
+        .bind(refusal.is_none())
+        .bind(refusal.map(serde_json::to_value).transpose()?)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -271,7 +286,7 @@ impl JobQueue {
         .fetch_all(&self.pool)
         .await?;
         for id in &ids {
-            self.fail(*id, "job expired", true).await?;
+            self.fail(*id, "job expired", None).await?;
         }
         Ok(ids.len() as u64)
     }

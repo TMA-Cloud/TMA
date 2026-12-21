@@ -120,8 +120,9 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// Errors the domain layer raises that map to a specific status.
-#[derive(Debug, thiserror::Error)]
+/// Errors the domain layer raises that map to a specific status. A refused job
+/// stores its error, so whoever asks about the job later gets the same answer.
+#[derive(Debug, thiserror::Error, serde::Serialize, serde::Deserialize)]
 pub enum DomainError {
     #[error("Storage is not configured")]
     StorageNotConfigured,

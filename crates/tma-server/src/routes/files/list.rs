@@ -139,9 +139,7 @@ pub async fn job(State(state): State<AppState>, auth: AuthUser, Path(job_id): Pa
         .filter(|j| j.data.get("userId").and_then(|v| v.as_str()) == Some(auth.owner_id.as_str()))
         .ok_or_else(|| ApiError::not_found("Background file job not found"))?;
     match job.state.as_str() {
-        "failed" | "cancelled" => {
-            Err(ApiError::internal_msg("Background file operation failed", job.error.unwrap_or_default()))
-        }
+        "failed" | "cancelled" => Err(job.failure("Background file operation failed")),
         "completed" => {
             Ok(Json(json!({ "jobId": job.id, "status": job.state, "result": job.output.unwrap_or_else(|| json!({})) }))
                 .into_response())

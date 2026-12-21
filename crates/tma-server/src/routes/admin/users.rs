@@ -117,9 +117,7 @@ async fn job_reply(state: &AppState, job_id: &str, auth: &AuthUser, what: &str) 
         .filter(|j| j.data.get("requestedBy").and_then(|v| v.as_str()) == Some(auth.user_id.as_str()))
         .ok_or_else(|| ApiError::not_found(format!("Orphan {what} job not found")))?;
     match job.state.as_str() {
-        "failed" | "cancelled" => {
-            Err(ApiError::internal_msg(&format!("Orphan {what} failed"), job.error.unwrap_or_default()))
-        }
+        "failed" | "cancelled" => Err(job.failure(&format!("Orphan {what} failed"))),
         "completed" => Ok(Json(job.output.unwrap_or_default()).into_response()),
         _ => Ok((StatusCode::ACCEPTED, Json(json!({ "jobId": job.id, "status": job.state }))).into_response()),
     }

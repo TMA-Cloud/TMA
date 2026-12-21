@@ -37,7 +37,9 @@ async fn storage_limits_hold_everywhere() {
         "SELECT COUNT(*) FROM job_queue WHERE id = '{copy}' AND state = 'failed' AND retry_count = 1 AND error LIKE '%limit%'"
     );
     eventually("the copy is refused for good", || async { server.count(&refused).await == 1 }).await;
-    assert_eq!(bob.file_job(&copy).await.unwrap_err().status, 500, "whoever waits for it hears at once");
+    let told = bob.file_job(&copy).await.unwrap_err();
+    assert_eq!((told.status, told.code.as_deref()), (413, Some("STORAGE_LIMIT_EXCEEDED")), "{told:?}");
+    assert_eq!(told.message, "Storage limit exceeded", "whoever waits for it hears why");
     assert_eq!(bob.storage_usage().await.unwrap().used, 600);
     assert_eq!(read(&bob, &file).await, "x".repeat(600), "the refused replace left it alone");
     // What replaces a file only counts by its difference.

@@ -85,12 +85,12 @@ async fn claim_loop(
                     Ok(Ok(output)) => state.jobs.complete(job.id, Some(output)).await,
                     Ok(Err(err)) => {
                         tracing::error!(queue = %job.queue, job_id = %job.id, attempt = job.retry_count + 1, error = %format!("{err:#}"), "Job failed");
-                        let permanent = err.downcast_ref::<DomainError>().is_some_and(DomainError::is_permanent);
-                        state.jobs.fail(job.id, &format!("{err:#}"), !permanent).await
+                        let refusal = err.downcast_ref::<DomainError>().filter(|e| e.is_permanent());
+                        state.jobs.fail(job.id, &format!("{err:#}"), refusal).await
                     }
                     Err(_) => {
                         tracing::error!(queue = %job.queue, job_id = %job.id, "Job timed out");
-                        state.jobs.fail(job.id, "job expired", true).await
+                        state.jobs.fail(job.id, "job expired", None).await
                     }
                 };
                 if let Err(err) = result {
