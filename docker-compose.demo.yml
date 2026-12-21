@@ -27,7 +27,7 @@ services:
       retries: 30
 
   rustfs:
-    image: rustfs/rustfs:1.0.4
+    image: rustfs/rustfs:1.0.7
     command: ['/data']
     environment:
       RUSTFS_ACCESS_KEY: tmademokey
@@ -37,7 +37,7 @@ services:
 
   # The server expects its bucket to exist; this makes it once and exits.
   bucket:
-    image: amazon/aws-cli:2.27.0
+    image: amazon/aws-cli:2.44.3
     depends_on: [rustfs]
     environment:
       AWS_ACCESS_KEY_ID: tmademokey
