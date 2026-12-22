@@ -1,0 +1,81 @@
+name: After CI
+
+# Two chores once a CI run on main has ended: give a job GitHub had no machine for another go,
+# and delete the caches that run replaced. It checks nothing out and runs none of our code,
+# since it alone may restart runs and delete caches.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: after-ci
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  retry:
+    name: Retry a job that got no machine
+    # A fork's pull request from a branch named main also matches `branches`.
+    if: >-
+      github.event.workflow_run.event != 'pull_request' &&
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      # GitHub gives up on a job after 15 minutes without a machine, which happens to macOS when
+      # it is short of them. A job that ran and failed is never repeated: that is ours to fix.
+      - name: Start the run's unstarted job again
+        env:
+          RUN: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/attempts/$ATTEMPT/jobs?per_page=100")
+          bad='[.jobs[] | select(.conclusion != "success" and .conclusion != "skipped")]'
+          started=$(jq "$bad | map(select((.runner_name // \"\") != \"\")) | length" <<< "$jobs")
+          mapfile -t unstarted < <(jq -r "$bad | .[] | select((.runner_name // \"\") == \"\") | .id" <<< "$jobs")
+          if [ "$started" -gt 0 ] || [ "${#unstarted[@]}" -eq 0 ]; then
+            echo "A job ran and failed, so there is nothing to retry."
+          elif [ "${#unstarted[@]}" -eq 1 ]; then
+            gh api -X POST "repos/$GITHUB_REPOSITORY/actions/jobs/${unstarted[0]}/rerun"
+            echo "::notice::GitHub had no machine for one job; started it again."
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/rerun"
+            echo "::notice::GitHub had no machine for ${#unstarted[@]} jobs; started the run again."
+          fi
+
+  caches:
+    name: Delete replaced caches
+    if: github.event.workflow_run.event != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      # Every change to Cargo.lock or a Cargo.toml saves a new set of about 3.5 GB, and GitHub
+      # keeps 10 GB. Of each job's caches the newest stays, and so does an older one that
+      # something has used since.
+      - name: Keep each job's newest cache
+        run: |
+          caches=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/caches?ref=refs/heads/main&per_page=100" \
+            --jq '.actions_caches[]' | jq -s .)
+          # A key ends in two hashes, of the toolchain and of the Cargo files; the rest names the job.
+          old=$(jq -r '
+            map(select(.key | test("^v0-rust-.+-[0-9a-f]{8}-[0-9a-f]{8}$")))
+            | group_by(.key[:-18])[]
+            | sort_by(.created_at) | last as $new | .[:-1][]
+            | select(.last_accessed_at < $new.created_at)
+            | "\(.id) \(.key)"' <<< "$caches")
+          while read -r id key; do
+            [ -n "$id" ] || continue
+            echo "Deleting $key"
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" || echo "::warning::Could not delete $key"
+          done <<< "$old"
