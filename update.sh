@@ -95,10 +95,14 @@ main() {
     awk -v f="$1" '$2 == f { print $1 }' "$manifest"
   }
 
-  # SHA-256 of every docker-compose.yml shipped so far, oldest first. A compose.yml
-  # that is one of them holds no edits, whatever .tma-manifest says about it: a file
-  # put in place by hand leaves an outdated record. Add the new hash whenever
-  # docker-compose.yml changes (scripts/test-update.sh fails without it).
+  # A file put in place by hand leaves an outdated record. So each file offered here
+  # is noted too, and one that matches any of them holds no edits.
+  note_offered() {
+    grep -qxF "$2 offered:$1" "$manifest" 2>/dev/null || echo "$2 offered:$1" >>"$manifest"
+  }
+
+  # SHA-256 of the compose files shipped before update.sh noted them itself.
+  # Complete as it is: later versions are not added.
   local shipped_compose="
     112ed65a2e50b8aed987d5bdcc44ec5ed832e19befa9efe56284b40453a3ac91
     3f98bdfb1e7b520591be777d00bbf7f63f4c79f1927064431fb84c785e32d0af
@@ -177,14 +181,19 @@ main() {
   install_file() {
     local src="$1" name="$2" mode="$3" new_hash current_hash recorded
     new_hash="$(file_hash "$src")"
+    note_offered "$name" "$new_hash"
     if [[ -f "$name" ]]; then
       current_hash="$(file_hash "$name")"
       if [[ "$current_hash" == "$new_hash" ]]; then
         record_hash "$name" "$new_hash"
+        rm -f "${name}.new"
         return 0
       fi
       recorded="$(recorded_hash "$name")"
-      [[ "$name" == compose.yml && "$shipped_compose" == *" ${current_hash}"$'\n'* ]] && recorded="$current_hash"
+      if grep -qxF "$current_hash offered:$name" "$manifest" ||
+        [[ "$name" == compose.yml && "$shipped_compose" == *" ${current_hash}"$'\n'* ]]; then
+        recorded="$current_hash"
+      fi
       # No record means an install from before update.sh: nothing to compare, so update it.
       if [[ -n "$recorded" && "$current_hash" != "$recorded" && "${TMA_FORCE:-0}" != "1" ]]; then
         cp "$src" "${name}.new"
@@ -200,6 +209,8 @@ main() {
     chmod "$mode" "${name}.tmp-update"
     mv -f "${name}.tmp-update" "$name"
     record_hash "$name" "$new_hash"
+    # What an earlier run saved beside an edited copy.
+    rm -f "${name}.new"
     replaced+=("$name")
   }
 
