@@ -16,8 +16,9 @@
 #    3. Replaces the files, keeping the old ones in .update/backup-<time>/.
 #       A file you edited is left alone and the new one saved next to it as
 #       <name>.new. Put local compose changes in compose.override.yml instead.
-#    4. Adds settings that are new in .env.example to .env. Existing values
-#       are never changed.
+#    4. Adds settings that are new in .env.example to .env and refreshes the
+#       comments that came with it. Existing values and your own comments are
+#       never changed.
 #    5. Pulls the new image. When compose.yml moves to a new PostgreSQL major
 #       version, dumps the database, restores it into the new version and
 #       compares row counts; on any failure it goes back to the old version.
@@ -580,6 +581,8 @@ exit 1'
   install_file "${staging}/setup.sh" setup.sh 700
   install_file "${staging}/rotate.sh" rotate.sh 700
   install_file "${staging}/db-backup-restore.sh" db-backup-restore.sh 700
+  # The comments of the version being replaced, to tell them from the user's own.
+  [[ -f .env.example ]] && cp .env.example "${staging}/env-shipped"
   # Kept for reference: the comments explain each setting.
   cp "${staging}/.env.example" .env.example.tmp-update
   chmod 600 .env.example.tmp-update
@@ -637,6 +640,131 @@ exit 1'
     mv -f .env.tmp-update .env
   fi
 
+  # Lays .env out like the new .env.example, so its comments match this version.
+  # Setting lines are copied as they are. Comments nobody shipped are the user's:
+  # they stay above the setting they belong to. Settings the example does not
+  # name go last. Leaves .env alone when unsure, and unless every setting is
+  # still there.
+  local refreshed=0
+  refresh_env() {
+    local shipped="${staging}/env-shipped" out="${staging}/env-refreshed"
+    # Lines this cannot move safely: values over several lines or that use other
+    # settings, Windows line endings, and anything else than KEY=value.
+    if [[ -L .env ]] || LC_ALL=C grep -qE $'\r|^[^#]*=.*\\$[A-Za-z_{]|^[^#=]*=[[:space:]]*("[^"]*|\'[^\']*)$' .env ||
+      LC_ALL=C grep -qvE '^[[:space:]]*(#.*)?$|^[A-Za-z_][A-Za-z0-9_]*=' .env; then
+      info "The comments in .env were left as they are; .env.example has the current ones"
+      return 0
+    fi
+    # The saved .env.example names the comments to replace. These are the ones from
+    # before update.sh did this; complete as it is, later ones are not added.
+    cat >>"$shipped" <<'SHIPPED'
+# Days of inactivity before a session ends. The token is re-issued while the
+# user is active, so an active user is never logged out mid-use.
+# Google OAuth 2.0 Configuration
+# The storage bucket (Cloudflare R2, AWS S3, RustFS, MinIO...) is not set here.
+# The first user connects it in Settings > Storage. Its secret key is stored
+# encrypted under FILE_ENCRYPTION_KEY, so keep that key safe and backed up.
+#
+# FILE_ENCRYPTION_KEY is the master key for every file and must never live in
+# the database. Production requires a random 32-byte key; generate one with
+# "npm run key:generate" in backend/. To keep it out of the environment, set
+# FILE_ENCRYPTION_KEY_FILE to a file holding it instead; the same _FILE form
+# works for FILE_ENCRYPTION_KEY_V<n>. docker-compose.yml already does this with
+# secrets/file_encryption_key, so leave FILE_ENCRYPTION_KEY empty under Docker.
+# The server refuses to start if the key does not match the stored data.
+# Master key version. To rotate: set a new FILE_ENCRYPTION_KEY, bump this, and
+# keep the previous key as FILE_ENCRYPTION_KEY_V<oldVersion> until rotate-kek.js
+# reports Remaining=0. See the wiki for the full rotation steps.
+# FILE_ENCRYPTION_KEY_V1=previous_master_key
+# ONLYOFFICE Background Save
+# Optional override. Use 1-60 whole minutes that divide evenly into an hour;
+# omitted or invalid values use the five-minute application schedule.
+# ONLYOFFICE_AUTOSAVE_INTERVAL_MS=300000
+# Logging & Audit System
+# Optional override; omitted defaults to 60.
+# QUEUE_METRICS_INTERVAL_SECONDS=60
+# Last-access ("Last opened") tracking
+# Set to 0/false to stop recording access times, the way Windows ships with
+# NtfsDisableLastAccessUpdate set.
+# How stale a stored timestamp must be before a read is written down again.
+# 60 matches the one-hour accuracy NTFS promises; lower it for finer
+# timestamps at the cost of more writes, 0 to record every single read.
+# How long access times may sit buffered in memory before being written.
+# random 32-byte key ("npm run key:generate"). Leave empty under Docker, which
+# "npm run rotate -- key".
+# Takes any libpq parameter, read as psql reads it: sslmode (disable, require,
+# verify-ca, verify-full), sslrootcert, application_name, connect_timeout, ...
+# production turns on secure cookies and refuses development-only keys.
+# Jobs each queue runs at once in the worker.
+# Not in .env.example
+SHIPPED
+    LC_ALL=C awk '
+      function key(l) { sub(/^# ?/, "", l); sub(/=.*/, "", l); return l }
+      function attach(k) { note[k] = note[k] mine; mine = "" }
+      function shipped_line(l) { return (l in shipped) || l ~ /^# Added by update.sh on / }
+      function own(l) { return l ~ /^[ \t]*#/ && l !~ /^# -+$/ && !shipped_line(l) }
+      FNR == 1 { file++ }
+      file == 1 { shipped[$0] = 1; next }
+      file == 2 {
+        example[++examples] = $0
+        if (/^#/) shipped[$0] = 1
+        if (/^(# ?)?[A-Za-z_][A-Za-z0-9_]*=/) named[key($0)] = 1
+        next
+      }
+      { line[++lines] = $0 }
+      END {
+        for (i = 1; i <= lines; i++) {
+          l = line[i]
+          if (l ~ /^[ \t]*$/) {
+            # A note under a setting, with nothing below it, belongs to that setting.
+            if (mine != "" && last != "") attach(last)
+            last = ""
+          } else if (l ~ /^[ \t]*#/) {
+            # A rule is the user'"'"'s when it frames their own text.
+            if (own(l) || (l ~ /^# -+$/ && (own(line[i - 1]) || own(line[i + 1])))) mine = mine l "\n"
+            if (l ~ /^# ?[A-Za-z_][A-Za-z0-9_]*=/ && key(l) in named) { last = key(l); attach(last) }
+          } else {
+            last = key(l)
+            attach(last)
+            if (!(last in setting)) order[++settings] = last
+            setting[last] = setting[last] l "\n"
+          }
+        }
+        if (mine != "" && last != "") attach(last)
+        for (i = 1; i <= examples; i++) {
+          l = example[i]
+          if (l !~ /^(# ?)?[A-Za-z_][A-Za-z0-9_]*=/) { print l; continue }
+          k = key(l)
+          if (!(k in done)) printf "%s", note[k]
+          if (!(k in setting)) print l
+          else if (!(k in done)) printf "%s", setting[k]
+          done[k] = 1
+        }
+        for (i = 1; i <= settings; i++) {
+          k = order[i]
+          if (k in done) continue
+          if (!rest++) print "\n# Not in .env.example"
+          printf "%s%s", note[k], setting[k]
+        }
+        if (mine != "") printf "\n%s", mine
+      }' "$shipped" "${staging}/.env.example" .env >"$out" || return 0
+    cmp -s "$out" .env && return 0
+    # The same lines for every setting, in the same order where one is set twice.
+    settings_of() { LC_ALL=C grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$1" | LC_ALL=C sort -s -t= -k1,1; }
+    if [[ "$(settings_of .env)" != "$(settings_of "$out")" ]]; then
+      warn "The comments in .env were left as they are; .env.example has the current ones"
+      return 0
+    fi
+    mkdir -p "$backup"
+    [[ -f "${backup}/.env" ]] || cp -p .env "${backup}/.env"
+    cp -p .env .env.tmp-update
+    cat "$out" >.env.tmp-update
+    chmod 600 .env.tmp-update
+    mv -f .env.tmp-update .env
+    refreshed=1
+  }
+  refresh_env
+
   # Settings .env still sets that the new .env.example no longer lists.
   local -a unused=()
   while IFS= read -r key; do
@@ -652,6 +780,7 @@ exit 1'
   ((${#replaced[@]} + ${#kept[@]})) || info "compose.yml and the scripts were already current"
   ((${#renamed[@]})) && success "Renamed in .env: ${renamed[*]}"
   ((${#added[@]})) && success "Added to .env: ${added[*]}. Review them: ${dir}/.env"
+  ((refreshed)) && success "Refreshed the comments in .env; every setting is as it was (previous file: ${backup}/.env)"
   ((${#unused[@]})) && info "No longer used by this version (safe to remove from .env): ${unused[*]}"
   local name
   for name in ${kept[@]+"${kept[@]}"}; do

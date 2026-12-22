@@ -58,4 +58,38 @@ update A=1
 is_new || fail "a new file copied into place by hand is not taken for an edited one"
 echo "ok: a new file copied into place by hand is not taken for an edited one"
 
+# An .env from an older version: text we no longer ship, and the user's own lines.
+install_with "$repo/docker-compose.yml" ""
+{
+  echo '# Jobs each queue runs at once in the worker.'
+  grep -v -e '^# The most jobs' -e '^# LISTEN_ADDRESS=' "$repo/.env.example" |
+    sed -e 's/^PORT=.*/# behind a proxy\nPORT=8080/' -e 's/^JWT_SECRET=.*/JWT_SECRET=a=b#c d/' -e 's/^# DB_POOL_MAX=.*/DB_POOL_MAX=50/'
+  printf '%s\n' '# mine' 'HTTP_PROXY=http://proxy:1'
+} >.env
+settings() { grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$1" | sort; }
+settings .env >"$work/settings"
+cp .env "$work/env"
+update A=1
+settings .env | cmp -s - "$work/settings" || fail "every setting in .env is as it was"
+cmp -s .update/backup-*/.env "$work/env" || fail "the previous .env is backed up"
+echo "ok: every setting in .env is as it was, and the previous file is backed up"
+! grep -q '^# Jobs each queue' .env || fail "old comments are gone"
+# DB_POOL_MAX is set, so its example line is not needed.
+missing="$(grep '^#' "$repo/.env.example" | grep -v '^# DB_POOL_MAX=' | grep -vxFf .env || true)"
+[[ -z "$missing" ]] || fail "every current comment is there, but not: $missing"
+echo "ok: the comments in .env are this version's"
+[[ "$(grep -A1 '^# behind a proxy' .env | tail -n1)" == PORT=8080 ]] || fail "a comment of the user's stays above its setting"
+[[ "$(grep -A1 '^# mine' .env | tail -n1)" == HTTP_PROXY=* ]] || fail "so does one above a setting we do not know"
+echo "ok: the user's comments stay above their settings"
+cp .env "$work/env"
+update A=1
+cmp -s .env "$work/env" || fail "a second update leaves .env alone"
+echo "ok: a second update leaves .env alone"
+# shellcheck disable=SC2016 # written as it is
+echo 'URL=http://${HOST}/' >>.env
+sed -i.bak 's/^# The most jobs/# Jobs/' .env
+cp .env "$work/env"
+update A=1
+cmp -s .env "$work/env" || fail "an .env it cannot move safely is left alone"
+echo "ok: an .env it cannot move safely is left alone"
 echo "update.sh: all passed"
