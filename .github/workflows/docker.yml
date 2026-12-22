@@ -6,14 +6,19 @@ name: Docker image
 on:
   push:
     branches: [main]
-    paths: &paths
+    paths:
       - Dockerfile
       - .dockerignore
       - apps/tma-cloud-web/index.html
       - apps/tma-cloud-web/Trunk.toml
       - .github/workflows/docker.yml
   pull_request:
-    paths: *paths
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - apps/tma-cloud-web/index.html
+      - apps/tma-cloud-web/Trunk.toml
+      - .github/workflows/docker.yml
   workflow_dispatch:
 
 permissions:
