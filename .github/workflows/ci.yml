@@ -22,10 +22,13 @@ env:
   # Debug info makes CI builds slower to link and caches bigger, and is never read.
   CARGO_PROFILE_DEV_DEBUG: 0
 
+# A build with no cache takes up to 14 minutes; without a limit a stuck test would run for six hours.
+# --locked fails when Cargo.lock does not match the Cargo.toml files, instead of quietly updating it.
 jobs:
   lint:
     name: Format and lint
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -57,16 +60,17 @@ jobs:
         run: cargo xtask house
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Web build (wasm)
-        run: cargo clippy -p tma-cloud-web -p tma-ui -p tma-client --target wasm32-unknown-unknown -- -D warnings
+        run: cargo clippy -p tma-cloud-web -p tma-ui -p tma-client --target wasm32-unknown-unknown --locked -- -D warnings
 
   # Apart from lint, which only checks code the tests build, so the two run side
   # by side. Covers the Linux desktop app and Cloud Drive, which are workspace members.
   test:
     name: Tests (Linux)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     # The server suite talks to a real database, cache and bucket; here they
     # are throwaway containers.
@@ -103,7 +107,9 @@ jobs:
           docker run -d --name rustfs -p 9000:9000 \
             -e RUSTFS_ACCESS_KEY=tmatestkey -e RUSTFS_SECRET_KEY=tmatestsecret123 \
             rustfs/rustfs:1.1.0 /data
-          for _ in $(seq 1 30); do curl -s -o /dev/null http://localhost:9000/ && break; sleep 1; done
+          for _ in $(seq 1 30); do curl -s -o /dev/null http://localhost:9000/ && exit 0; sleep 1; done
+          docker logs rustfs
+          exit 1
 
       - name: Toolchain
         run: rustup update stable --no-self-update && rustup default stable
@@ -120,7 +126,7 @@ jobs:
 
       # The server suites skip themselves here, without the TMA_TEST_* settings.
       - name: Unit tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       # Selected with --workspace so Cargo resolves the same features and reuses
       # the binaries the step above built. A missing setting fails instead of skipping.
@@ -133,7 +139,7 @@ jobs:
           TMA_TEST_S3_ACCESS_KEY: tmatestkey
           TMA_TEST_S3_SECRET_KEY: tmatestsecret123
           TMA_TEST_S3_BUCKET: tma-test
-        run: cargo test --workspace --test api --test cache
+        run: cargo test --workspace --locked --test api --test cache
 
   desktop:
     name: Desktop tests (${{ matrix.name }})
@@ -148,6 +154,7 @@ jobs:
           - name: macOS
             os: macos-latest
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -166,12 +173,13 @@ jobs:
       - name: Lint and test
         shell: bash
         run: |
-          cargo clippy -p tma-cloud -p tma-drive --all-targets -- -D warnings
-          cargo test -p tma-drive -p tma-cloud
+          cargo clippy -p tma-cloud -p tma-drive --all-targets --locked -- -D warnings
+          cargo test -p tma-drive -p tma-cloud --locked
 
   scripts:
     name: Shell scripts
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -184,6 +192,7 @@ jobs:
   dependencies:
     name: Dependencies
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
