@@ -1,11 +1,11 @@
 name: After CI
 
-# Two chores once a CI run on main has ended: give a job GitHub had no machine for another go,
+# Two chores once a CI or installers run on main has ended: give a job GitHub had no machine for another go,
 # and delete the caches that run replaced. It checks nothing out and runs none of our code,
 # since it alone may restart runs and delete caches.
 on:
   workflow_run:
-    workflows: [CI]
+    workflows: [CI, Installers]
     types: [completed]
     branches: [main]
 

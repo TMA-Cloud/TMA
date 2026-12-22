@@ -1,0 +1,99 @@
+name: Installers
+
+# Builds the desktop installers, then installs, updates, starts and removes them. The release
+# calls this same workflow, so what it publishes is built and tested the way changes here are.
+on:
+  push:
+    branches: [main]
+    paths:
+      - packaging/**
+      - xtask/src/package/**
+      - apps/tma-cloud/Cargo.toml
+      - apps/tma-cloud/build.rs
+      - apps/tma-cloud/assets/icons/**
+      - .github/workflows/installers.yml
+  pull_request:
+    paths:
+      - packaging/**
+      - xtask/src/package/**
+      - apps/tma-cloud/Cargo.toml
+      - apps/tma-cloud/build.rs
+      - apps/tma-cloud/assets/icons/**
+      - .github/workflows/installers.yml
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'The commit to build'
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+# A release is a group of its own: a push to main must not cancel it.
+concurrency:
+  group: installers-${{ inputs.ref && github.run_id || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+          - name: macOS
+            os: macos-latest
+          # The oldest system the Linux app runs on: it needs the C library it was built with, or
+          # a newer one.
+          - name: Linux
+            os: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Linux libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+
+      # Built from scratch on purpose: installers people download must not come
+      # from an Actions cache another workflow could have written.
+      - name: Build
+        shell: bash
+        run: |
+          rustup update stable --no-self-update && rustup default stable
+          cargo xtask package
+
+      - name: Install, update and remove (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo $env:GITHUB_REPOSITORY --pattern '*_x64-setup.exe' --dir previous
+          if ($LASTEXITCODE) { throw 'cannot download the released installer' }
+          $new = (Get-Item target/packages/*_x64-setup.exe).FullName
+          packaging/windows/test.ps1 -Installer $new
+          packaging/windows/test.ps1 -Installer $new -Previous (Get-Item previous/*.exe).FullName
+
+      - name: Open and start (macOS)
+        if: runner.os == 'macOS'
+        run: packaging/macos/test.sh target/packages/*.dmg
+
+      - name: Install, start and remove (Linux)
+        if: runner.os == 'Linux'
+        run: packaging/linux/test.sh target/packages
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installers-${{ matrix.name }}
+          path: target/packages/tma-cloud_*
+          if-no-files-found: error
+          retention-days: 3
