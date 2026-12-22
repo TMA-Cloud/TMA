@@ -95,6 +95,23 @@ main() {
     awk -v f="$1" '$2 == f { print $1 }' "$manifest"
   }
 
+  # SHA-256 of every docker-compose.yml shipped so far, oldest first. A compose.yml
+  # that is one of them holds no edits, whatever .tma-manifest says about it: a file
+  # put in place by hand leaves an outdated record. Add the new hash whenever
+  # docker-compose.yml changes (scripts/test-update.sh fails without it).
+  local shipped_compose="
+    112ed65a2e50b8aed987d5bdcc44ec5ed832e19befa9efe56284b40453a3ac91
+    3f98bdfb1e7b520591be777d00bbf7f63f4c79f1927064431fb84c785e32d0af
+    f67eba23a359ec2ac07568ef2931d071ea869f8aa515683a6e1ecf3309c79eae
+    6375240db90cda0d4f9b21860e7a0a1126b54f3b877935506e3226c8f8a2c3db
+    0ccc5dfae70cb7f8486868f8332daf114c69071db4caf5cf6d9edc4e8ff3578a
+    27cd5483d36a88859185d40a354d706957c31d036f1d70e5633a625b0c0a80d1
+    332fd6a64f2c653332e8fd89e7cd1b205ed4aee61aa3730eebbba9d8043558b0
+    212be8ea34951574e824acfc2f993ec566eb03914c921bd3c646c4f39987ef28
+    d73a7983be469fcb57e40f53fbf151e0d0ededbf1579496eb41e647c968ae971
+    8b9efd2c0313effaf11d8f1030a8fc65cbcef23a020cbefbd682825ee00a32e1
+  "
+
   record_hash() {
     local name="$1" hash="$2" tmp
     tmp="$(mktemp "${manifest}.XXXXXX")"
@@ -167,6 +184,7 @@ main() {
         return 0
       fi
       recorded="$(recorded_hash "$name")"
+      [[ "$name" == compose.yml && "$shipped_compose" == *" ${current_hash}"$'\n'* ]] && recorded="$current_hash"
       # No record means an install from before update.sh: nothing to compare, so update it.
       if [[ -n "$recorded" && "$current_hash" != "$recorded" && "${TMA_FORCE:-0}" != "1" ]]; then
         cp "$src" "${name}.new"
@@ -620,13 +638,19 @@ exit 1'
   fi
 
   ((${#replaced[@]})) && success "Updated: ${replaced[*]}"
-  ((${#replaced[@]})) || info "compose.yml and the scripts were already current"
+  ((${#replaced[@]} + ${#kept[@]})) || info "compose.yml and the scripts were already current"
   ((${#renamed[@]})) && success "Renamed in .env: ${renamed[*]}"
   ((${#added[@]})) && success "Added to .env: ${added[*]}. Review them: ${dir}/.env"
   ((${#unused[@]})) && info "No longer used by this version (safe to remove from .env): ${unused[*]}"
   local name
   for name in ${kept[@]+"${kept[@]}"}; do
-    warn "${name} has local edits, so it was kept. The new version is ${name}.new; merge it, or rerun with TMA_FORCE=1."
+    if [[ "$name" == compose.yml ]]; then
+      warn "compose.yml has local edits, so it was kept and what is new in it does not apply yet. Move your changes to compose.override.yml, then run: TMA_FORCE=1 ./update.sh (your file is backed up; the new one is compose.yml.new)"
+      [[ "$(pg_image compose.yml)" == "$(pg_image compose.yml.new)" ]] ||
+        warn "Until then the database stays on $(pg_image compose.yml); the new file runs $(pg_image compose.yml.new)."
+    else
+      warn "${name} has local edits, so it was kept. The new version is ${name}.new; replace yours with TMA_FORCE=1 ./update.sh (it is backed up)."
+    fi
   done
 
   if ! ((start)); then
