@@ -187,7 +187,10 @@ jobs:
 
       # These scripts write keys and passwords on users' servers; shellcheck ships with the runner.
       - name: Shellcheck
-        run: shellcheck -x setup.sh update.sh rotate.sh scripts/db-backup-restore.sh .githooks/pre-commit .githooks/pre-push .githooks/commit-msg
+        run: shellcheck -x setup.sh update.sh rotate.sh scripts/db-backup-restore.sh scripts/test-update.sh .githooks/pre-commit .githooks/pre-push .githooks/commit-msg
+
+      - name: Which files update.sh replaces
+        run: scripts/test-update.sh
 
   dependencies:
     name: Dependencies
