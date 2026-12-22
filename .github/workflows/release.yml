@@ -32,6 +32,7 @@ jobs:
   version:
     name: Check version
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
@@ -98,6 +99,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ needs.version.outputs.sha }}
         run: |
+          failed=0
           for attempt in $(seq 1 90); do
             run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$SHA&per_page=20" \
               --jq '.workflow_runs | sort_by(.created_at) | last | select(. != null) | "\(.status) \(.conclusion) \(.html_url)"')
@@ -112,9 +114,13 @@ jobs:
               echo "CI is $status ($conclusion): $url"
               if [ "$status" = completed ]; then
                 [ "$conclusion" = success ] && exit 0
+                # after-ci.yml starts a job again that got no machine; give it time to.
+                failed=$((failed + 1))
+                if [ "$failed" -lt 4 ]; then sleep 60; continue; fi
                 echo "::error::CI did not pass on this commit ($conclusion): $url"
                 exit 1
               fi
+              failed=0
             fi
             sleep 60
           done
@@ -125,6 +131,7 @@ jobs:
     name: Desktop app (${{ matrix.name }})
     needs: version
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -170,6 +177,7 @@ jobs:
     name: Docker image
     needs: version
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
       packages: write
@@ -215,6 +223,7 @@ jobs:
     name: Publish release
     needs: [version, ci, desktop, docker]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
       packages: write
@@ -271,8 +280,8 @@ jobs:
             ### Docker Image
             ```bash
             docker pull ${{ needs.version.outputs.image }}:${{ needs.version.outputs.version }}
-            docker pull ${{ needs.version.outputs.image }}:latest
             ```
+            ${{ needs.version.outputs.prerelease == 'true' && 'This is a pre-release: `latest` still gives the last full release.' || '`latest` gives this release too.' }}
 
             ### Changes
             See [Full Changelog](https://tma-cloud.github.io/Wiki/docs/changelog/overview) for details
