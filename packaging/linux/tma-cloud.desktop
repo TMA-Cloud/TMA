@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=TMA Cloud
+Comment=Your TMA Cloud files on the desktop
+Exec=tma-cloud
+Icon=tma-cloud
+Terminal=false
+Categories=Office;
+StartupWMClass=tma-cloud

@@ -205,6 +205,17 @@ Layers: `routes → services / models → storage / crypto / util / config`.
 - `nfs_fs/` (macOS) is a localhost NFSv3 server; it builds on Linux too, so
   test it there with `TMA_ADAPTER=nfs cargo run -p tma-drive --example mount_test`.
 
+## packaging/ (desktop installers)
+
+- `cargo xtask package` (`xtask/src/package/`) builds this system's installers from the files
+  here with its own tools: NSIS, `hdiutil`, `dpkg-deb` and `appimagetool`. What it downloads
+  has a fixed version and checksum in `tools.rs`; never point one at a "latest" address.
+- Installed apps update through these files, so file names, the Windows registry keys and the
+  installer's `/S /R` and `/P` options stay as they are.
+- Linux packages are built on Ubuntu 22.04, the oldest system they support.
+- `installers.yml` builds them and runs each `packaging/*/test.*`; the release calls the same
+  workflow. `test.ps1` removes the app it tests, so locally give it a build of another name.
+
 ## Docs (the Wiki)
 
 The wiki is a separate repo (TMA-Cloud/Wiki), checked out next to this one. Its
@@ -231,9 +242,9 @@ The wiki is a separate repo (TMA-Cloud/Wiki), checked out next to this one. Its
 | Demo instance      | `cargo xtask demo [--desktop]` (Docker): seeded server on :3100; test UI changes there       |
 | Server end to end  | `cargo test -p tma-server --test api --test cache` with the `TMA_TEST_*` vars                |
 | Web app            | `cd apps/tma-cloud-web && trunk build --release`                                             |
-| Desktop installers | `cargo xtask package` (needs `cargo install cargo-packager`)                                 |
+| Desktop installers | `cargo xtask package`                                                                        |
 | Dependencies       | `cargo deny check` (advisories, licenses, sources; see `deny.toml`)                          |
-| Root scripts       | `shellcheck setup.sh update.sh rotate.sh scripts/db-backup-restore.sh`                       |
+| Root scripts       | `shellcheck setup.sh update.sh rotate.sh scripts/db-backup-restore.sh packaging/*/test.sh`   |
 
 ## Demo instance: test every UI change in it
 
