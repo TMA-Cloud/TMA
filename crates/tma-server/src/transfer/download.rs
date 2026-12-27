@@ -47,7 +47,7 @@ async fn plaintext_size(state: &AppState, file: &StoredFile, key: &str) -> Resul
     ciphertext_size_to_plaintext_size(stat.size).map_err(ApiError::internal)
 }
 
-/// Stream a stored file. `inline` asks for an inline disposition (images, the document server).
+/// Stream a stored file. `inline` asks for an inline disposition (images, and documents for tma-office).
 pub async fn serve(
     state: &AppState,
     file: &StoredFile,

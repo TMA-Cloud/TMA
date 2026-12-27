@@ -1,7 +1,7 @@
 //! Edit locks (migrations 062, 063): a lease on a file while someone edits it in
-//! a desktop app. Taking one renews it for the same person on the same install;
-//! anyone else, the same person on another computer included, is told who holds
-//! it. Expired leases count as free, so nothing needs sweeping.
+//! a desktop app or the browser. Taking one renews it for the same person on the
+//! same install or tab; anyone else, the same person elsewhere included, is told
+//! who holds it. Expired leases count as free, so nothing needs sweeping.
 
 use std::time::Duration;
 

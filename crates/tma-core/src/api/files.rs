@@ -61,7 +61,7 @@ pub struct FileItem {
     /// (`baseVersion`) so a stale copy is refused rather than overwriting.
     #[serde(rename = "contentVersion", default)]
     pub content_version: i64,
-    /// Who is editing it in a desktop app right now, when someone is.
+    /// Who is editing it in a desktop app or the browser right now, when someone is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock: Option<FileLock>,
     /// Who opened the file last; only Recent files reports it.

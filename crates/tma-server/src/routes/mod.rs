@@ -50,7 +50,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(meta::health))
         .route("/metrics", get(meta::metrics))
-        // The document server calls back without the CSRF header, so these routes guard themselves.
+        // A form post can't carry the CSRF header, so these routes check a ticket instead.
         .merge(ticketed)
         .nest("/api", api)
         .nest("/s", public_share::routes(state.clone()))
