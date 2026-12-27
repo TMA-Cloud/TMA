@@ -21,6 +21,8 @@ pub struct Computer {
     pub saved: Option<SavedSession>,
     /// Files another app copied, and how often the clipboard was written.
     pub clipboard: (Vec<PathBuf>, u64),
+    /// Why what another app copied cannot be read.
+    pub unreadable: Option<String>,
 }
 
 #[derive(Debug)]
@@ -68,11 +70,16 @@ impl Host for TestHost {
     }
 
     fn clipboard_has_files(&self) -> bool {
-        !self.computer.lock().unwrap().clipboard.0.is_empty()
+        let computer = self.computer.lock().unwrap();
+        !computer.clipboard.0.is_empty() || computer.unreadable.is_some()
     }
 
     fn clipboard_files(&self) -> Vec<PathBuf> {
         self.computer.lock().unwrap().clipboard.0.clone()
+    }
+
+    fn clipboard_contents(&self) -> Result<Vec<tma_client::UploadFile>, String> {
+        self.computer.lock().unwrap().unreadable.clone().map_or(Ok(Vec::new()), Err)
     }
 
     fn clipboard_sequence(&self) -> u64 {

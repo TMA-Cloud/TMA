@@ -171,6 +171,15 @@ fn the_desktop_app_pastes_files_from_other_apps() {
 }
 
 #[test]
+fn a_paste_that_cannot_be_read_says_so() {
+    let server = Server::start();
+    let mut window = Window::signed_in(HostKind::Desktop, &server);
+    window.computer.lock().unwrap().unreadable = Some("The copied files are larger than 500 MB".into());
+    window.key(Modifiers::COMMAND, Key::V);
+    window.see("Nothing was pasted. The copied files are larger than 500 MB");
+}
+
+#[test]
 fn a_batch_ends_by_listing_what_the_desktop_app_left_out() {
     let server = Server::start();
     let mut window = Window::signed_in(HostKind::Desktop, &server);

@@ -133,9 +133,10 @@ pub(super) fn paste_system_files(app: &mut App) {
     {
         let paths = app.host.clipboard_files();
         if paths.is_empty() {
-            let contents = app.host.clipboard_contents();
-            if !contents.is_empty() {
-                upload_files(app, Picked { files: contents, ..Picked::default() });
+            match app.host.clipboard_contents() {
+                Ok(files) if files.is_empty() => {}
+                Ok(files) => upload_files(app, Picked { files, ..Picked::default() }),
+                Err(err) => app.toasts.error(format!("Nothing was pasted. {err}")),
             }
             return;
         }

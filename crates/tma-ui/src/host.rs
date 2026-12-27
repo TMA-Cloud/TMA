@@ -95,8 +95,8 @@ pub trait Host {
 
     /// Clipboard content that exists only in memory (a copied image, an Outlook
     /// attachment), ready to upload; asked when there are no paths.
-    fn clipboard_contents(&self) -> Vec<tma_client::UploadFile> {
-        Vec::new()
+    fn clipboard_contents(&self) -> Result<Vec<tma_client::UploadFile>, String> {
+        Ok(Vec::new())
     }
 
     /// Changes whenever any app writes the system clipboard, so Paste can tell which copy is newer.

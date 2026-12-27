@@ -19,6 +19,12 @@ pub fn paths_in_text(text: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Whether a path names another computer (`\\\\server\\share`) or a device.
+#[cfg(windows)]
+pub fn on_network(path: &Path) -> bool {
+    path.to_string_lossy().starts_with(['\\', '/'])
+}
+
 /// One entry of a FileGroupDescriptorW: a relative path inside the copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Described {
@@ -92,6 +98,8 @@ mod tests {
             ]
         );
         assert!(paths_in_text("hello world").is_empty());
+        #[cfg(windows)]
+        assert_eq!(paths.iter().map(|p| on_network(p)).collect::<Vec<_>>(), [false, true, false]);
     }
 
     fn descriptor(name: &str, flags: u32, attributes: u32, size: u64) -> Vec<u8> {

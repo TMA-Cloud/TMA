@@ -245,7 +245,7 @@ impl Host for DesktopHost {
         crate::clipboard::files()
     }
 
-    fn clipboard_contents(&self) -> Vec<tma_client::UploadFile> {
+    fn clipboard_contents(&self) -> Result<Vec<tma_client::UploadFile>, String> {
         crate::clipboard::contents()
     }
 

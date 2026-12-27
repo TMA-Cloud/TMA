@@ -70,13 +70,15 @@ unsafe fn global_bytes(memory: HGLOBAL, len: Option<usize>) -> Result<Vec<u8>, S
     }
 }
 
+/// One file's bytes; `None` if it holds more than `limit`.
 fn read_contents(
     data: &IDataObject,
     format: u16,
     index: i32,
     only: bool,
     size: Option<u64>,
-) -> Result<Vec<u8>, String> {
+    limit: u64,
+) -> Result<Option<Vec<u8>>, String> {
     let tymed = TYMED(TYMED_HGLOBAL.0 | TYMED_ISTREAM.0 | TYMED_ISTORAGE.0);
     // Some apps answer a lone file only without an index.
     let medium = match get(data, format, index, tymed) {
@@ -90,16 +92,19 @@ fn read_contents(
     } else if tymed == TYMED_ISTREAM {
         // SAFETY: TYMED_ISTREAM means `pstm` is the member GetData filled in.
         let stream = unsafe { &*medium.0.u.pstm }.as_ref().ok_or("The copied file is empty")?;
-        let mut out = Vec::with_capacity(size.unwrap_or(0) as usize);
+        let mut out = Vec::new();
         let mut buffer = vec![0u8; 256 * 1024];
         loop {
             let mut read = 0u32;
             // SAFETY: `buffer` is writable for its full length and `read` outlives the call.
             let result = unsafe { stream.Read(buffer.as_mut_ptr().cast(), buffer.len() as u32, Some(&mut read)) };
-            if result.is_err() || read == 0 {
-                break;
+            // Half a file must not upload as if it were all of it.
+            result.ok().map_err(|e| format!("The copied files could not be read: {}", e.message()))?;
+            let Some(bytes) = buffer.get(..read as usize).filter(|b| !b.is_empty()) else { break };
+            if (out.len() + bytes.len()) as u64 > limit {
+                return Ok(None);
             }
-            out.extend_from_slice(&buffer[..read as usize]);
+            out.extend_from_slice(bytes);
         }
         out
     } else if tymed == TYMED_ISTORAGE {
@@ -120,7 +125,7 @@ fn read_contents(
     } else {
         return Err("The copied file comes in a form TMA Cloud cannot read".into());
     };
-    Ok(bytes)
+    Ok((bytes.len() as u64 <= limit).then_some(bytes))
 }
 
 /// The clipboard's virtual files in memory, as (path inside the copy, bytes).
@@ -138,19 +143,18 @@ pub fn read_all(limit: u64) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
         unsafe { global_bytes(medium.0.u.hGlobal, None)? }
     };
     let entries = clip_plan::file_group(&block);
-    let total: u64 = entries.iter().filter_map(|e| e.size).sum();
-    if total > limit {
-        return Err(format!("The copied files are larger than {} MB", limit / (1024 * 1024)));
+    let too_large = || format!("The copied files are larger than {} MB", limit / (1024 * 1024));
+    // The other app writes these sizes, so they may be anything.
+    if entries.iter().filter_map(|e| e.size).fold(0, u64::saturating_add) > limit {
+        return Err(too_large());
     }
     let only = entries.len() == 1;
     let mut files = Vec::new();
     let mut read = 0u64;
     for (index, entry) in entries.iter().enumerate().filter(|(_, e)| !e.is_dir) {
-        let bytes = read_contents(&data, contents, index as i32, only, entry.size)?;
+        let left = limit - read;
+        let bytes = read_contents(&data, contents, index as i32, only, entry.size, left)?.ok_or_else(too_large)?;
         read += bytes.len() as u64;
-        if read > limit {
-            return Err(format!("The copied files are larger than {} MB", limit / (1024 * 1024)));
-        }
         files.push((entry.path.clone(), bytes));
     }
     Ok(files)

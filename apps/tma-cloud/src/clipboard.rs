@@ -116,28 +116,52 @@ pub fn has_files() -> bool {
     match *cached {
         Some((at, answer)) if at == seq => answer,
         _ => {
-            let answer = pastable_now();
+            let answer = match pastable_now() {
+                Pastable::Yes => true,
+                Pastable::No => false,
+                // Yes until it is known: a "no" would have Paste take the older copy or cut made here.
+                Pastable::If(paths) => {
+                    look_for(paths, seq);
+                    true
+                }
+            };
             *cached = Some((seq, answer));
             answer
         }
     }
 }
 
+/// Whether the clipboard pastes as files.
+#[cfg_attr(not(windows), expect(dead_code, reason = "only Windows reads other apps' files"))]
+enum Pastable {
+    Yes,
+    No,
+    /// If one of these paths, copied as text, is there.
+    If(Vec<PathBuf>),
+}
+
+/// See whether a path copied as text is there, off the frame: a disk can take its time.
+fn look_for(paths: Vec<PathBuf>, seq: u64) {
+    let _ = std::thread::Builder::new().name("clipboard-paths".into()).spawn(move || {
+        if !paths.iter().any(|p| p.exists())
+            && let Ok(mut cached) = PASTABLE.lock()
+            && cached.is_some_and(|(at, _)| at == seq)
+        {
+            *cached = Some((seq, false));
+        }
+    });
+}
+
 /// Files and folders another app copied, as paths (Explorer's Copy, or paths as text).
+/// Whether they are there shows when they upload, off the frame.
 pub fn files() -> Vec<PathBuf> {
     let listed = file_list();
     if !listed.is_empty() { listed } else { text_paths() }
 }
 
 /// What exists only in memory: virtual files (Outlook, zip folders) or a copied image.
-pub fn contents() -> Vec<UploadFile> {
-    match in_memory() {
-        Ok(files) => files,
-        Err(err) => {
-            log::warn!("Paste: {err}");
-            Vec::new()
-        }
-    }
+pub fn contents() -> Result<Vec<UploadFile>, String> {
+    in_memory().inspect_err(|err| log::warn!("Paste: {err}"))
 }
 
 /// An upload straight from memory; `path` is where it sits inside the copy.
@@ -164,17 +188,26 @@ fn in_memory() -> Result<Vec<UploadFile>, String> {
 }
 
 #[cfg(windows)]
-fn pastable_now() -> bool {
+fn pastable_now() -> Pastable {
     use clipboard_win::formats::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
     if clipboard_win::is_format_avail(CF_HDROP) || crate::clipboard_ole::available() {
-        return true;
+        return Pastable::Yes;
     }
     let text = clipboard_win::is_format_avail(CF_UNICODETEXT);
     // Office copies text with a picture of it; only a bare image pastes as one.
     if !text && (clipboard_win::is_format_avail(CF_DIB) || png_format().is_some_and(clipboard_win::is_format_avail)) {
-        return true;
+        return Pastable::Yes;
     }
-    text && !text_paths().is_empty()
+    let paths = if text { text_paths() } else { Vec::new() };
+    if paths.is_empty() {
+        Pastable::No
+    } else if paths.iter().any(|p| clip_plan::on_network(p)) {
+        // Looking would connect to that computer and sign in to it, for text that was only
+        // copied; it is looked for when the user pastes.
+        Pastable::Yes
+    } else {
+        Pastable::If(paths)
+    }
 }
 
 #[cfg(windows)]
@@ -184,11 +217,12 @@ fn png_format() -> Option<u32> {
 
 #[cfg(windows)]
 fn text_paths() -> Vec<PathBuf> {
-    if !clipboard_win::is_format_avail(clipboard_win::formats::CF_UNICODETEXT) {
+    // Next to files another app holds in memory, text only describes them.
+    if !clipboard_win::is_format_avail(clipboard_win::formats::CF_UNICODETEXT) || crate::clipboard_ole::available() {
         return Vec::new();
     }
     let text: String = clipboard_win::get_clipboard_string().unwrap_or_default();
-    clip_plan::paths_in_text(&text).into_iter().filter(|p| p.exists()).collect()
+    clip_plan::paths_in_text(&text)
 }
 
 /// A bare copied image as PNG bytes: the app's own PNG when it gave one, else the bitmap converted.
@@ -253,8 +287,8 @@ fn in_memory() -> Result<Vec<UploadFile>, String> {
 }
 
 #[cfg(not(windows))]
-fn pastable_now() -> bool {
-    false
+fn pastable_now() -> Pastable {
+    Pastable::No
 }
 
 #[cfg(not(windows))]
