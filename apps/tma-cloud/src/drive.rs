@@ -80,6 +80,13 @@ impl Drive {
     }
 }
 
+/// Why an item has no path in the drive.
+pub enum NoPath {
+    NotConnected,
+    /// Its name or a folder's cannot be used on this computer, so the drive does not show it.
+    Name,
+}
+
 /// Finds items inside the mounted drive; cheap to clone and send.
 #[derive(Clone)]
 pub struct Paths {
@@ -96,16 +103,21 @@ impl Paths {
     /// An item's path in the mounted drive, from its server folder names and name.
     /// Other apps may read it for `time` even in save-only mode: the user opened or
     /// copied it from TMA Cloud on purpose.
-    pub fn local_path(&self, folders: &[String], name: &str, time: std::time::Duration) -> Option<std::path::PathBuf> {
+    pub fn local_path(
+        &self,
+        folders: &[String],
+        name: &str,
+        time: std::time::Duration,
+    ) -> Result<std::path::PathBuf, NoPath> {
         let Status::Mounted(point) = self.status.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
-            return None;
+            return Err(NoPath::NotConnected);
         };
-        let core = self.core.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
-        let rel = core.local_path(folders, name);
+        let core = self.core().ok_or(NoPath::NotConnected)?;
+        let rel = core.local_path(folders, name).ok_or(NoPath::Name)?;
         core.allow_read(&rel, time);
         let mut path = std::path::PathBuf::from(crate::host::drive_root(&point));
         path.extend(rel.split('\\').filter(|p| !p.is_empty()));
-        Some(path)
+        Ok(path)
     }
 
     /// Where the item `reveal` looked for at `path` really is, or None if it is not

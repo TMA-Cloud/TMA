@@ -192,13 +192,15 @@ impl Core {
         lock(&self.readable).iter().any(|(root, until)| *until > now && paths::is_at_or_under(path, root))
     }
 
-    /// The drive path of an item from its server folder names and name.
-    pub fn local_path(&self, folders: &[String], name: &str) -> String {
+    /// The drive path of an item from its server folder names and name. None if the drive
+    /// shows no such name: "..\\.." from a server would lead out of the drive's folder.
+    pub fn local_path(&self, folders: &[String], name: &str) -> Option<String> {
         let mut path = ROOT.to_string();
         for part in folders.iter().map(String::as_str).chain(std::iter::once(name)) {
-            path = paths::join(&path, &self.to_local_name(part));
+            let part = self.to_local_name(part);
+            path = paths::is_safe_name(&part).then(|| paths::join(&path, &part))?;
         }
-        path
+        Some(path)
     }
 
     fn to_local_name(&self, server: &str) -> String {

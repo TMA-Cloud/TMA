@@ -14,7 +14,7 @@ use tma_core::api::FileItem;
 
 #[cfg(windows)]
 use crate::clip_plan;
-use crate::drive::Paths;
+use crate::drive::{NoPath, Paths};
 use crate::notify_ui::Notifier;
 
 /// How long copied items stay readable in save-only mode: a paste is usually soon.
@@ -55,8 +55,16 @@ pub fn copied(paths: Paths, client: Client, items: Vec<FileItem>, cut: bool, not
                 }
             };
             match paths.local_path(&info.location_path, &info.name, PASTE_WINDOW) {
-                Some(path) => local.push((path, item.id.clone())),
-                None => {
+                Ok(path) => local.push((path, item.id.clone())),
+                Err(NoPath::Name) => {
+                    notifier.info(format!(
+                        "{} copied. {} can't be pasted in other apps: its name or its folder's can't be used on this computer.",
+                        label(total),
+                        item.name
+                    ));
+                    return;
+                }
+                Err(NoPath::NotConnected) => {
                     notifier
                         .info(format!("{} copied. Connect Cloud Drive to paste in other apps as well.", label(total)));
                     return;

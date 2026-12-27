@@ -400,11 +400,20 @@ fn save_only_lets_through_what_tma_cloud_opened() {
 
 #[test]
 fn drive_paths_use_windows_names() {
-    let (_mock, core, _dir) = setup();
+    let (_mock, core, dir) = setup();
     let local = |name: &str| tma_core::names::server_to_windows(name);
     let expected = format!(r"\{}\{}", local("Q1: plans"), local("a?.txt"));
-    assert_eq!(core.local_path(&["Q1: plans".into()], "a?.txt"), expected);
-    assert_eq!(core.local_path(&[], "a.txt"), r"\a.txt");
+    assert_eq!(core.local_path(&["Q1: plans".into()], "a?.txt").as_ref(), Some(&expected));
+    assert_eq!(core.local_path(&[], "a.txt").as_deref(), Some(r"\a.txt"));
+    // What the server says never leads out of the drive.
+    let plain = Core::new(Arc::new(Mock::default()), dir.0.clone(), false).unwrap();
+    for core in [&core, &plain] {
+        assert_eq!(core.local_path(&[], "../../evil.sh"), None);
+        assert_eq!(core.local_path(&["Docs/../..".into()], "a.txt"), None);
+        assert_eq!(core.local_path(&["".into()], "a.txt"), None);
+    }
+    assert_eq!(plain.local_path(&["..".into()], "a.txt"), None);
+    assert_eq!(plain.local_path(&[], r"..\..\evil.sh"), None);
 }
 
 fn folders_named(mock: &Mock, name: &str) -> usize {

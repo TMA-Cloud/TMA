@@ -7,23 +7,181 @@ use std::time::Duration;
 use tma_client::Client;
 use tma_core::api::FileItem;
 
-use crate::drive::Paths;
+use crate::drive::{NoPath, Paths};
 use crate::notify_ui::Notifier;
 
 /// How long an opened file stays readable in save-only mode: a working session.
 const EDIT_WINDOW: Duration = Duration::from_secs(12 * 3600);
 
-/// Programs and scripts are never opened from the cloud.
+/// Types that run code, install something or change settings when opened, so a file someone
+/// else put in the cloud never does on a double click. From the attachments Outlook blocks,
+/// with those of macOS and Linux; Access databases and certificates stay openable.
 const BLOCKED_EXTS: &[&str] = &[
-    "exe", "dll", "bat", "cmd", "com", "pif", "scr", "vbs", "js", "jse", "ws", "wsf", "wsh", "ps1", "psm1", "msi",
-    "msp", "jar", "lnk", "reg", "hta", "cpl", "sh", "app", "command",
+    // Programs and installers.
+    "exe",
+    "com",
+    "pif",
+    "scr",
+    "cpl",
+    "dll",
+    "ocx",
+    "sys",
+    "jar",
+    "jnlp",
+    "msi",
+    "msp",
+    "mst",
+    "msu",
+    "msix",
+    "msixbundle",
+    "appx",
+    "appxbundle",
+    "appinstaller",
+    "application",
+    "appref-ms",
+    "xbap",
+    "gadget",
+    "vsix",
+    "app",
+    "pkg",
+    "mpkg",
+    "dmg",
+    "deb",
+    "rpm",
+    "appimage",
+    "run",
+    "flatpakref",
+    "snap",
+    // Scripts.
+    "bat",
+    "cmd",
+    "vb",
+    "vbe",
+    "vbs",
+    "js",
+    "jse",
+    "ws",
+    "wsc",
+    "wsf",
+    "wsh",
+    "hta",
+    "sct",
+    "shb",
+    "shs",
+    "ps1",
+    "ps1xml",
+    "ps2",
+    "ps2xml",
+    "psc1",
+    "psc2",
+    "psd1",
+    "psm1",
+    "pssc",
+    "cdxml",
+    "msh",
+    "msh1",
+    "msh2",
+    "mshxml",
+    "msh1xml",
+    "msh2xml",
+    "py",
+    "pyc",
+    "pyo",
+    "pyw",
+    "pyz",
+    "pyzw",
+    "pl",
+    "rb",
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "csh",
+    "ksh",
+    "command",
+    "tool",
+    "terminal",
+    "scpt",
+    "scptd",
+    "applescript",
+    "workflow",
+    "action",
+    "bas",
+    "xll",
+    "wll",
+    // Shortcuts, settings and what opens something else.
+    "lnk",
+    "url",
+    "website",
+    "webloc",
+    "inetloc",
+    "fileloc",
+    "desktop",
+    "scf",
+    "library-ms",
+    "search-ms",
+    "searchconnector-ms",
+    "settingcontent-ms",
+    "appcontent-ms",
+    "theme",
+    "themepack",
+    "deskthemepack",
+    "reg",
+    "inf",
+    "ins",
+    "isp",
+    "its",
+    "msc",
+    "osd",
+    "grp",
+    "job",
+    "rdp",
+    "wsb",
+    "webpnp",
+    "printerexport",
+    "diagcab",
+    "diagpkg",
+    "mobileconfig",
+    "udl",
+    "chm",
+    "hlp",
+    "ade",
+    "adp",
+    "mde",
+    "accde",
+    "mad",
+    "maf",
+    "mag",
+    "mam",
+    "maq",
+    "mar",
+    "mas",
+    "mau",
+    "mav",
+    "maw",
+    "mda",
+    "mdt",
+    "mdw",
+    "mdz",
+    "mcf",
+    // Disk images: what is inside loses the mark that it came from elsewhere.
+    "iso",
+    "img",
+    "vhd",
+    "vhdx",
 ];
 
+const BLOCKED: &str = "Programs and scripts can't be opened from the cloud. Download the file to run it.";
+
+fn blocked(name: &str) -> bool {
+    // The system ignores dots and spaces at the end when it picks what runs a file.
+    BLOCKED_EXTS.contains(&tma_core::names::extension_of(name.trim_end_matches(['.', ' '])).as_str())
+}
+
 pub fn open(paths: Paths, client: Client, file: FileItem, notifier: Notifier) {
-    let ext = tma_core::names::extension_of(&file.name);
-    if BLOCKED_EXTS.contains(&ext.as_str()) {
+    if blocked(&file.name) {
         notifier.opened(&file.id);
-        notifier.error("Programs and scripts can't be opened from the cloud. Download the file to run it.");
+        notifier.error(BLOCKED);
         return;
     }
     tma_client::rt::spawn(async move {
@@ -35,13 +193,22 @@ pub fn open(paths: Paths, client: Client, file: FileItem, notifier: Notifier) {
                 return;
             }
         };
-        let Some(path) = paths.local_path(&info.location_path, &info.name, EDIT_WINDOW) else {
-            notifier.opened(&file.id);
-            notifier.error(format!(
-                "Cannot open {} in a desktop app because Cloud Drive is not connected. See Settings → Desktop app.",
-                file.name
-            ));
-            return;
+        let path = match paths.local_path(&info.location_path, &info.name, EDIT_WINDOW) {
+            Ok(path) => path,
+            Err(why) => {
+                notifier.opened(&file.id);
+                notifier.error(match why {
+                    NoPath::NotConnected => format!(
+                        "Cannot open {} in a desktop app because Cloud Drive is not connected. See Settings → Desktop app.",
+                        file.name
+                    ),
+                    NoPath::Name => format!(
+                        "Cannot open {} in a desktop app: its name or its folder's can't be used on this computer.",
+                        file.name
+                    ),
+                });
+                return;
+            }
         };
         // Opening by path can block while Windows downloads the file; keep it off the async workers.
         let _ = std::thread::Builder::new().name("open-in-app".into()).spawn(move || {
@@ -55,6 +222,12 @@ pub fn open(paths: Paths, client: Client, file: FileItem, notifier: Notifier) {
                 ));
                 return;
             };
+            // Its name when the click came may not be the one it has by now.
+            if path.file_name().is_none_or(|n| blocked(&n.to_string_lossy())) {
+                notifier.opened(&file.id);
+                notifier.error(BLOCKED);
+                return;
+            }
             let opened = launch(&path, &file.name, &notifier);
             // Its name in the drive, which the program shows: the old one until a rename catches up.
             #[cfg(windows)]
@@ -131,4 +304,19 @@ fn launch(path: &std::path::Path, name: &str, notifier: &Notifier) -> bool {
     }
     notifier.error(format!("No app opens {name}"));
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_runs_on_opening_is_blocked() {
+        for name in ["setup.EXE", "invoice.pdf.lnk", "run.bat.", "run.bat ", "office.rdp", "disk.iso", "a.command"] {
+            assert!(blocked(name), "{name}");
+        }
+        for name in ["report.docx", "exe", ".sh", "notes.exe.txt", "sales.mdb", "photo.jpg"] {
+            assert!(!blocked(name), "{name}");
+        }
+    }
 }

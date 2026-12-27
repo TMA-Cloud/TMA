@@ -86,6 +86,11 @@ impl Host for DesktopHost {
     }
 
     fn open_url(&self, url: &str) {
+        // Some links come from the server; only a web page may open from one, never a file or program.
+        if !url.starts_with("https://") && !url.starts_with("http://") {
+            log::warn!("Not a web address: {url}");
+            return;
+        }
         if let Err(err) = open::that_detached(url) {
             log::warn!("Cannot open {url}: {err}");
         }
