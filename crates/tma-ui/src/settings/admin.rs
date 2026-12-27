@@ -1,5 +1,5 @@
 //! Administration (first user only): figures first, then policies, people
-//! and devices, session and activity settings, networking, integrations, and
+//! and devices, session and activity settings, networking, and
 //! maintenance last in its own frame.
 
 use egui::RichText;
@@ -18,7 +18,7 @@ pub fn load(main: &mut Main, tasks: &Tasks) {
     fetch(tasks, main, |c| async move { c.known_proxies().await }, |s, v| s.proxies = Some(v));
     fetch(tasks, main, |c| async move { c.activity_settings().await }, |s, v| s.activity = Some(v));
     fetch(tasks, main, |c| async move { c.cloud_drive_config().await }, |s, v| s.cloud_drive = Some(v));
-    super::integrations::load(main, tasks);
+    super::share_address::load(main, tasks);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -154,12 +154,7 @@ fn stats(main: &Main, ui: &mut egui::Ui) {
 }
 
 pub fn show(main: &mut Main, ui: &mut egui::Ui, tasks: &Tasks, desktop: bool) {
-    widgets::heading(
-        ui,
-        ph::GEAR_SIX,
-        "Administration",
-        "Users, policies, integrations and maintenance for this server",
-    );
+    widgets::heading(ui, ph::GEAR_SIX, "Administration", "Users, policies, network and maintenance for this server");
     ui.add_space(8.0);
     stats(main, ui);
     let s = main.settings.signup.clone().unwrap_or_default();
@@ -225,9 +220,7 @@ pub fn show(main: &mut Main, ui: &mut egui::Ui, tasks: &Tasks, desktop: bool) {
     });
     section(ui, "Network", "", |ui| {
         super::admin_activity::proxies_card(main, ui, tasks);
-    });
-    section(ui, "Integrations", "", |ui| {
-        super::integrations::show(main, ui, tasks);
+        super::share_address::show(main, ui, tasks);
     });
     parts::danger_group(
         ui,

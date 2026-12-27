@@ -1,4 +1,4 @@
-//! Integrations (first user only): the share link address, as a collapsible card.
+//! The share link address (first user only), as a collapsible card.
 
 use super::parts::{self, FormAction, Tone};
 use super::{fetch, save};
@@ -12,10 +12,6 @@ pub fn load(main: &mut Main, tasks: &Tasks) {
 }
 
 pub fn show(main: &mut Main, ui: &mut egui::Ui, tasks: &Tasks) {
-    share_url(main, ui, tasks);
-}
-
-fn share_url(main: &mut Main, ui: &mut egui::Ui, tasks: &Tasks) {
     let saved = main.settings.share_url.clone();
     let url = saved.as_ref().and_then(|s| s.url.clone()).filter(|u| !u.is_empty());
     let status = saved.as_ref().map(|_| match &url {
