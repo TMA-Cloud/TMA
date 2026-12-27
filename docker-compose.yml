@@ -149,6 +149,15 @@ services:
     networks:
       - tma-cloud-network
 
+  # Word documents in the browser. The app passes /office/ on to it, so it needs no
+  # port, setting or volume: https://github.com/TMA-Cloud/tma-office
+  tma-office:
+    image: ghcr.io/tma-cloud/tma-office:latest
+    container_name: tma-cloud-office
+    restart: unless-stopped
+    networks:
+      - tma-cloud-network
+
 # The master key for every stored file, mounted at /run/secrets/file_encryption_key
 # so it never appears in the environment or `docker inspect`. The app runs as uid
 # 1001, so the file must be readable by it (setup.sh sets the permissions).
