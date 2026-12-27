@@ -35,18 +35,13 @@ pub async fn single(
     let file =
         crud::get(&state.pool, &id, &auth.owner_id).await?.ok_or_else(|| ApiError::not_found("File not found"))?;
     if file.is_folder() {
-        let entries = archive::owner_entries(
-            state.pool.clone(),
-            vec![id.clone()],
-            auth.owner_id.clone(),
-            state.config.held_cursor_limit,
-        );
+        let entries = archive::owner_entries(state.pool.clone(), vec![id.clone()], auth.owner_id.clone());
         let (access, owner, reader) = (state.access.clone(), auth.owner_id.clone(), auth.user_id.clone());
         state.audit.log(
             &ctx,
             Event::new("folder.download").resource("folder", Some(&id)).meta(json!({ "folderName": file.name })),
         );
-        return zip::response(&state, &file.name, entries, move |entry| {
+        return zip::response(&state, &file.name, &[], entries, move |entry| {
             access.record_one(&entry.id, &owner, Some(&reader))
         });
     }
@@ -148,8 +143,8 @@ async fn stream_selection(
             "fileCount": ids.len(), "fileIds": ids, "fileNames": files.iter().map(|f| f.name.clone()).collect::<Vec<_>>(),
         })),
     );
-    let entries =
-        archive::owner_entries(state.pool.clone(), roots, auth.owner_id.clone(), state.config.held_cursor_limit);
+    let entries = archive::owner_entries(state.pool.clone(), roots, auth.owner_id.clone());
     let (access, owner, reader) = (state.access.clone(), auth.owner_id.clone(), auth.user_id.clone());
-    zip::response(state, &name, entries, move |entry| access.record_one(&entry.id, &owner, Some(&reader)))
+    let folders: Vec<&str> = files.iter().filter(|f| f.is_folder()).map(|f| f.name.as_str()).collect();
+    zip::response(state, &name, &folders, entries, move |entry| access.record_one(&entry.id, &owner, Some(&reader)))
 }

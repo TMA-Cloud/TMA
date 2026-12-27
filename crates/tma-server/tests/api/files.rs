@@ -107,6 +107,48 @@ async fn folders_download_as_a_zip() {
     let _ = std::fs::remove_file(&dest);
 }
 
+/// Someone who starts large downloads and stops reading does not keep others from theirs.
+#[tokio::test(flavor = "multi_thread")]
+async fn stalled_zips_hold_up_nobody() {
+    let Some((server, admin)) = Server::with_storage("stalled_zips").await else { return };
+    let me = admin.profile().await.unwrap().id;
+    let large = admin.create_folder("Large", None).await.unwrap().id;
+    let small = admin.create_folder("Small", None).await.unwrap().id;
+    put(&admin, "note.txt", "a note", Some(&small)).await;
+    let filler = "x".repeat(150);
+    server
+        .sql(&format!(
+            "INSERT INTO files(id, name, type, parent_id, user_id)
+               SELECT 'filler' || n, LPAD(n::text, 6, '0') || '{filler}', 'folder', '{large}', '{me}' FROM generate_series(1, 45000) n"
+        ))
+        .await;
+    let start = |id: &str| server.web(Some(&admin), Method::GET, &format!("/api/files/{id}/download")).send();
+    let limit = std::time::Duration::from_secs(10);
+    let mut stalled = Vec::new();
+    for _ in 0..12 {
+        let mut response = start(&large).await.unwrap();
+        tokio::time::timeout(limit, response.chunk()).await.expect("it starts").unwrap().unwrap();
+        stalled.push(response);
+    }
+    let zip = tokio::time::timeout(limit, async { start(&small).await.unwrap().bytes().await.unwrap() }).await;
+    assert!(zip.expect("the small folder downloads").windows(8).any(|w| w == b"note.txt"));
+
+    // Read on, a large one is whole: every entry once, whatever its folder is called by then.
+    admin.rename(&large, "Another name").await.unwrap();
+    let mut rest = Vec::new();
+    let mut response = stalled.pop().unwrap();
+    while let Some(chunk) = response.chunk().await.unwrap() {
+        rest.extend_from_slice(&chunk);
+    }
+    let entries: Vec<usize> =
+        rest.windows(4).enumerate().filter(|(_, w)| *w == [b'P', b'K', 1, 2]).map(|(at, _)| at).collect();
+    assert_eq!(entries.len(), 45_001);
+    // After 46 bytes of header: the name, which here begins with a number of its own.
+    let named = |at: usize| rest[at + 46..].split(|b| *b == b'/').nth(1).map(|name| &name[..6]);
+    let numbers: std::collections::HashSet<_> = entries.into_iter().filter_map(named).collect();
+    assert!(numbers.contains(&b"000001"[..]) && numbers.contains(&b"045000"[..]) && numbers.len() >= 45_000);
+}
+
 /// A folder's whole tree goes to the trash and comes back; emptying deletes the stored bytes too.
 #[tokio::test(flavor = "multi_thread")]
 async fn trash_takes_trees_and_frees_space() {
@@ -231,4 +273,85 @@ async fn bad_names_and_impossible_moves_are_refused() {
         let body = json!({ "ids": many, "starred": true });
         assert_eq!(server.call(Some(&admin), "POST", &format!("/api/files/{path}"), body).await.0, 422, "{path}");
     }
+}
+
+/// What the end of an archive says it holds.
+fn entries(archive: &[u8]) -> usize {
+    let end = &archive[archive.len() - 22..];
+    usize::from(u16::from_le_bytes([end[10], end[11]]))
+}
+
+/// Files of one name from two folders, and two names Windows cannot tell apart, all extract.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_zip_holds_no_name_twice() {
+    let Some((_server, admin)) = Server::with_storage("zip_names").await else { return };
+    let mut ids = Vec::new();
+    for (folder, name) in [("One", "photo.txt"), ("Two", "photo.txt"), ("Three", "a?b.txt"), ("Four", "A_B.txt")] {
+        let folder = admin.create_folder(folder, None).await.unwrap().id;
+        ids.push(put(&admin, name, name, Some(&folder)).await.id);
+    }
+    // Two folders of one name become one, with everything from both.
+    for parent in ["Five", "Six"] {
+        let parent = admin.create_folder(parent, None).await.unwrap().id;
+        let same = admin.create_folder("Same", Some(&parent)).await.unwrap().id;
+        put(&admin, "v1.2", parent.as_str(), Some(&same)).await;
+        ids.push(same);
+    }
+    let dest = std::env::temp_dir().join(format!("tma-it-{}.zip", ids[0]));
+    admin.download_bulk_to(&ids, &dest, Progress::new(0)).await.unwrap();
+    let archive = std::fs::read(&dest).unwrap();
+    let _ = std::fs::remove_file(&dest);
+    // Each name stands before its entry and in the list at the end.
+    let count = |name: &str| archive.windows(name.len()).filter(|w| *w == name.as_bytes()).count();
+    for name in ["photo.txt", "photo (1).txt", "Same/v1.2", "Same/v1 (1).2"] {
+        assert_eq!(count(name), 2, "{name}");
+    }
+    assert_eq!(count("a_b.txt") + count("A_B.txt"), 2);
+    assert_eq!(count("a_b (1).txt") + count("A_B (1).txt"), 2);
+    assert_eq!(entries(&archive), 7);
+}
+
+/// A repeated file's number leads neither into a folder picked with it nor past what a disk can hold.
+#[tokio::test(flavor = "multi_thread")]
+async fn numbered_names_in_a_zip_can_be_extracted() {
+    let Some((_server, admin)) = Server::with_storage("zip_numbers").await else { return };
+    let long = format!("{}.txt", "x".repeat(251));
+    let folder = admin.create_folder("memo (1)", None).await.unwrap().id;
+    put(&admin, "leaf", "leaf", Some(&folder)).await;
+    let mut ids = vec![folder];
+    for parent in ["One", "Two"] {
+        let parent = admin.create_folder(parent, None).await.unwrap().id;
+        ids.push(put(&admin, "memo", "memo", Some(&parent)).await.id);
+        ids.push(put(&admin, &long, "long", Some(&parent)).await.id);
+    }
+    let dest = std::env::temp_dir().join(format!("tma-it-{}.zip", ids[0]));
+    admin.download_bulk_to(&ids, &dest, Progress::new(0)).await.unwrap();
+    let archive = std::fs::read(&dest).unwrap();
+    let _ = std::fs::remove_file(&dest);
+    let count = |name: &str| archive.windows(name.len()).filter(|w| *w == name.as_bytes()).count();
+    assert_eq!((count("memo (1)/"), count("memo (1)/leaf"), count("memo (2)")), (4, 2, 2));
+    assert_eq!((count(&long), count(&format!("{} (1).txt", "x".repeat(247)))), (2, 2));
+    assert_eq!(count(&"x".repeat(252)), 0);
+}
+
+/// A folder picked together with one inside it: its items are there twice, also where one read ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_zip_of_nested_picks_is_complete() {
+    let Some((server, admin)) = Server::with_storage("zip_pages").await else { return };
+    let outer = admin.create_folder("Outer", None).await.unwrap().id;
+    let inner = admin.create_folder("Inner", Some(&outer)).await.unwrap().id;
+    let me = admin.profile().await.unwrap().id;
+    // The first id is there once, so the last of 20,000 read together is half of a pair.
+    server
+        .sql(&format!(
+            "INSERT INTO files(id, name, type, parent_id, user_id)
+             SELECT LPAD(n::text, 16, '0'), 'f' || n, 'folder', CASE WHEN n = 1 THEN '{outer}' ELSE '{inner}' END, '{me}'
+               FROM generate_series(1, 10002) n"
+        ))
+        .await;
+    let dest = std::env::temp_dir().join(format!("tma-it-{outer}.zip"));
+    admin.download_bulk_to(&[outer, inner], &dest, Progress::new(0)).await.unwrap();
+    let archive = std::fs::read(&dest).unwrap();
+    let _ = std::fs::remove_file(&dest);
+    assert_eq!(entries(&archive), 1 + 2 * 10_001 + 3);
 }

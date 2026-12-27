@@ -148,14 +148,9 @@ pub async fn folder(
 }
 
 fn zip_folder(state: &AppState, token: &str, folder_id: &str, name: &str, owner: &str) -> Response {
-    let entries = archive::shared_entries(
-        state.pool.clone(),
-        token.to_string(),
-        folder_id.to_string(),
-        state.config.held_cursor_limit,
-    );
+    let entries = archive::shared_entries(state.pool.clone(), token.to_string(), folder_id.to_string());
     let (access, owner) = (state.access.clone(), owner.to_string());
-    match zip::response(state, name, entries, move |entry| access.record_one(&entry.id, &owner, None)) {
+    match zip::response(state, name, &[], entries, move |entry| access.record_one(&entry.id, &owner, None)) {
         Ok(response) => response,
         Err(err) => err.into_response(),
     }

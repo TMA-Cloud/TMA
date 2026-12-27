@@ -2,6 +2,7 @@
 //! bucket, sizes follow in data descriptors, ZIP64 records appear only when an
 //! archive outgrows the classic limits, and already-compressed kinds are stored.
 
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 
 use axum::http::{HeaderValue, header};
@@ -12,6 +13,7 @@ use flate2::write::DeflateEncoder;
 use futures::{Stream, StreamExt};
 use jiff::Timestamp;
 use jiff::tz::Offset;
+use tma_core::names::{numbered_name, portable_name};
 
 use crate::crypto::Decryptor;
 use crate::error::ApiError;
@@ -185,22 +187,75 @@ impl ZipWriter {
 /// An entry's name in the archive, with characters Windows cannot extract (":", "?")
 /// replaced. A path too long for the format's 16-bit length goes under its id instead.
 fn entry_name(path: &str, id: &str) -> String {
-    let parts: Vec<String> = path.split('/').map(tma_core::names::portable_name).collect();
+    let parts: Vec<String> = path.split('/').map(portable_name).collect();
     let name = parts.join("/");
-    // One less, for the "/" a folder's name ends with.
-    if name.len() < usize::from(u16::MAX) {
+    // A few less, for the "/" a folder's name ends with or the number in a repeated one.
+    if name.len() < usize::from(u16::MAX) - 16 {
         return name;
     }
     format!("{id}/{}", parts.last().map(String::as_str).unwrap_or_default())
 }
 
-/// Stream a ZIP of `entries`, calling `on_file` for each stored file added.
-pub fn response<S, F>(state: &AppState, archive_name: &str, entries: S, on_file: F) -> Result<Response, ApiError>
+/// The names given out, in lower case as Windows and macOS compare them. Items picked from
+/// several folders may share one, and extracting would keep only the last.
+struct Names {
+    given: HashSet<String>,
+    /// Those of them a folder is still to take.
+    awaited: HashSet<String>,
+    /// The number to try next, by the first name with a number of that length: names that are
+    /// cut to the same one go on where the last of them stopped.
+    next: HashMap<String, u32>,
+}
+
+impl Names {
+    /// Folders keep their names, as what is in them goes by those; files make way.
+    fn with_folders<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        let awaited: HashSet<_> = names.into_iter().map(|n| portable_name(n).to_lowercase()).collect();
+        Self { given: awaited.clone(), awaited, next: HashMap::new() }
+    }
+
+    /// Take a folder's name; false when the archive has it already.
+    fn folder(&mut self, name: &str) -> bool {
+        let key = name.to_lowercase();
+        self.awaited.remove(&key) || self.given.insert(key)
+    }
+
+    /// `name` for a file, numbered if it is taken.
+    fn file(&mut self, name: String) -> String {
+        if self.given.insert(name.to_lowercase()) {
+            return name;
+        }
+        let (folder, leaf) = name.rfind('/').map_or(("", name.as_str()), |at| name.split_at(at + 1));
+        let numbered = |n| format!("{folder}{}", numbered_name(leaf, n, true));
+        for first in (0..9).map(|digits| 10u32.pow(digits)) {
+            let next = self.next.entry(numbered(first).to_lowercase()).or_insert(first);
+            while *next < first * 10 {
+                let free = numbered(*next);
+                *next += 1;
+                if self.given.insert(free.to_lowercase()) {
+                    return free;
+                }
+            }
+        }
+        name
+    }
+}
+
+/// Stream a ZIP of `entries`, calling `on_file` for each stored file added. `folders` are the
+/// names of those picked together with files.
+pub fn response<S, F>(
+    state: &AppState,
+    archive_name: &str,
+    folders: &[&str],
+    entries: S,
+    on_file: F,
+) -> Result<Response, ApiError>
 where
     S: Stream<Item = anyhow::Result<ArchiveEntry>> + Send + 'static,
     F: Fn(&ArchiveEntry) + Send + 'static,
 {
     let state = state.clone();
+    let mut names = Names::with_folders(folders.iter().copied());
     let body = async_stream::try_stream! {
         let mut zip = ZipWriter::default();
         let mut entries = Box::pin(entries);
@@ -209,12 +264,16 @@ where
             let name = entry_name(&entry.archive_path, &entry.id);
             let modified = entry.modified;
             if entry.item_type == "folder" {
+                if !names.folder(&name) {
+                    continue;
+                }
                 yield zip.begin(&format!("{name}/"), 0, modified);
                 yield zip.end(0, 0, 0);
                 continue;
             }
             let Some(key) = entry.path.clone().filter(|k| super::download::is_valid_key(k)) else { continue };
             on_file(&entry);
+            let name = names.file(name);
             let kind = tma_core::file_kind(&entry.archive_path, entry.mime_type.as_deref());
             let deflate = !kind.is_precompressed();
             let ikm = state.keyring.resolve_ikm(entry.dek_wrapped.as_deref(), entry.dek_kek_version)?;
@@ -288,6 +347,16 @@ mod tests {
         assert_eq!(entry_name("a/b?.txt", "id"), "a/b_.txt");
         let deep = format!("{}/leaf.txt", vec!["\u{1F600}".repeat(255); 100].join("/"));
         assert_eq!(entry_name(&deep, "id"), "id/leaf.txt");
+    }
+
+    /// Long names are cut to the same start, so thousands of them want the same numbers.
+    #[test]
+    fn many_repeated_long_names_are_numbered_quickly() {
+        let mut names = Names::with_folders([]);
+        let started = std::time::Instant::now();
+        let all = (0..2).flat_map(|_| 0..10_000).map(|i| names.file(format!("{}{i:04}.txt", "x".repeat(247))));
+        assert_eq!(all.collect::<std::collections::HashSet<_>>().len(), 20_000);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
     }
 
     #[test]

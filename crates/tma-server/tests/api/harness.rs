@@ -143,7 +143,6 @@ async fn serve(services: Services, keys: String, running: Running, reject_unauth
         worker_concurrency: 4,
         web_dist_dir: None,
         onlyoffice_reject_unauthorized: reject_unauthorized,
-        held_cursor_limit: 3,
     };
     let state = build_state_with_keyring(config, Keyring::from_text(&keys, true).unwrap(), Role::Both).await.unwrap();
     // As `serve` does: opens are written behind by this flusher, and events arrive through Redis.

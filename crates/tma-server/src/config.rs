@@ -25,7 +25,6 @@ pub struct Config {
     pub worker_concurrency: usize,
     pub web_dist_dir: Option<PathBuf>,
     pub onlyoffice_reject_unauthorized: bool,
-    pub held_cursor_limit: usize,
 }
 
 /// Read `NAME`, or the file `NAME_FILE` points at (Docker and Kubernetes secrets).
@@ -135,11 +134,6 @@ impl Config {
             onlyoffice_reject_unauthorized: std::env::var("ONLYOFFICE_REJECT_UNAUTHORIZED")
                 .map(|v| v != "false")
                 .unwrap_or(true),
-            held_cursor_limit: std::env::var("DB_HELD_CURSOR_LIMIT")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .filter(|n| *n > 0)
-                .unwrap_or(3),
         })
     }
 

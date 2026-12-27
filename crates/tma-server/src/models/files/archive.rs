@@ -1,14 +1,11 @@
-//! The entries of a ZIP download, streamed from one recursive query with their
-//! final archive paths. Small trees are read eagerly so the connection returns
-//! to the pool at once; larger ones hold a connection, capped process-wide.
+//! The entries of a ZIP download with their final archive paths, read a page at
+//! a time. No connection is held between pages: a visitor who stops reading
+//! would otherwise keep it, and everyone else's downloads waiting.
 
-use std::sync::{Arc, OnceLock};
-
-use futures::{Stream, StreamExt};
+use futures::Stream;
 use sqlx::PgPool;
-use tokio::sync::Semaphore;
 
-const PREFETCH_ROWS: usize = 20_000;
+const PAGE: usize = 20_000;
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct ArchiveEntry {
@@ -22,11 +19,8 @@ pub struct ArchiveEntry {
     pub modified: jiff::Timestamp,
     pub dek_wrapped: Option<Vec<u8>>,
     pub dek_kek_version: Option<i32>,
-}
-
-fn held_slots(limit: usize) -> Arc<Semaphore> {
-    static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    SLOTS.get_or_init(|| Arc::new(Semaphore::new(limit.max(1)))).clone()
+    /// Which of the items asked for it was found under.
+    root: String,
 }
 
 const OWNER_TREE: &str = "WITH RECURSIVE tree(id, type, path, mime_type, modified, dek_wrapped, dek_kek_version, archive_path, visited) AS (
@@ -36,58 +30,46 @@ const OWNER_TREE: &str = "WITH RECURSIVE tree(id, type, path, mime_type, modifie
     SELECT f.id, f.type, f.path, f.mime_type, f.modified, f.dek_wrapped, f.dek_kek_version, tree.archive_path || '/' || f.name, tree.visited || f.id
       FROM files f JOIN tree ON f.parent_id = tree.id
      WHERE f.user_id = $2 AND f.deleted_at IS NULL AND NOT f.id = ANY(tree.visited)
-  ) SELECT id, type, path, archive_path, mime_type, modified, dek_wrapped, dek_kek_version FROM tree ORDER BY archive_path, id";
+  ) SELECT id, type, path, archive_path, mime_type, modified, dek_wrapped, dek_kek_version, visited[1] AS root FROM tree
+   WHERE (id, visited[1]) > ($3, $5) ORDER BY id, visited[1] LIMIT $4";
 
 const SHARED_TREE: &str = "WITH RECURSIVE tree(id, type, path, mime_type, modified, dek_wrapped, dek_kek_version, archive_path, visited) AS (
     SELECT f.id, f.type, f.path, f.mime_type, f.modified, f.dek_wrapped, f.dek_kek_version, f.name::text, ARRAY[f.id]
-      FROM files f JOIN share_link_files slf ON slf.file_id = f.id AND slf.share_id = $1
-     WHERE f.id = ANY($2::text[]) AND f.deleted_at IS NULL
+      FROM files f JOIN share_link_files slf ON slf.file_id = f.id AND slf.share_id = $2
+     WHERE f.id = ANY($1::text[]) AND f.deleted_at IS NULL
     UNION ALL
     SELECT f.id, f.type, f.path, f.mime_type, f.modified, f.dek_wrapped, f.dek_kek_version, tree.archive_path || '/' || f.name, tree.visited || f.id
-      FROM files f JOIN share_link_files slf ON slf.file_id = f.id AND slf.share_id = $1
+      FROM files f JOIN share_link_files slf ON slf.file_id = f.id AND slf.share_id = $2
       JOIN tree ON f.parent_id = tree.id
      WHERE f.deleted_at IS NULL AND NOT f.id = ANY(tree.visited)
-  ) SELECT id, type, path, archive_path, mime_type, modified, dek_wrapped, dek_kek_version FROM tree ORDER BY archive_path, id";
+  ) SELECT id, type, path, archive_path, mime_type, modified, dek_wrapped, dek_kek_version, visited[1] AS root FROM tree
+   WHERE (id, visited[1]) > ($3, $5) ORDER BY id, visited[1] LIMIT $4";
 
-fn stream_query(
+fn pages(
     pool: PgPool,
     sql: &'static str,
-    first: Vec<String>,
-    second: Vec<String>,
-    shared: bool,
-    held_limit: usize,
+    roots: Vec<String>,
+    scope: String,
 ) -> impl Stream<Item = anyhow::Result<ArchiveEntry>> + Send {
     async_stream::try_stream! {
-        let slots = held_slots(held_limit);
-        let permit = slots.acquire_owned().await?;
-        let mut head = Vec::new();
-        let mut exhausted = false;
-        {
-            let query = if shared {
-                sqlx::query_as::<_, ArchiveEntry>(sql).bind(first.first().cloned().unwrap_or_default()).bind(second.clone())
-            } else {
-                sqlx::query_as::<_, ArchiveEntry>(sql).bind(first.clone()).bind(second.first().cloned().unwrap_or_default())
-            };
-            let mut rows = query.fetch(&pool);
-            while head.len() < PREFETCH_ROWS {
-                match rows.next().await {
-                    Some(row) => head.push(row?),
-                    None => { exhausted = true; break; }
-                }
+        // By id, which never changes: a folder renamed meanwhile would shift paths past each other.
+        // And by root, as an item is there once for each folder around it that was asked for.
+        let mut after = Some((String::new(), String::new()));
+        while let Some((last, root)) = after.take() {
+            let mut page = sqlx::query_as::<_, ArchiveEntry>(sql)
+                .bind(&roots)
+                .bind(&scope)
+                .bind(last)
+                .bind(PAGE as i64)
+                .bind(root)
+                .fetch_all(&pool)
+                .await?;
+            if page.len() == PAGE {
+                after = page.last().map(|e| (e.id.clone(), e.root.clone()));
             }
-            if exhausted {
-                drop(rows);
-                drop(permit);
-                for entry in head.drain(..) {
-                    yield entry;
-                }
-            } else {
-                for entry in head.drain(..) {
-                    yield entry;
-                }
-                while let Some(row) = rows.next().await {
-                    yield row?;
-                }
+            page.sort_by(|a, b| a.archive_path.cmp(&b.archive_path));
+            for entry in page {
+                yield entry;
             }
         }
     }
@@ -98,9 +80,8 @@ pub fn owner_entries(
     pool: PgPool,
     roots: Vec<String>,
     owner: String,
-    held_limit: usize,
 ) -> impl Stream<Item = anyhow::Result<ArchiveEntry>> + Send {
-    stream_query(pool, OWNER_TREE, roots, vec![owner], false, held_limit)
+    pages(pool, OWNER_TREE, roots, owner)
 }
 
 /// Entries of a subtree inside a share, limited to the share's members.
@@ -108,7 +89,6 @@ pub fn shared_entries(
     pool: PgPool,
     token: String,
     root: String,
-    held_limit: usize,
 ) -> impl Stream<Item = anyhow::Result<ArchiveEntry>> + Send {
-    stream_query(pool, SHARED_TREE, vec![token], vec![root], true, held_limit)
+    pages(pool, SHARED_TREE, vec![root], token)
 }
