@@ -23,7 +23,8 @@ use crate::state::AppState;
 #[derive(Debug, Clone)]
 pub struct AuthUser {
     pub user_id: String,
-    pub session_id: Option<String>,
+    pub session_id: String,
+    pub token_version: i32,
     /// The account whose files and quota this identity acts on.
     pub owner_id: String,
     pub permissions: Vec<String>,
@@ -69,19 +70,22 @@ pub async fn session_cookie(state: &AppState, token: &str) -> String {
     jwt::cookie("token", token, idle_secs(state).await, state.config.secure_cookies())
 }
 
-/// Create a session row and the token bound to it.
-pub async fn start_session(
-    state: &AppState,
-    user_id: &str,
-    ctx: &ReqCtx,
-    version: Option<i32>,
-) -> anyhow::Result<String> {
-    let version = match version {
-        Some(v) => v,
-        None => users::token_version(state, user_id).await?.unwrap_or(1),
-    };
+/// Create a session row and the token bound to it. `version` is the one read with the
+/// password that was checked: if it changed since, this session is over before it began.
+pub async fn start_session(state: &AppState, user_id: &str, ctx: &ReqCtx, version: i32) -> anyhow::Result<String> {
     let sid = sessions::create(&state.pool, user_id, version, ctx.user_agent.as_deref(), ctx.ip.as_deref()).await?;
-    jwt::issue(&state.config.jwt_secret, user_id, version, Some(&sid), idle_secs(state).await)
+    jwt::issue(&state.config.jwt_secret, user_id, version, &sid, idle_secs(state).await)
+}
+
+/// Whether the session behind an open connection could still make a request.
+pub async fn still_signed_in(state: &AppState, auth: &AuthUser) -> bool {
+    let (version, account) =
+        tokio::join!(users::token_version(state, &auth.user_id), users::account(state, &auth.user_id));
+    if !matches!(version, Ok(Some(v)) if v == auth.token_version) || !matches!(account, Ok(Some(_))) {
+        return false;
+    }
+    let idle = idle_secs(state).await;
+    sessions::is_valid(state, &auth.session_id, &auth.user_id, auth.token_version, idle).await.unwrap_or(false)
 }
 
 fn reject(message: &str) -> Response {
@@ -95,6 +99,8 @@ pub async fn require_auth(State(state): State<AppState>, mut req: Request, next:
         tracing::warn!("Invalid token provided");
         return reject("Invalid token");
     };
+    // One that names no session could never be signed out.
+    let Some(sid) = claims.sid.clone() else { return reject("Session expired. Please login again.") };
     let (version, account) = tokio::join!(users::token_version(&state, &claims.id), users::account(&state, &claims.id));
     let Ok(Some(current_version)) = version else {
         tracing::warn!(user_id = %claims.id, "Token validation failed: user not found");
@@ -105,29 +111,28 @@ pub async fn require_auth(State(state): State<AppState>, mut req: Request, next:
         return reject("Session expired. Please login again.");
     }
     let ip = req.extensions().get::<ReqCtx>().and_then(|c| c.ip.clone());
-    if let Some(sid) = &claims.sid {
-        // Revoking the session the token belongs to is allowed; later requests then fail.
-        let revoking_own = req.method() == Method::DELETE
-            && req.uri().path().trim_end_matches('/').ends_with(&format!("/sessions/{sid}"));
-        if !revoking_own {
-            let idle = idle_secs(&state).await;
-            match sessions::is_valid(&state, sid, &claims.id, token_version, idle).await {
-                Ok(true) => {}
-                Ok(false) => return reject("Session has been revoked. Please login again."),
-                Err(err) => return ApiError::internal(err).into_response(),
-            }
-            let (pool, sid, ip) = (state.pool.clone(), sid.clone(), ip.clone());
-            tokio::spawn(async move {
-                if let Err(err) = sessions::touch(&pool, &sid, ip.as_deref()).await {
-                    tracing::debug!(error = %err, "Failed to update session activity");
-                }
-            });
+    // Revoking the session the token belongs to is allowed; later requests then fail.
+    let revoking_own =
+        req.method() == Method::DELETE && req.uri().path().trim_end_matches('/').ends_with(&format!("/sessions/{sid}"));
+    if !revoking_own {
+        let idle = idle_secs(&state).await;
+        match sessions::is_valid(&state, &sid, &claims.id, token_version, idle).await {
+            Ok(true) => {}
+            Ok(false) => return reject("Session has been revoked. Please login again."),
+            Err(err) => return ApiError::internal(err).into_response(),
         }
+        let (pool, sid) = (state.pool.clone(), sid.clone());
+        tokio::spawn(async move {
+            if let Err(err) = sessions::touch(&pool, &sid, ip.as_deref()).await {
+                tracing::debug!(error = %err, "Failed to update session activity");
+            }
+        });
     }
     let Ok(Some(account)) = account else { return reject("Invalid token") };
     let auth = AuthUser {
         user_id: claims.id.clone(),
-        session_id: claims.sid.clone(),
+        session_id: sid,
+        token_version,
         owner_id: account.owner_id,
         permissions: account.permissions,
         is_sub_user: account.is_sub_user,
@@ -152,12 +157,13 @@ async fn renew_if_needed(state: &AppState, claims: &jwt::Claims, response: &mut 
         return;
     }
     // A handler that already set or cleared the token (logout) has the last word.
+    let Some(sid) = claims.sid.as_deref() else { return };
     let touched =
         response.headers().get_all(SET_COOKIE).iter().any(|v| v.to_str().is_ok_and(|s| s.starts_with("token=")));
     if touched {
         return;
     }
-    match jwt::issue(&state.config.jwt_secret, &claims.id, claims.v.unwrap_or(1), claims.sid.as_deref(), idle) {
+    match jwt::issue(&state.config.jwt_secret, &claims.id, claims.v.unwrap_or(1), sid, idle) {
         Ok(token) => {
             if let Ok(value) = HeaderValue::from_str(&session_cookie(state, &token).await) {
                 response.headers_mut().append(SET_COOKIE, value);

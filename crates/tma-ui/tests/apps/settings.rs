@@ -34,6 +34,27 @@ fn pages_depend_on_the_account_and_the_app() {
     }
 }
 
+/// New backup codes are a new way in, so they take a code and not only an open session.
+#[test]
+fn new_backup_codes_take_a_code() {
+    let server = Server::start();
+    (server.state().mfa, server.state().user.mfa_enabled) = (true, true);
+    let mut window = Window::signed_in(HostKind::Desktop, &server);
+    window.click("Settings");
+    window.click("Security");
+    window.click("Manage");
+    window.click("Regenerate backup codes");
+    window.see("Your current ones will stop working");
+    window.click("Regenerate");
+    window.frames(20);
+    assert!(!server.asked("POST /api/mfa/backup-codes/regenerate"), "nothing is sent without a code");
+    window.click("000000 or ABCD-EFGH");
+    window.type_text("123456");
+    window.click("Regenerate");
+    window.see("NEWC-ODES");
+    assert_eq!(server.sent("POST /api/mfa/backup-codes/regenerate")[0]["code"], "123456");
+}
+
 /// Turning browser sign-in off from a browser would lock that person out.
 #[test]
 fn desktop_only_is_switched_on_from_the_desktop_app() {

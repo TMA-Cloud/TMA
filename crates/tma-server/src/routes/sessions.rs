@@ -36,24 +36,21 @@ async fn list(
     Query(q): Query<ListQuery>,
 ) -> ApiResult<Json<SessionList>> {
     let user = users::by_id(&state, &auth.user_id).await?.ok_or_else(|| ApiError::not_found("User not found"))?;
-    if q.refresh_ip.as_deref() == Some("true")
-        && let Some(sid) = &auth.session_id
-    {
+    if q.refresh_ip.as_deref() == Some("true") {
         // The middleware's touch is fire-and-forget; an explicit refresh waits for this device's address.
-        sessions::touch(&state.pool, sid, ctx.ip.as_deref()).await?;
+        sessions::touch(&state.pool, &auth.session_id, ctx.ip.as_deref()).await?;
     }
     let mut list = sessions::active(&state.pool, &auth.user_id, user.token_version).await?;
     for s in &mut list {
-        s.is_current = auth.session_id.as_deref() == Some(s.id.as_str());
+        s.is_current = auth.session_id == s.id;
     }
     Ok(Json(SessionList { sessions: list }))
 }
 
 async fn heartbeat(State(state): State<AppState>, ctx: ReqCtx, auth: AuthUser) -> ApiResult<Json<serde_json::Value>> {
-    let sid = auth.session_id.as_deref().ok_or_else(|| ApiError::unauthorized("Active session not found"))?;
     let beat = sessions::Heartbeat {
         client_id: None,
-        session_id: Some(sid),
+        session_id: Some(&auth.session_id),
         app_version: "web",
         platform: Some("web"),
         user_agent: ctx.user_agent.as_deref(),
@@ -64,8 +61,7 @@ async fn heartbeat(State(state): State<AppState>, ctx: ReqCtx, auth: AuthUser) -
 }
 
 async fn offline(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Json<serde_json::Value>> {
-    let sid = auth.session_id.as_deref().ok_or_else(|| ApiError::unauthorized("Active session not found"))?;
-    sessions::delete_heartbeat(&state.pool, &auth.user_id, sid).await?;
+    sessions::delete_heartbeat(&state.pool, &auth.user_id, &auth.session_id).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -89,9 +85,8 @@ async fn revoke_others(
     auth: AuthUser,
 ) -> ApiResult<Json<RevokeOthersResponse>> {
     let user = users::by_id(&state, &auth.user_id).await?.ok_or_else(|| ApiError::not_found("User not found"))?;
-    let current = auth.session_id.as_deref().ok_or_else(|| ApiError::bad_request("Current session not found"))?;
-    let deleted = sessions::delete_others(&state, &auth.user_id, current, user.token_version).await?;
-    sessions::delete_other_heartbeats(&state.pool, &auth.user_id, current).await?;
+    let deleted = sessions::delete_others(&state, &auth.user_id, &auth.session_id, user.token_version).await?;
+    sessions::delete_other_heartbeats(&state.pool, &auth.user_id, &auth.session_id).await?;
     state.audit.log(
         &ctx,
         Event::new("auth.other_sessions_revoked")

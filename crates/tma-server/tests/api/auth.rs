@@ -132,12 +132,70 @@ async fn forged_and_anonymous_requests_are_refused() {
     {
         assert_eq!(server.call(None, "GET", path, Value::Null).await.0, 401, "{path}");
     }
-    for bad in ["not-a-token", "eyJhbGciOiJub25lIn0.eyJpZCI6IngifQ."] {
+    // Signed with the right secret, but bound to no session that could be ended.
+    let me = admin.profile().await.unwrap();
+    let claims = json!({ "id": me.id, "v": 1, "exp": jiff::Timestamp::now().as_second() + 600 });
+    let unbound = tma_server::auth::jwt::sign_value(&server.state.config.jwt_secret, &claims).unwrap();
+    for bad in ["not-a-token", "eyJhbGciOiJub25lIn0.eyJpZCI6IngifQ.", &unbound] {
         let answer = server.web(None, Method::GET, "/api/profile").bearer_auth(bad).send().await.unwrap();
         assert_eq!(answer.status().as_u16(), 401);
     }
     let bearer = server.web(None, Method::GET, "/api/profile").bearer_auth(admin.session_token().unwrap());
     assert_eq!(bearer.send().await.unwrap().status().as_u16(), 200);
+}
+
+/// Guesses sent at once, each under another spelling of the one address, still count together.
+#[tokio::test(flavor = "multi_thread")]
+async fn guesses_count_however_they_are_sent() {
+    let Some(server) = Server::start("guess_burst").await else { return };
+    server.sign_up("Ada", "ada@gmail.com").await;
+    let guesses = (0..40).map(|n| {
+        let client = server.client();
+        async move { client.login(&format!("a.d.a+{n}@gmail.com"), "wrong-password", None).await.unwrap_err().status }
+    });
+    let answers = futures::future::join_all(guesses).await;
+    assert_eq!(answers.iter().filter(|s| **s == 401).count(), 20, "{answers:?}");
+    assert_eq!(answers.iter().filter(|s| **s == 429).count(), 20);
+}
+
+/// Several people signing up on a new server at once: one is the first user, and it closes behind them.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_one_account_can_be_the_first() {
+    let Some(server) = Server::start("first_race").await else { return };
+    let tries = (0..4).map(|n| {
+        let client = server.client();
+        async move { client.signup(None, &format!("user{n}@example.test"), PASSWORD).await.is_ok() }
+    });
+    let done = futures::future::join_all(tries).await;
+    assert_eq!(done.iter().filter(|ok| **ok).count(), 1);
+    assert!(!server.client().public_signup_status().await.unwrap().signup_enabled);
+    let first = "SELECT COUNT(*) FROM users u JOIN app_settings s ON s.first_user_id = u.id";
+    assert_eq!(server.count(first).await, 1);
+}
+
+/// A signed-out tab or app hears nothing more, though its connection was open already.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_stream_ends_with_its_session() {
+    let Some(server) = Server::start("events_end").await else { return };
+    let admin = server.sign_up("Ada", ADMIN).await;
+    let other = server.sign_in(ADMIN).await;
+    let mut stream = server.web(Some(&other), Method::GET, "/api/files/events").send().await.unwrap();
+    let pause = || tokio::time::sleep(std::time::Duration::from_millis(1500));
+    pause().await;
+    admin.create_folder("While signed in", None).await.unwrap();
+    let mut seen = String::new();
+    let hears = async {
+        while !seen.contains("While signed in") {
+            seen.push_str(&String::from_utf8_lossy(&stream.chunk().await.unwrap().expect("still open")));
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), hears).await.expect("the open stream hears of it");
+    admin.revoke_other_sessions().await.unwrap();
+    pause().await;
+    admin.create_folder("After signing out", None).await.unwrap();
+    let rest = tokio::time::timeout(std::time::Duration::from_secs(10), stream.text()).await;
+    let rest = rest.expect("the stream ends").unwrap();
+    assert!(!rest.contains("After signing out"), "{rest}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

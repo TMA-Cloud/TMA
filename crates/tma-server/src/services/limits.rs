@@ -1,5 +1,5 @@
 //! Fixed-window rate limits kept in memory per process, as express-rate-limit
-//! did. Limiters that count only failures let a successful sign-in cost nothing.
+//! did. A successful sign-in gives back what it counted, so only failures add up.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,68 +14,48 @@ pub struct LimitSpec {
     pub window: Duration,
     pub max: u32,
     pub message: &'static str,
-    /// Count only responses with status >= 400.
-    pub failures_only: bool,
 }
 
 const MIN: Duration = Duration::from_secs(60);
 
-pub const AUTH: LimitSpec = LimitSpec {
-    window: Duration::from_secs(900),
-    max: 25,
-    message: "Too many requests, please try again later",
-    failures_only: false,
+pub const AUTH: LimitSpec =
+    LimitSpec { window: Duration::from_secs(900), max: 25, message: "Too many requests, please try again later" };
+/// Every new account costs a password hash and may name any address.
+pub const SIGNUPS_PER_IP: LimitSpec = LimitSpec {
+    window: Duration::from_secs(3600),
+    max: 30,
+    message: "Too many sign-ups from this network, please try again later",
 };
 pub const LOGIN_FAILURES_PER_IP: LimitSpec = LimitSpec {
     window: Duration::from_secs(900),
     max: 100,
     message: "Too many failed sign-in attempts from this network, please try again later",
-    failures_only: true,
 };
 pub const LOGIN_FAILURES_PER_ACCOUNT: LimitSpec = LimitSpec {
     window: Duration::from_secs(900),
     max: 20,
     message: "Too many failed sign-in attempts for this account, please try again later",
-    failures_only: true,
 };
-pub const MFA: LimitSpec = LimitSpec {
-    window: MIN,
-    max: 5,
-    message: "Too many MFA verification attempts, please try again in a minute",
-    failures_only: false,
-};
+pub const MFA: LimitSpec =
+    LimitSpec { window: MIN, max: 5, message: "Too many MFA verification attempts, please try again in a minute" };
 pub const BACKUP_CODES: LimitSpec = LimitSpec {
     window: Duration::from_secs(600),
     max: 3,
     message: "Too many backup code regeneration attempts, please try again later",
-    failures_only: false,
 };
 pub const STORAGE_CONFIG: LimitSpec = LimitSpec {
     window: Duration::from_secs(900),
     max: 20,
     message: "Too many storage connection attempts, please try again later",
-    failures_only: false,
 };
-pub const API: LimitSpec = LimitSpec {
-    window: Duration::from_secs(900),
-    max: 10_000,
-    message: "Too many requests, please try again later",
-    failures_only: false,
-};
+pub const API: LimitSpec =
+    LimitSpec { window: Duration::from_secs(900), max: 10_000, message: "Too many requests, please try again later" };
 /// A signed-in user's budget: a desktop app keeping a large drive in sync, or
 /// copying a folder of thousands of files into it, legitimately makes many requests.
-pub const API_USER: LimitSpec = LimitSpec {
-    window: Duration::from_secs(900),
-    max: 30_000,
-    message: "Too many requests, please try again later",
-    failures_only: false,
-};
-pub const UPLOAD: LimitSpec = LimitSpec {
-    window: Duration::from_secs(1800),
-    max: 20_000,
-    message: "Too many uploads, please try again later",
-    failures_only: false,
-};
+pub const API_USER: LimitSpec =
+    LimitSpec { window: Duration::from_secs(900), max: 30_000, message: "Too many requests, please try again later" };
+pub const UPLOAD: LimitSpec =
+    LimitSpec { window: Duration::from_secs(1800), max: 20_000, message: "Too many uploads, please try again later" };
 
 #[derive(Clone, Default)]
 pub struct RateLimits {
@@ -112,9 +92,9 @@ impl RateLimits {
         format!("{}:{}:{key}", spec.window.as_secs(), spec.max)
     }
 
-    /// Refuse when the key has used up its window; otherwise count this request
-    /// (unless the limiter counts failures only).
-    pub fn check(&self, spec: LimitSpec, key: &str) -> Result<(), Limited> {
+    /// Refuse when the key has used up its window; otherwise count this request.
+    /// Returns when that window began, which `refund` asks for.
+    pub fn check(&self, spec: LimitSpec, key: &str) -> Result<Instant, Limited> {
         let now = Instant::now();
         let mut entry = self.windows.entry(self.bucket(&spec, key)).or_insert((now, 0));
         if now.duration_since(entry.0) >= spec.window {
@@ -123,20 +103,17 @@ impl RateLimits {
         if entry.1 >= spec.max {
             return Err(Limited { spec, reset: spec.window.saturating_sub(now.duration_since(entry.0)) });
         }
-        if !spec.failures_only {
-            entry.1 += 1;
-        }
-        Ok(())
+        entry.1 += 1;
+        Ok(entry.0)
     }
 
-    /// Count a failed request against a failures-only limiter.
-    pub fn record_failure(&self, spec: LimitSpec, key: &str) {
-        let now = Instant::now();
-        let mut entry = self.windows.entry(self.bucket(&spec, key)).or_insert((now, 0));
-        if now.duration_since(entry.0) >= spec.window {
-            *entry = (now, 0);
+    /// Give back what `check` counted. Counting first keeps requests sent at once from
+    /// all passing before the first of them has failed. A window that is over counts nothing
+    /// any more, and the next one never counted this request.
+    pub fn refund(&self, spec: LimitSpec, key: &str, window: Instant) {
+        if let Some(mut entry) = self.windows.get_mut(&self.bucket(&spec, key)).filter(|entry| entry.0 == window) {
+            entry.1 = entry.1.saturating_sub(1);
         }
-        entry.1 += 1;
     }
 
     /// Hold an SSE slot for a user; `None` when they already have too many streams open.
@@ -179,17 +156,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn window_and_failures() {
+    fn window_and_refunds() {
         let limits = RateLimits::default();
-        let spec = LimitSpec { window: Duration::from_secs(60), max: 2, message: "x", failures_only: false };
+        let spec = LimitSpec { window: Duration::from_secs(60), max: 2, message: "x" };
         assert!(limits.check(spec, "k").is_ok());
+        let window = limits.check(spec, "k").ok().expect("one more");
+        assert!(limits.check(spec, "k").is_err());
+        limits.refund(spec, "k", window);
         assert!(limits.check(spec, "k").is_ok());
         assert!(limits.check(spec, "k").is_err());
-        let failures = LimitSpec { failures_only: true, ..spec };
-        assert!(limits.check(failures, "f").is_ok());
-        limits.record_failure(failures, "f");
-        limits.record_failure(failures, "f");
-        assert!(limits.check(failures, "f").is_err());
+        limits.refund(spec, "k", window - Duration::from_millis(1));
+        assert!(limits.check(spec, "k").is_err(), "counted in an earlier window");
         let slot = limits.acquire_sse("u", 1);
         assert!(slot.is_some());
         assert!(limits.acquire_sse("u", 1).is_none());

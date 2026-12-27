@@ -82,6 +82,14 @@ fn code_box(ui: &mut egui::Ui, code: &mut String, hint: &str) -> bool {
     r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
 }
 
+/// A field for either kind of code: the code once it is complete, and whether Enter was pressed.
+fn any_code_box(ui: &mut egui::Ui, state: &mut MfaDialog) -> (Option<String>, bool) {
+    let enter = code_box(ui, &mut state.code, "000000 or ABCD-EFGH");
+    state.code = forms::any_code_input(&state.code);
+    parts::hint(ui, "Enter the 6-digit code from your authenticator app or an 8-character backup code.");
+    (forms::any_code(&state.code), enter)
+}
+
 fn status_panel(ui: &mut egui::Ui, enabled: bool) {
     let t = widgets::tokens(ui);
     widgets::card(ui, |ui| {
@@ -140,17 +148,7 @@ pub fn show(ui: &mut egui::Ui, main: &mut Main, tasks: &Tasks, state: &mut MfaDi
         }
         Step::Verify => verify(ui, main, tasks, state, busy),
         Step::Disable => disable(ui, main, tasks, state, busy),
-        Step::ConfirmRegenerate => {
-            parts::note(ui, Tone::Warning, "Your current backup codes will stop working, and you'll get a new set.");
-            widgets::dialog_footer(ui, |ui| {
-                if widgets::primary_enabled(ui, !busy, if busy { "Regenerating…" } else { "Regenerate" }).clicked() {
-                    regenerate(main, tasks);
-                }
-                if widgets::secondary(ui, "Cancel").clicked() {
-                    state.step = Step::Status;
-                }
-            });
-        }
+        Step::ConfirmRegenerate => confirm_regenerate(ui, main, tasks, state, busy),
         Step::Codes { codes, then_prompt } => {
             ui.label(widgets::muted(
                 ui,
@@ -219,6 +217,7 @@ fn status_enabled(ui: &mut egui::Ui, main: &mut Main, state: &mut MfaDialog) {
     let t = widgets::tokens(ui);
     ui.horizontal(|ui| {
         if ui.add_enabled(wait.is_none(), widgets::Button::secondary(label)).clicked() {
+            state.code.clear();
             state.step = Step::ConfirmRegenerate;
         }
         let off = widgets::Button::secondary(
@@ -306,10 +305,7 @@ fn disable(ui: &mut egui::Ui, main: &mut Main, tasks: &Tasks, state: &mut MfaDia
         "Enter a verification code to turn off two-factor authentication. Your password alone will then be enough to sign in.",
     );
     ui.add_space(8.0);
-    let enter = code_box(ui, &mut state.code, "000000 or ABCD-EFGH");
-    state.code = forms::any_code_input(&state.code);
-    parts::hint(ui, "Enter the 6-digit code from your authenticator app or an 8-character backup code.");
-    let code = forms::any_code(&state.code);
+    let (code, enter) = any_code_box(ui, state);
     let ready = code.is_some() && !busy;
     widgets::dialog_footer(ui, |ui| {
         if widgets::danger(ui, if busy { "Turning off…" } else { "Turn off" }).clicked() && ready || (enter && ready)
@@ -339,12 +335,33 @@ fn disable(ui: &mut egui::Ui, main: &mut Main, tasks: &Tasks, state: &mut MfaDia
     });
 }
 
-fn regenerate(main: &mut Main, tasks: &Tasks) {
+fn confirm_regenerate(ui: &mut egui::Ui, main: &mut Main, tasks: &Tasks, state: &mut MfaDialog, busy: bool) {
+    parts::note(
+        ui,
+        Tone::Warning,
+        "Enter a verification code to get a new set of backup codes. Your current ones will stop working.",
+    );
+    ui.add_space(8.0);
+    let (code, enter) = any_code_box(ui, state);
+    let ready = code.is_some() && !busy;
+    widgets::dialog_footer(ui, |ui| {
+        let label = if busy { "Regenerating…" } else { "Regenerate" };
+        if widgets::primary_enabled(ui, ready, label).clicked() || (enter && ready) {
+            regenerate(main, tasks, code.clone().unwrap_or_default());
+        }
+        if widgets::secondary(ui, "Cancel").clicked() {
+            state.code.clear();
+            state.step = Step::Status;
+        }
+    });
+}
+
+fn regenerate(main: &mut Main, tasks: &Tasks, code: String) {
     attempt(
         tasks,
         main,
         "mfa",
-        |c| async move { c.mfa_regenerate_codes().await },
+        move |c| async move { c.mfa_regenerate_codes(&code).await },
         |main, toasts, result| match result {
             Ok(v) => {
                 main.settings.backup_codes = Some(v.backup_codes.len() as i64);
@@ -358,9 +375,9 @@ fn regenerate(main: &mut Main, tasks: &Tasks) {
             Err(err) => {
                 if let Some(ms) = err.body.get("retryAfterMs").and_then(serde_json::Value::as_f64) {
                     main.settings.regenerate_from_now = Some(ms / 1000.0);
+                    with_dialog(main, |d| d.step = Step::Status);
                 }
                 toasts.error(err.message);
-                with_dialog(main, |d| d.step = Step::Status);
             }
         },
     );

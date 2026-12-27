@@ -24,21 +24,10 @@ fn validation() -> Validation {
 }
 
 /// Mint a session token valid for `ttl_secs` (the idle window; renewed while active).
-pub fn issue(
-    secret: &str,
-    user_id: &str,
-    version: i32,
-    session_id: Option<&str>,
-    ttl_secs: i64,
-) -> anyhow::Result<String> {
+pub fn issue(secret: &str, user_id: &str, version: i32, session_id: &str, ttl_secs: i64) -> anyhow::Result<String> {
     let now = Timestamp::now().as_second();
-    let claims = Claims {
-        id: user_id.into(),
-        v: Some(version),
-        sid: session_id.map(String::from),
-        iat: now,
-        exp: now + ttl_secs,
-    };
+    let claims =
+        Claims { id: user_id.into(), v: Some(version), sid: Some(session_id.into()), iat: now, exp: now + ttl_secs };
     Ok(jsonwebtoken::encode(&Header::new(Algorithm::HS256), &claims, &EncodingKey::from_secret(secret.as_bytes())?)?)
 }
 
@@ -95,7 +84,7 @@ mod tests {
 
     #[test]
     fn round_trip() {
-        let token = issue("s", "user1234567890ab", 3, Some("sid"), 60).unwrap();
+        let token = issue("s", "user1234567890ab", 3, "sid", 60).unwrap();
         let claims = verify("s", &token).unwrap();
         assert_eq!(claims.id, "user1234567890ab");
         assert_eq!(claims.v, Some(3));
@@ -105,7 +94,7 @@ mod tests {
 
     #[test]
     fn an_empty_secret_signs_and_accepts_nothing() {
-        assert!(issue("", "user1234567890ab", 1, None, 60).is_err());
+        assert!(issue("", "user1234567890ab", 1, "sid", 60).is_err());
         assert!(sign_value("", &serde_json::json!({ "a": 1 })).is_err());
         let token = sign_value("s", &serde_json::json!({ "a": 1 })).unwrap();
         assert!(verify_value("", &token, false).is_none());

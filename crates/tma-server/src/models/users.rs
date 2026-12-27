@@ -16,6 +16,7 @@ pub struct AuthRow {
     pub email: String,
     pub password: Option<String>,
     pub name: Option<String>,
+    pub token_version: i32,
     #[sqlx(try_from = "crate::db::OptTs")]
     pub created_at: Option<Timestamp>,
     pub mfa_enabled: Option<bool>,
@@ -46,7 +47,7 @@ pub struct Account {
 
 pub async fn by_email(pool: &PgPool, email: &str) -> anyhow::Result<Option<AuthRow>> {
     Ok(sqlx::query_as::<_, AuthRow>(
-        "SELECT id, email, password, name, created_at, mfa_enabled FROM users WHERE email = $1",
+        "SELECT id, email, password, name, token_version, created_at, mfa_enabled FROM users WHERE email = $1",
     )
     .bind(email)
     .fetch_optional(pool)
@@ -130,7 +131,18 @@ pub struct NewUser {
     pub mfa_enabled: Option<bool>,
 }
 
-pub async fn create(state: &AppState, email: &str, hash: &str, name: Option<&str>) -> anyhow::Result<NewUser> {
+/// Create an account through sign-up; `None` while sign-up is closed. The first one
+/// becomes the first user and closes it, under a lock so that only one can be first.
+pub async fn sign_up(state: &AppState, email: &str, hash: &str, name: Option<&str>) -> anyhow::Result<Option<NewUser>> {
+    let mut tx = state.pool.begin().await?;
+    let open: Option<Option<bool>> =
+        sqlx::query_scalar("SELECT signup_enabled FROM app_settings WHERE id = 'app_settings' FOR UPDATE")
+            .fetch_optional(&mut *tx)
+            .await?;
+    if open.flatten() == Some(false) {
+        return Ok(None);
+    }
+    let first: bool = sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM users)").fetch_one(&mut *tx).await?;
     let user = sqlx::query_as::<_, NewUser>(
         "INSERT INTO users(id, email, password, name) VALUES($1,$2,$3,$4) RETURNING id, email, name, created_at, mfa_enabled",
     )
@@ -138,9 +150,23 @@ pub async fn create(state: &AppState, email: &str, hash: &str, name: Option<&str
     .bind(email)
     .bind(hash)
     .bind(name)
-    .fetch_one(&state.pool)
+    .fetch_one(&mut *tx)
     .await?;
-    Ok(user)
+    if first {
+        sqlx::query(
+            "UPDATE app_settings SET first_user_id = COALESCE(first_user_id, $1), signup_enabled = false,
+                    updated_at = NOW() WHERE id = 'app_settings'",
+        )
+        .bind(&user.id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    if first {
+        tracing::info!(user_id = %user.id, "First user created, signup disabled by default");
+        state.settings_changed().await;
+    }
+    Ok(Some(user))
 }
 
 pub async fn set_password(state: &AppState, user_id: &str, hash: &str) -> anyhow::Result<()> {
@@ -195,29 +221,6 @@ pub async fn storage_left(pool: &PgPool, owner: &str, replacing: Option<&str>) -
     .fetch_optional(pool)
     .await?;
     Ok(left.flatten())
-}
-
-/// After the very first account is created: record it as the first user and close signup.
-pub async fn handle_first_user_setup(state: &AppState, user_id: &str) -> anyhow::Result<()> {
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users").fetch_one(&state.pool).await?;
-    if count == 1 {
-        let updated = sqlx::query(
-            "UPDATE app_settings SET first_user_id = $1, signup_enabled = false, updated_at = NOW()
-              WHERE id = 'app_settings' AND first_user_id IS NULL",
-        )
-        .bind(user_id)
-        .execute(&state.pool)
-        .await?
-        .rows_affected();
-        if updated == 0 {
-            sqlx::query("UPDATE app_settings SET signup_enabled = false, updated_at = NOW() WHERE id = 'app_settings'")
-                .execute(&state.pool)
-                .await?;
-        }
-        tracing::info!(user_id, "First user created, signup disabled by default");
-        state.settings_changed().await;
-    }
-    Ok(())
 }
 
 /// Forget every cached fact about an identity; its sessions go with their rows.

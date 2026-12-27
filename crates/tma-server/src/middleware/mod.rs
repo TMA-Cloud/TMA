@@ -23,6 +23,8 @@ use crate::state::AppState;
 pub struct ReqCtx {
     pub request_id: String,
     pub ip: Option<String>,
+    /// What rate limits count by: one IPv6 customer gets a whole /64 of addresses.
+    pub network: String,
     pub user_agent: Option<String>,
     /// The desktop install that sent it (`X-TMA-Device`), if any.
     pub device: Option<String>,
@@ -76,8 +78,10 @@ pub fn client_ip(peer: Option<IpAddr>, headers: &HeaderMap, trusted: &[ipnet::Ip
     if trusted.is_empty() {
         return Some(addr);
     }
-    let forwarded = header(headers, "x-forwarded-for").unwrap_or_default();
-    for hop in forwarded.split(',').map(str::trim).rev().filter(|h| !h.is_empty()) {
+    // Several headers are one list, in order (RFC 9110, 5.3).
+    let forwarded: Vec<&str> = headers.get_all("x-forwarded-for").iter().filter_map(|v| v.to_str().ok()).collect();
+    let hops = forwarded.iter().flat_map(|v| v.split(',')).map(str::trim).filter(|h| !h.is_empty());
+    for hop in hops.collect::<Vec<_>>().into_iter().rev() {
         if !trusted.iter().any(|net| net.contains(&addr)) {
             break;
         }
@@ -87,6 +91,16 @@ pub fn client_ip(peer: Option<IpAddr>, headers: &HeaderMap, trusted: &[ipnet::Ip
         }
     }
     Some(addr)
+}
+
+fn network(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => {
+            let [a, b, c, d, ..] = v6.segments();
+            format!("{a:x}:{b:x}:{c:x}:{d:x}::/64")
+        }
+    }
 }
 
 /// Whether forwarded headers from this peer may be believed.
@@ -113,9 +127,11 @@ pub async fn context(State(state): State<AppState>, mut req: Request, next: Next
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
     let headers = req.headers();
     let trusted = peer_is_trusted(peer, &state.trusted_proxies);
+    let ip = client_ip(peer, headers, &state.trusted_proxies);
     let ctx = ReqCtx {
         request_id: request_id(headers),
-        ip: client_ip(peer, headers, &state.trusted_proxies).map(|ip| ip.to_string()),
+        ip: ip.map(|ip| ip.to_string()),
+        network: ip.map(network).unwrap_or_default(),
         user_agent: header(headers, "user-agent"),
         device: header(headers, tma_core::DEVICE_HEADER_NAME)
             .filter(|d| d.len() <= 64 && d.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')),
@@ -183,7 +199,18 @@ mod tests {
         let peer = Some("10.0.0.1".parse().unwrap());
         assert_eq!(client_ip(peer, &headers, &trusted), Some("1.2.3.4".parse().unwrap()));
         assert_eq!(client_ip(peer, &headers, &[]), Some("10.0.0.1".parse().unwrap()));
+        // Some proxies add a header of their own instead of extending the visitor's.
+        headers.append("x-forwarded-for", HeaderValue::from_static("5.6.7.8"));
+        assert_eq!(client_ip(peer, &headers, &trusted), Some("5.6.7.8".parse().unwrap()));
         let outside = Some("8.8.8.8".parse().unwrap());
         assert_eq!(client_ip(outside, &headers, &trusted), Some("8.8.8.8".parse().unwrap()));
+    }
+
+    #[test]
+    fn limits_count_by_network() {
+        let of = |ip: &str| network(ip.parse().unwrap());
+        assert_eq!(of("203.0.113.9"), "203.0.113.9");
+        assert_eq!(of("2001:db8:1:2:aaaa::1"), of("2001:db8:1:2:bbbb::2"));
+        assert_ne!(of("2001:db8:1:2::1"), of("2001:db8:1:3::1"));
     }
 }

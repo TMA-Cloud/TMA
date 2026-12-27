@@ -2,7 +2,7 @@
 //! keepalive comment every 30 seconds; a closed tab drops the stream and its slot.
 
 use std::convert::Infallible;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::State;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -10,26 +10,38 @@ use axum::response::{IntoResponse, Response};
 use futures::Stream;
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::auth::AuthUser;
+use crate::auth::{self, AuthUser};
 use crate::error::ApiError;
 use crate::state::AppState;
 
 const MAX_STREAMS_PER_USER: u32 = 20;
+/// How often a stream looks whether its session still counts, before an event and while idle.
+const RECHECK: Duration = Duration::from_secs(1);
+const IDLE_RECHECK: Duration = Duration::from_secs(30);
 
-pub async fn stream(State(state): State<AppState>, auth: AuthUser) -> Response {
-    let Some(slot) = state.limits.acquire_sse(&auth.user_id, MAX_STREAMS_PER_USER) else {
+pub async fn stream(State(state): State<AppState>, user: AuthUser) -> Response {
+    let Some(slot) = state.limits.acquire_sse(&user.user_id, MAX_STREAMS_PER_USER) else {
         return ApiError::too_many("Too many active connections. Please close other tabs or wait a moment.")
             .into_response();
     };
-    let Some(mut sub) = state.events.subscribe(&auth.owner_id) else {
+    let Some(mut sub) = state.events.subscribe(&user.owner_id) else {
         return ApiError::unavailable("Failed to connect to event stream").into_response();
     };
     let events: std::pin::Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>> = Box::pin(
         async_stream::stream! {
             let _slot = slot;
             yield Ok(Event::default().data(r#"{"type":"connected","message":"Connected to file events stream"}"#));
+            let mut checked = Instant::now();
             loop {
-                match sub.rx.recv().await {
+                let next = tokio::time::timeout(IDLE_RECHECK, sub.rx.recv()).await;
+                if checked.elapsed() >= RECHECK {
+                    if !auth::still_signed_in(&state, &user).await {
+                        break;
+                    }
+                    checked = Instant::now();
+                }
+                let Ok(next) = next else { continue };
+                match next {
                     Ok(message) => yield Ok(Event::default().data(message.as_ref())),
                     // A slow tab missed some events; one refresh covers them.
                     Err(RecvError::Lagged(_)) => yield Ok(Event::default().data(r#"{"type":"file.batch","data":{"events":[]}}"#)),

@@ -110,8 +110,8 @@ impl Client {
         self.post("/api/mfa/disable", &json!({ "code": code })).await
     }
 
-    pub async fn mfa_regenerate_codes(&self) -> ApiResult<BackupCodes> {
-        self.post("/api/mfa/backup-codes/regenerate", &json!({})).await
+    pub async fn mfa_regenerate_codes(&self, code: &str) -> ApiResult<BackupCodes> {
+        self.post("/api/mfa/backup-codes/regenerate", &json!({ "code": code })).await
     }
 
     pub async fn mfa_backup_count(&self) -> ApiResult<i64> {

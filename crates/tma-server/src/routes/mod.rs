@@ -75,7 +75,7 @@ async fn api_limit(State(state): State<AppState>, req: Request, next: Next) -> R
         Some(auth) => (limits::API_USER, format!("api:user:{}", auth.user_id)),
         None => (
             limits::API,
-            format!("api:{}", req.extensions().get::<ReqCtx>().and_then(|c| c.ip.clone()).unwrap_or_default()),
+            format!("api:{}", req.extensions().get::<ReqCtx>().map(|c| c.network.clone()).unwrap_or_default()),
         ),
     };
     if let Err(limited) = state.limits.check(spec, &key) {

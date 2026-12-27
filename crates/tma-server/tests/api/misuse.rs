@@ -104,7 +104,8 @@ async fn bytes_over_the_limit_are_not_stored_first() {
     let single = Form::new().part("file", self::file("big.bin", &"x".repeat(3 * 1024 * 1024)));
     assert_eq!(send(&server, &admin, Method::POST, "/api/files/upload", single).await.0, 413);
     let cleanups = "SELECT COUNT(*) FROM job_queue WHERE queue = 'object-cleanup'";
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // An object is in the bucket until its cleanup job, which stays on record, has run.
+    assert_eq!(server.objects().await.len(), 1, "only the file kept is stored");
     assert_eq!(server.count(cleanups).await, 0, "nothing was stored that had to be deleted again");
     // A replacement counts by its difference, so it may still use the whole limit.
     admin.replace(&file, &text_file("kept.txt", &"n".repeat(1000), None), Progress::new(0)).await.unwrap();

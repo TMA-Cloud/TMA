@@ -78,6 +78,22 @@ pub fn load_dotenv() {
     }
 }
 
+/// The value `.env.example` shipped with, which anyone can sign tokens with.
+const SAMPLE_JWT_SECRET: &str = "tma_cloud_secret";
+
+fn check_jwt_secret(secret: &str, production: bool) -> Result<()> {
+    if production && secret == SAMPLE_JWT_SECRET {
+        anyhow::bail!(
+            "JWT_SECRET is still the sample value from .env.example. Set it to a random one, for example from \
+             `openssl rand -hex 64`. Everyone has to sign in again afterwards."
+        );
+    }
+    if secret.len() < 32 {
+        tracing::warn!("JWT_SECRET is shorter than 32 characters and may be guessed. Use a long random value.");
+    }
+    Ok(())
+}
+
 /// Published from the TMA-Cloud/updates repository.
 const DEFAULT_VERSIONS_URL: &str = "https://tma-cloud.github.io/updates/versions.json";
 
@@ -88,6 +104,7 @@ impl Config {
         let port = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(3000);
         let listen_address = listen_address(std::env::var("LISTEN_ADDRESS").ok())?;
         let jwt_secret = read_secret("JWT_SECRET")?.context("JWT_SECRET environment variable is required")?;
+        check_jwt_secret(&jwt_secret, production)?;
         let metrics_allowed_ips = std::env::var("METRICS_ALLOWED_IPS")
             .unwrap_or_else(|_| "127.0.0.1,::ffff:127.0.0.1,::1".into())
             .split(',')
@@ -155,6 +172,15 @@ fn locate_web_dist() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sample_secret_is_refused_in_production() {
+        assert!(check_jwt_secret(SAMPLE_JWT_SECRET, true).is_err());
+        assert!(check_jwt_secret(SAMPLE_JWT_SECRET, false).is_ok());
+        assert!(check_jwt_secret("a-short-one", true).is_ok());
+        let example = include_str!("../../../.env.example");
+        assert!(example.lines().any(|l| l == format!("JWT_SECRET={SAMPLE_JWT_SECRET}")), "the sample changed");
+    }
 
     #[test]
     fn listen_address_is_one_ip_or_every_address() {

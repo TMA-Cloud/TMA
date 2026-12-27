@@ -96,11 +96,13 @@ async fn signup(
     ctx: ReqCtx,
     JsonBody(body): JsonBody<SignupRequest>,
 ) -> ApiResult<Response> {
-    state.limits.check(limits::AUTH, &format!("auth:{}:{}", ctx.ip.clone().unwrap_or_default(), body.email))?;
-    if state.settings.get().await.signup_enabled == Some(false) {
-        return Err(ApiError::forbidden("Signup is currently disabled"));
-    }
     let email = checked_email(&body.email)?;
+    state.limits.check(limits::AUTH, &format!("auth:{}:{email}", ctx.network))?;
+    let closed = || ApiError::forbidden("Signup is currently disabled");
+    if state.settings.get().await.signup_enabled == Some(false) {
+        return Err(closed());
+    }
+    state.limits.check(limits::SIGNUPS_PER_IP, &format!("signup:{}", ctx.network))?;
     password::check_new_password(&body.password, "Password").map_err(|m| ApiError::validation("password", m))?;
     let name = body.name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
     if name.as_ref().is_some_and(|n| n.chars().count() > 100) {
@@ -108,7 +110,7 @@ async fn signup(
     }
     ensure_email_free(&state, &ctx, &email, "auth.login.failure", "auth").await?;
     let hash = password::hash(&body.password).await?;
-    let user = users::create(&state, &email, &hash, name.as_deref()).await?;
+    let user = users::sign_up(&state, &email, &hash, name.as_deref()).await?.ok_or_else(closed)?;
     state.audit.log(
         &ctx,
         Event::new("auth.signup")
@@ -117,8 +119,7 @@ async fn signup(
             .meta(json!({ "email": email, "method": "password" })),
     );
     tracing::info!(user_id = %user.id, "User signed up successfully");
-    users::handle_first_user_setup(&state, &user.id).await?;
-    let token = auth::start_session(&state, &user.id, &ctx, Some(1)).await?;
+    let token = auth::start_session(&state, &user.id, &ctx, 1).await?;
     let body = UserEnvelope {
         user: User {
             id: user.id,
@@ -132,33 +133,27 @@ async fn signup(
     Ok((cookie_header(auth::session_cookie(&state, &token).await), Json(body)).into_response())
 }
 
-async fn login(State(state): State<AppState>, ctx: ReqCtx, JsonBody(body): JsonBody<LoginRequest>) -> Response {
-    let ip = ctx.ip.clone().unwrap_or_default();
-    let account_key = format!("login-account:{}", body.email.trim().to_lowercase());
-    let ip_key = format!("login-ip:{ip}");
-    for (spec, key) in [
-        (limits::AUTH, format!("auth:{ip}:{}", body.email)),
-        (limits::LOGIN_FAILURES_PER_IP, ip_key.clone()),
-        (limits::LOGIN_FAILURES_PER_ACCOUNT, account_key.clone()),
-    ] {
-        if let Err(limited) = state.limits.check(spec, &key) {
-            return limited.into_response();
-        }
-    }
-    let response = match login_inner(&state, &ctx, body).await {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    };
-    // Only failures count against the failure limiters, so a good sign-in costs nothing.
-    if response.status().as_u16() >= 400 {
-        state.limits.record_failure(limits::LOGIN_FAILURES_PER_IP, &ip_key);
-        state.limits.record_failure(limits::LOGIN_FAILURES_PER_ACCOUNT, &account_key);
-    }
-    response
+async fn login(
+    State(state): State<AppState>,
+    ctx: ReqCtx,
+    JsonBody(body): JsonBody<LoginRequest>,
+) -> ApiResult<Response> {
+    // Normalized before it is counted, or every alias of an address would get its own guesses.
+    let email = checked_email(&body.email)?;
+    let (network, account) = (format!("login-ip:{}", ctx.network), format!("login-account:{email}"));
+    state.limits.check(limits::AUTH, &format!("auth:{}:{email}", ctx.network))?;
+    let on_network = state.limits.check(limits::LOGIN_FAILURES_PER_IP, &network)?;
+    let on_account = state.limits.check(limits::LOGIN_FAILURES_PER_ACCOUNT, &account).inspect_err(|_| {
+        state.limits.refund(limits::LOGIN_FAILURES_PER_IP, &network, on_network);
+    })?;
+    let response = login_inner(&state, &ctx, email, body).await?;
+    // Only failures stay counted, so a good sign-in costs nothing.
+    state.limits.refund(limits::LOGIN_FAILURES_PER_IP, &network, on_network);
+    state.limits.refund(limits::LOGIN_FAILURES_PER_ACCOUNT, &account, on_account);
+    Ok(response)
 }
 
-async fn login_inner(state: &AppState, ctx: &ReqCtx, body: LoginRequest) -> ApiResult<Response> {
-    let email = checked_email(&body.email)?;
+async fn login_inner(state: &AppState, ctx: &ReqCtx, email: String, body: LoginRequest) -> ApiResult<Response> {
     if body.password.chars().count() > 128 {
         return Err(ApiError::validation("password", "Password must not exceed 128 characters"));
     }
@@ -208,7 +203,7 @@ async fn login_inner(state: &AppState, ctx: &ReqCtx, body: LoginRequest) -> ApiR
             .meta(json!({ "email": email, "method": "password" })),
     );
     tracing::info!(user_id = %user.id, "User logged in successfully");
-    let token = auth::start_session(state, &user.id, ctx, None).await?;
+    let token = auth::start_session(state, &user.id, ctx, user.token_version).await?;
     let body = UserEnvelope {
         user: user_json(
             &user.id,
@@ -266,13 +261,17 @@ async fn profile(State(state): State<AppState>, auth: AuthUser) -> ApiResult<Jso
 
 const RECENT_AUTH_SECS: i64 = 600;
 
+pub(super) async fn signed_in_recently(state: &AppState, auth: &AuthUser) -> anyhow::Result<bool> {
+    sessions::is_recent(&state.pool, &auth.session_id, &auth.user_id, RECENT_AUTH_SECS).await
+}
+
 async fn change_password(
     State(state): State<AppState>,
     ctx: ReqCtx,
     auth: AuthUser,
     JsonBody(body): JsonBody<ChangePasswordRequest>,
 ) -> ApiResult<Response> {
-    state.limits.check(limits::AUTH, &format!("auth:{}:", ctx.ip.clone().unwrap_or_default()))?;
+    state.limits.check(limits::AUTH, &format!("auth:{}:", ctx.network))?;
     if body.old_password.is_empty() || body.old_password.chars().count() > 128 {
         return Err(ApiError::validation("oldPassword", "Current password is required"));
     }
@@ -288,9 +287,7 @@ async fn change_password(
         )
     };
     // Re-authentication gate: a hijacked long-lived session cannot change the password.
-    if let Some(sid) = &auth.session_id
-        && !sessions::is_recent(&state.pool, sid, &auth.user_id, RECENT_AUTH_SECS).await?
-    {
+    if !signed_in_recently(&state, &auth).await? {
         failed("session_not_recent");
         return Err(ApiError::forbidden("For your security, please log in again before changing your password."));
     }

@@ -225,6 +225,9 @@ fn signed_in(s: &mut State, request: &str, query: &str, body: &Value) -> Option<
         }
         "GET /api/user/onlyoffice-configured" => Some(json!({ "configured": s.onlyoffice })),
         "GET /api/user/max-upload-size-config" => Some(json!({ "maxBytes": 1 << 20 })),
+        "GET /api/mfa/status" => Some(json!({ "enabled": s.mfa })),
+        "GET /api/mfa/backup-codes/count" => Some(json!({ "count": 4 })),
+        "POST /api/mfa/backup-codes/regenerate" => Some(json!({ "backupCodes": ["NEWC-ODES"] })),
         "GET /api/version" => Some(json!({ "server": "1.0.0", "web": "1.0.0", "desktop": "1.0.0" })),
         "GET /api/version/latest" => Some(json!({ "server": "1.0.0", "web": "1.0.0", "desktop": "999.0.0" })),
         "POST /api/onlyoffice/ticket/sheet" => Some(json!({ "url": "http://docs.test/open/sheet" })),

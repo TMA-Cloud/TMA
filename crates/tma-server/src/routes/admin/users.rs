@@ -87,7 +87,7 @@ pub async fn client_heartbeat(
     let client = body.client_id.as_deref().map(str::trim).filter(|c| !c.is_empty());
     let beat = sessions::Heartbeat {
         client_id: client,
-        session_id: auth.session_id.as_deref(),
+        session_id: Some(&auth.session_id),
         app_version: &body.app_version,
         platform: body.platform.as_deref(),
         user_agent: ctx.user_agent.as_deref(),

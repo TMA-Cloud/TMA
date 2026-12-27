@@ -177,9 +177,20 @@ pub async fn claim_regeneration(pool: &PgPool, user_id: &str) -> anyhow::Result<
     .execute(pool)
     .await?
     .rows_affected();
-    if claimed > 0 {
-        return Ok(Ok(()));
-    }
+    if claimed > 0 { Ok(Ok(())) } else { Ok(Err(regeneration_wait(pool, user_id).await?)) }
+}
+
+/// Take back `claim_regeneration` when no new codes were made after all.
+pub async fn release_regeneration(pool: &PgPool, user_id: &str) -> anyhow::Result<()> {
+    sqlx::query("UPDATE users SET last_backup_code_regeneration = NULL WHERE id = $1")
+        .bind(user_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Milliseconds until new backup codes may be asked for again.
+async fn regeneration_wait(pool: &PgPool, user_id: &str) -> anyhow::Result<i64> {
     let last: Option<Option<crate::db::Ts>> =
         sqlx::query_scalar("SELECT last_backup_code_regeneration FROM users WHERE id = $1")
             .bind(user_id)
@@ -189,5 +200,5 @@ pub async fn claim_regeneration(pool: &PgPool, user_id: &str) -> anyhow::Result<
         .flatten()
         .map(|t| REGENERATION_COOLDOWN_SECS * 1000 - (jiff::Timestamp::now() - t.to_jiff()).as_millis() as i64)
         .unwrap_or(0);
-    Ok(Err(remaining.max(0)))
+    Ok(remaining.max(0))
 }

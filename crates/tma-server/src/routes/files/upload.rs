@@ -36,7 +36,7 @@ async fn admit(state: &AppState, auth: &AuthUser, ctx: &ReqCtx, need: Permission
         state.limits.check(limits::UPLOAD, &upload_key(auth)).map_err(ApiError::from)
     };
     match checks.await {
-        Ok(()) => Ok(form),
+        Ok(_) => Ok(form),
         Err(err) => Err(upload::refuse(form, err).await),
     }
 }
