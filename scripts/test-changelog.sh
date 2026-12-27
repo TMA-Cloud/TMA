@@ -70,6 +70,13 @@ git reset -q --hard HEAD^; git switch -q -c docs; write README.md; let_through '
 git switch -q main; git merge -q --no-ff --no-commit docs >log 2>&1; write crates/a/src/lib.rs; let_through "Merge branch 'docs'"
 ! scripts/check-changelog.sh pushed HEAD^..HEAD >log 2>&1 || fail 'a change made in the merge needs a line'
 git reset -q --hard HEAD^
+git switch -q -c tidy; write crates/a/src/lib.rs; let_through 'Tidy up' -m 'Changelog: none'
+git switch -q main; write crates/a/src/more.rs changelog/4.0.8.md; let_through 'Fix on main meanwhile'
+git merge -q --no-edit tidy >log 2>&1 || fail 'the tidy branch merges'
+scripts/check-changelog.sh pushed HEAD^..HEAD >log 2>&1 || fail 'a merge of commits that need no line passes'
+git reset -q --hard HEAD^; git merge -q --no-commit tidy >log 2>&1; write crates/a/src/new.rs; let_through "Merge branch 'tidy'"
+! scripts/check-changelog.sh pushed HEAD^..HEAD >log 2>&1 || fail 'their merge does not hide a change of its own'
+git reset -q --hard HEAD^
 
 # Once 4.0.8 is out, nothing more goes into its notes.
 git tag v4.0.8

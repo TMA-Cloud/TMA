@@ -26,7 +26,8 @@ check_commits() {
   done
 }
 # The merge $1 as the one change it makes to its first parent: a branch from before a release has
-# its line in the wrong file. Only when each of its app changes needs none does the merge need none.
+# its line in the wrong file. It needs none only when none of its app commits does, and it changes
+# nothing in the app itself, beyond what git makes of joining both sides.
 check_merge() {
   commits=$(git rev-list --no-merges "$1^1..$1^2")
   excused=''
@@ -35,6 +36,8 @@ check_merge() {
     needs_none "$commit" || { excused=''; break; }
     excused=yes
   done
+  own=$(git show --remerge-diff --no-renames --name-only --format= "$1" | app_files)
+  [ -z "$own" ] || needs_none "$1" || excused=''
   [ -n "$excused" ] || check "$(git log -1 --format='%h %s' "$1")" "$1^1" "$1"
 }
 
