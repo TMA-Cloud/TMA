@@ -49,7 +49,6 @@ pub enum Action {
     Order(SortOrder),
     Grid(bool),
     EditInApp(FileItem),
-    OpenDocument(FileItem),
     OpenLocation(FileItem),
 }
 
@@ -165,7 +164,6 @@ pub fn run(app: &mut App, action: Action) {
             main.browser.enter_folder(&item.id, &item.name, tasks, &client, generation, prefs);
         }
         Action::Open(item) => super::open::file(app, item),
-        Action::OpenDocument(item) => super::open::document(app, item),
         Action::OpenLocation(item) => super::open::location(app, item),
         Action::Crumb(depth) => {
             let path = match depth {

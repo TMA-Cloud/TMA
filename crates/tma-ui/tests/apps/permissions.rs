@@ -1,6 +1,7 @@
 //! What a sub-user is offered. The server refuses the rest anyway, but an app
 //! that shows a button which always fails is wrong too.
 
+use tma_core::api::FileLock;
 use tma_ui::HostKind;
 
 use crate::server::{Server, item};
@@ -16,6 +17,7 @@ fn with_permissions(kind: HostKind, permissions: &[&str]) -> (Server, Window) {
         let mut binned = item("binned", "Binned.txt", None);
         binned.deleted_at = Some(binned.modified);
         state.files.push(binned);
+        state.files.push(item("letter", "Letter.docx", None));
     }
     let window = Window::signed_in(kind, &server);
     (server, window)
@@ -75,12 +77,33 @@ fn menus_offer_what_was_granted() {
 #[test]
 fn opening_needs_download() {
     for kind in [HostKind::Web, HostKind::Desktop] {
-        let (server, mut window) = with_permissions(kind, &["files.edit"]);
-        window.double_click("Budget.xlsx");
+        let (_server, mut window) = with_permissions(kind, &["files.edit"]);
+        window.double_click("Letter.docx");
         window.see("You don't have permission to open files.");
         assert!(window.computer.lock().unwrap().edited.is_empty());
-        assert!(!server.asked("GET /api/onlyoffice/config/sheet?theme=light"));
+        assert!(window.computer.lock().unwrap().opened_urls.is_empty());
     }
+}
+
+/// Without Edit, or while someone else edits, the browser gets the viewer, which has no editor in it.
+#[test]
+fn documents_open_in_the_viewer_when_they_may_not_be_changed() {
+    let viewer = |server: &Server, mut window: Window| {
+        window.double_click("Letter.docx");
+        let view = format!("{}/office/word/view/?file=letter", server.base);
+        window.until("the viewer", |w| w.computer.lock().unwrap().opened_urls == [view.clone()]);
+        window
+    };
+    let (server, window) = with_permissions(HostKind::Web, &["files.download"]);
+    viewer(&server, window);
+
+    let server = Server::start();
+    let mut letter = item("letter", "Letter.docx", None);
+    let expires_at = jiff::Timestamp::now() + std::time::Duration::from_secs(60);
+    letter.lock = Some(FileLock { user_id: "sam".into(), name: "Sam".into(), expires_at, ..FileLock::default() });
+    server.state().files.push(letter);
+    let window = viewer(&server, Window::signed_in(HostKind::Web, &server));
+    assert!(window.shows("Sam is editing Letter.docx, so it opens read-only"));
 }
 
 /// A shortcut must not start what the menu would not offer.

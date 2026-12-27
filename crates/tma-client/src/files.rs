@@ -188,21 +188,9 @@ impl Client {
         }
     }
 
-    /// A one-minute link that opens a document in the system browser (desktop app).
-    pub async fn onlyoffice_ticket(&self, id: &str, theme: &str) -> ApiResult<String> {
-        let value: Value =
-            self.post(&format!("/api/onlyoffice/ticket/{}?theme={}", enc(id), enc(theme)), &json!({})).await?;
-        value
-            .get("url")
-            .and_then(Value::as_str)
-            .map(String::from)
-            .ok_or_else(|| crate::ApiError::local("The server did not return a document link"))
-    }
-
-    /// The editor config for a document, to mount OnlyOffice inside the web app:
-    /// `config`, `token` and `onlyofficeJsUrl` (the document server's API script).
-    pub async fn document_editor(&self, id: &str, theme: &str) -> ApiResult<Value> {
-        self.get(&format!("/api/onlyoffice/config/{}?theme={}", enc(id), enc(theme))).await
+    /// Where TMA Office shows a file: `page` is its kind and `edit` or `view`, as in `word/edit`.
+    pub fn office_url(&self, page: &str, id: &str) -> String {
+        self.url(&format!("/office/{page}/?file={}", enc(id)))
     }
 
     /// Where a file downloads from (the session cookie authorizes it).

@@ -15,7 +15,6 @@ pub struct State {
     pub user: User,
     pub first_user: bool,
     pub storage: bool,
-    pub onlyoffice: bool,
     pub desktop_only: bool,
     pub mfa: bool,
     /// Sessions are refused, as after signing out everywhere.
@@ -54,7 +53,6 @@ impl Server {
             user: User { id: "ada".into(), email: "ada@example.test".into(), ..User::default() },
             first_user: true,
             storage: true,
-            onlyoffice: true,
             desktop_only: false,
             mfa: false,
             signed_out: false,
@@ -223,14 +221,12 @@ fn signed_in(s: &mut State, request: &str, query: &str, body: &Value) -> Option<
             s.desktop_only = body["enabled"] == true;
             Some(json!({ "enabled": s.desktop_only }))
         }
-        "GET /api/user/onlyoffice-configured" => Some(json!({ "configured": s.onlyoffice })),
         "GET /api/user/max-upload-size-config" => Some(json!({ "maxBytes": 1 << 20 })),
         "GET /api/mfa/status" => Some(json!({ "enabled": s.mfa })),
         "GET /api/mfa/backup-codes/count" => Some(json!({ "count": 4 })),
         "POST /api/mfa/backup-codes/regenerate" => Some(json!({ "backupCodes": ["NEWC-ODES"] })),
         "GET /api/version" => Some(json!({ "server": "1.0.0", "web": "1.0.0", "desktop": "1.0.0" })),
         "GET /api/version/latest" => Some(json!({ "server": "1.0.0", "web": "1.0.0", "desktop": "999.0.0" })),
-        "POST /api/onlyoffice/ticket/sheet" => Some(json!({ "url": "http://docs.test/open/sheet" })),
         _ => None,
     }
 }

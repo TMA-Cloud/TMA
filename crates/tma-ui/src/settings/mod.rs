@@ -52,8 +52,6 @@ pub enum Page {
 /// Values a form edits before saving.
 #[derive(Default)]
 pub struct Forms {
-    pub onlyoffice_url: String,
-    pub onlyoffice_secret: String,
     pub share_url: String,
     pub max_upload: String,
     pub max_upload_unit: forms::Unit,
@@ -99,7 +97,6 @@ pub struct SettingsState {
     /// The account's own limit changed; reload its usage on the next frame.
     pub reload_usage: bool,
     pub clients: Option<ActiveClients>,
-    pub onlyoffice: Option<OnlyOfficeSettings>,
     pub share_url: Option<UrlSetting>,
     pub max_upload: Option<MaxUploadSize>,
     pub proxies: Option<KnownProxies>,

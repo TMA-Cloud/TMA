@@ -89,8 +89,8 @@ pub struct FileLock {
     pub device_id: Option<String>,
 }
 
-/// The start of a lock's `deviceId` when an ONLYOFFICE session in the browser holds it.
-pub const BROWSER_DEVICE_PREFIX: &str = "onlyoffice:";
+/// The start of a lock's `deviceId` when a TMA Office tab in the browser holds it.
+pub const BROWSER_DEVICE_PREFIX: &str = "browser-";
 
 impl FileLock {
     /// Held by an editing session in the browser rather than a desktop app.

@@ -57,7 +57,6 @@ pub enum Section {
 #[derive(Debug, Clone, Default)]
 pub struct Instance {
     pub hide_extensions: bool,
-    pub onlyoffice: bool,
     pub is_first_user: bool,
     pub storage_configured: bool,
     pub max_upload: i64,
@@ -410,7 +409,7 @@ pub fn load_usage(tasks: &Tasks, client: &Client, generation: u64) {
     });
 }
 
-/// The instance facts: extension hiding, OnlyOffice, storage and limits.
+/// The instance facts: extension hiding, storage and limits.
 pub fn load_instance(tasks: &Tasks, client: &Client, generation: u64) {
     load_usage(tasks, client, generation);
     let c = client.clone();
@@ -418,11 +417,10 @@ pub fn load_instance(tasks: &Tasks, client: &Client, generation: u64) {
         async move {
             let status = c.signup_status().await;
             let storage = c.storage_status().await;
-            let onlyoffice = c.onlyoffice_configured().await.unwrap_or(false);
             let max = c.max_upload().await.map(|m| m.max_bytes).unwrap_or(0);
-            (status, storage, onlyoffice, max)
+            (status, storage, max)
         },
-        move |app, (status, storage, onlyoffice, max)| {
+        move |app, (status, storage, max)| {
             let Some(main) = app.main_mut(generation) else { return };
             if let Ok(s) = status {
                 main.instance.hide_extensions = s.hide_file_extensions;
@@ -432,7 +430,6 @@ pub fn load_instance(tasks: &Tasks, client: &Client, generation: u64) {
                 main.instance.storage_configured = s.configured;
                 main.instance.is_first_user |= s.can_configure;
             }
-            main.instance.onlyoffice = onlyoffice;
             main.instance.max_upload = max;
         },
     );

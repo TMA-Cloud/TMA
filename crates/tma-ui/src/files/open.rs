@@ -1,5 +1,5 @@
-//! Opening a file: in the computer's own app (desktop), the image viewer, the
-//! document editor, or a notice when the browser cannot show it. Also opening
+//! Opening a file: in the computer's own app (desktop), the image viewer, TMA
+//! Office in a new tab, or a notice when the browser cannot show it. Also opening
 //! the folder that holds an item found elsewhere.
 
 use tma_core::Permission;
@@ -10,13 +10,14 @@ use super::actions::{Action, run};
 use crate::app::{App, Screen, Section};
 use crate::host::HostKind;
 
-/// Whether OnlyOffice can open this file.
-pub(super) fn is_document(name: &str) -> bool {
-    const EXTS: &[&str] = &[
-        "docx", "doc", "docm", "dotx", "dotm", "dot", "xlsx", "xls", "xlsm", "xlsb", "xltx", "xltm", "csv", "pptx",
-        "ppt", "pptm", "ppsx", "ppsm", "pps", "potx", "potm", "odt", "ods", "odp", "pdf",
-    ];
-    EXTS.contains(&tma_core::names::extension_of(name).as_str())
+/// The TMA Office page that shows this file in the browser: the editor, or the viewer when the
+/// file may not or cannot be changed there.
+fn office_page(name: &str, may_edit: bool) -> Option<&'static str> {
+    Some(match tma_core::names::extension_of(name).as_str() {
+        "docx" | "docm" | "dotx" | "dotm" if may_edit => "word/edit",
+        "docx" | "docm" | "dotx" | "dotm" | "doc" | "dot" => "word/view",
+        _ => return None,
+    })
 }
 
 /// What opening a file the browser cannot show says instead of downloading it.
@@ -34,6 +35,7 @@ pub(super) fn is_image(item: &FileItem) -> bool {
 /// Open a file (not a folder) the way this app and its type allow.
 pub(super) fn file(app: &mut App, item: FileItem) {
     let Screen::Main(main) = &mut app.screen else { return };
+    let notice = super::read_only_notice(&item, &main.user.id);
     if main.browser.place == Place::Trash {
         app.toasts.info("Restore the file to open it");
     } else if !main.user.can(Permission::Download) {
@@ -46,7 +48,7 @@ pub(super) fn file(app: &mut App, item: FileItem) {
         }
         // The desktop app hands every file to the computer, which opens it in its own app;
         // the host reports back once a window shows it, which ends the opening animation.
-        if let Some(notice) = super::read_only_notice(&item, &main.user.id) {
+        if let Some(notice) = notice {
             app.toasts.info(notice);
         }
         super::opening::start(app.tasks.ctx(), &item.id);
@@ -56,65 +58,17 @@ pub(super) fn file(app: &mut App, item: FileItem) {
         super::opening::start(app.tasks.ctx(), &item.id);
         super::opening::finish(app.tasks.ctx(), &item.id);
         run(app, Action::Preview(item));
-    } else if is_document(&item.name) && main.instance.onlyoffice {
-        if let Some(notice) = super::read_only_notice(&item, &main.user.id) {
+    } else if let Some(page) = office_page(&item.name, main.user.can(Permission::Edit) && notice.is_none()) {
+        if let Some(notice) = notice {
             app.toasts.info(notice);
         }
         super::opening::start(app.tasks.ctx(), &item.id);
-        run(app, Action::OpenDocument(item));
+        super::opening::finish(app.tasks.ctx(), &item.id);
+        let url = main.client.office_url(page, &item.id);
+        app.host.open_url(&url);
     } else {
         // Opening must not start a download nobody asked for; Download is one click away.
         app.toasts.info(no_preview(&item.name));
-    }
-}
-
-/// Open a document in OnlyOffice: inside the page on the web, in the browser from the desktop app.
-pub(super) fn document(app: &mut App, item: FileItem) {
-    let Screen::Main(main) = &mut app.screen else { return };
-    let (client, generation) = (main.client.clone(), main.generation);
-    let theme = if app.t.dark { "dark" } else { "light" };
-    let tab = client.url(&format!("/api/onlyoffice/viewer/{}?theme={theme}", item.id));
-    match app.host.kind() {
-        // On a phone the editor gets the whole tab, as before.
-        HostKind::Web if crate::widgets::mobile(app.tasks.ctx()) => {
-            super::opening::finish(app.tasks.ctx(), &item.id);
-            app.host.open_url(&tab);
-        }
-        HostKind::Web => {
-            let css = |c: egui::Color32| format!("rgb({},{},{})", c.r(), c.g(), c.b());
-            let t = app.t;
-            let look = crate::document::Look {
-                background: css(t.canvas),
-                surface: css(t.surface),
-                text: css(t.label),
-                separator: css(t.separator),
-            };
-            let theme = theme.to_string();
-            let id = item.id.clone();
-            app.tasks.run(
-                async move {
-                    let reply = client.document_editor(&item.id, &theme).await.map_err(|e| e.message)?;
-                    crate::document::open(&item.name, reply, &look, &tab).await
-                },
-                move |app, result: Result<(), String>| {
-                    super::opening::finish(app.tasks.ctx(), &id);
-                    if let Err(err) = result {
-                        app.toasts.error(err);
-                    }
-                },
-            );
-        }
-        HostKind::Desktop => {
-            let theme = theme.to_string();
-            let id = item.id.clone();
-            app.tasks.run(async move { client.onlyoffice_ticket(&item.id, &theme).await }, move |app, result| {
-                super::opening::finish(app.tasks.ctx(), &id);
-                match result {
-                    Ok(url) => app.host.open_url(&url),
-                    Err(err) => app.fail(generation, &err),
-                }
-            });
-        }
     }
 }
 
@@ -158,7 +112,14 @@ mod tests {
     fn unsupported_files_say_so_instead_of_downloading() {
         assert_eq!(no_preview("backup.zip"), "No preview for .zip files. Use Download.");
         assert_eq!(no_preview("Makefile"), "No preview for this file. Use Download.");
-        assert!(is_document("Report.DOCX"));
+    }
+
+    #[test]
+    fn word_files_open_in_tma_office() {
+        assert_eq!(office_page("Report.DOCX", true), Some("word/edit"));
+        assert_eq!(office_page("Report.docx", false), Some("word/view"));
+        assert_eq!(office_page("Old.doc", true), Some("word/view"), "the editor cannot write it");
+        assert_eq!(office_page("Budget.xlsx", true), None);
     }
 
     #[test]

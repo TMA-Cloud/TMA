@@ -3,9 +3,9 @@
 use serde_json::{Value, json};
 use tma_core::api::{
     ActiveClients, ActivitySettings, AdminUserPage, CloudDriveConfig, CreateSubUserRequest, KnownProxies,
-    MaxUploadSize, MessageResponse, OnlyOfficeSettings, OrphanDeleteReport, OrphanReport, SignupStatus,
-    StorageSettingsInput, StorageSettingsSummary, StorageStatus, StorageTestResult, StorageUsage, SubUserEnvelope,
-    SubUserList, UpdateSubUserRequest, UrlSetting, Versions,
+    MaxUploadSize, MessageResponse, OrphanDeleteReport, OrphanReport, SignupStatus, StorageSettingsInput,
+    StorageSettingsSummary, StorageStatus, StorageTestResult, StorageUsage, SubUserEnvelope, SubUserList,
+    UpdateSubUserRequest, UrlSetting, Versions,
 };
 
 use crate::error::{ApiError, ApiResult};
@@ -58,20 +58,6 @@ impl Client {
 
     pub async fn set_cloud_drive_save_only(&self, save_only: bool) -> ApiResult<CloudDriveConfig> {
         self.put("/api/user/cloud-drive-config", &json!({ "saveOnly": save_only })).await
-    }
-
-    pub async fn onlyoffice_configured(&self) -> ApiResult<bool> {
-        let v: Value = self.get("/api/user/onlyoffice-configured").await?;
-        Ok(v.get("configured").and_then(Value::as_bool).unwrap_or(false))
-    }
-
-    pub async fn onlyoffice_config(&self) -> ApiResult<OnlyOfficeSettings> {
-        self.get("/api/user/onlyoffice-config").await
-    }
-
-    /// An empty URL turns the integration off; a blank secret keeps the saved one.
-    pub async fn save_onlyoffice_config(&self, url: &str, jwt_secret: Option<&str>) -> ApiResult<OnlyOfficeSettings> {
-        self.put("/api/user/onlyoffice-config", &json!({ "url": url, "jwtSecret": jwt_secret })).await
     }
 
     pub async fn share_base_url(&self) -> ApiResult<UrlSetting> {

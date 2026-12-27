@@ -4,7 +4,7 @@ use egui::{Key, Modifiers};
 use serde_json::json;
 use tma_ui::HostKind;
 
-use crate::server::Server;
+use crate::server::{Server, item};
 use crate::window::Window;
 
 const BOTH: [HostKind; 2] = [HostKind::Web, HostKind::Desktop];
@@ -248,33 +248,32 @@ fn starring_reaches_the_starred_list() {
 #[test]
 fn each_app_opens_files_its_own_way() {
     let server = Server::start();
+    server.state().files.push(item("letter", "Letter.docx", None));
     let mut desktop = Window::signed_in(HostKind::Desktop, &server);
-    for name in ["Budget.xlsx", "Holiday.png", "Backup.zip"] {
+    for name in ["Letter.docx", "Budget.xlsx", "Holiday.png", "Backup.zip"] {
         desktop.double_click(name);
         assert_eq!(desktop.computer.lock().unwrap().edited.last().unwrap(), name);
         // Nothing else opens for the rest of this double-click's time.
         desktop.frames(20);
     }
-    assert!(!server.asked("GET /api/onlyoffice/config/sheet?theme=light"));
+    assert!(desktop.computer.lock().unwrap().opened_urls.is_empty());
 
     let mut web = Window::signed_in(HostKind::Web, &server);
     web.double_click("Backup.zip");
     web.see("No preview for .zip files. Use Download.");
     web.frames(20);
     web.double_click("Budget.xlsx");
-    web.until("the editor", |_| server.asked("GET /api/onlyoffice/config/sheet?theme=light"));
+    web.see("No preview for .xlsx files. Use Download.");
+    web.frames(20);
+    web.double_click("Letter.docx");
+    let edit = format!("{}/office/word/edit/?file=letter", server.base);
+    web.until("the editor", |w| w.computer.lock().unwrap().opened_urls == [edit.clone()]);
     web.frames(20);
     web.double_click("Holiday.png");
     web.until("the picture", |_| {
         server.state().requests.iter().any(|(r, _)| r.starts_with("GET /api/files/photo/download"))
     });
     assert!(web.computer.lock().unwrap().edited.is_empty());
-    // Without a document server the browser cannot show a document either.
-    server.state().onlyoffice = false;
-    let mut web = Window::signed_in(HostKind::Web, &server);
-    web.frames(20);
-    web.double_click("Budget.xlsx");
-    web.see("No preview for .xlsx files. Use Download.");
 }
 
 /// On a phone neither a long name nor who opened the file is cut in the middle of a letter.
