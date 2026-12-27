@@ -78,16 +78,6 @@ pub fn retry_after(attempts: u32, first: std::time::Duration, cap: std::time::Du
     first.saturating_mul(1u32.checked_shl(attempts.saturating_sub(1)).unwrap_or(u32::MAX)).min(cap)
 }
 
-/// The name a refused save is kept under, beside the file: "Report (conflicted copy
-/// 2026-10-15 1946).xlsx", as OneDrive and Dropbox name theirs.
-pub fn conflict_name(name: &str, when: &str) -> String {
-    let (stem, ext) = match name.rfind('.') {
-        Some(dot) if dot > 0 => (&name[..dot], &name[dot..]),
-        _ => (name, ""),
-    };
-    format!("{stem} (conflicted copy {when}){ext}")
-}
-
 /// Lock and scratch files apps keep beside a document; never uploaded.
 pub fn is_local_only(name: &str) -> bool {
     let lower = name.to_lowercase();
@@ -353,10 +343,7 @@ mod tests {
     }
 
     #[test]
-    fn conflicted_copies_keep_the_extension() {
-        assert_eq!(conflict_name("Report.xlsx", "2026-10-15 1946"), "Report (conflicted copy 2026-10-15 1946).xlsx");
-        assert_eq!(conflict_name("Makefile", "d"), "Makefile (conflicted copy d)");
-        assert_eq!(conflict_name(".env", "d"), ".env (conflicted copy d)");
+    fn a_save_names_the_version_it_came_from() {
         assert_eq!((base(0), base(3)), (None, Some(3)));
     }
 }

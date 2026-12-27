@@ -78,7 +78,7 @@ impl Shared {
             Ok(_) => Ok(Saved::Replaced),
             Err(err) if err == CONFLICT => {
                 let when = jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H%M").to_string();
-                let copy = sync_plan::conflict_name(server_name, &when);
+                let copy = tma_core::names::conflict_name(server_name, &when);
                 backend.upload(folder.id.as_deref(), &copy, path)?;
                 log::warn!(
                     "[drive] {} changed on the server since it was opened; kept this edit as {copy}",

@@ -59,6 +59,7 @@ async fn sessions_can_be_seen_and_ended() {
 
     // The token is dead after signing out, not merely forgotten by the app.
     let token = here.session_token().unwrap();
+    assert_eq!(here.session_user(), Some(here.profile().await.unwrap().id));
     here.logout().await.unwrap();
     let copy = server.client();
     copy.restore_session(&token);

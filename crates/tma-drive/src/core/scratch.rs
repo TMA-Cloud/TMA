@@ -200,16 +200,19 @@ impl Core {
         let id = match target {
             // Checked against the version the app opened the document at.
             Some(id) => {
-                match self.save_over(to, &id, parent.id.as_deref(), &server_name, staging, self.opened_version(to))? {
-                    Saved::Replaced(_) => id,
-                    Saved::Copy(_) => {
+                match self.save_over(&id, parent.id.as_deref(), &server_name, staging, self.opened_version(to))? {
+                    Saved::Replaced(version) => {
+                        self.remember_opened(to, version);
+                        id
+                    }
+                    Saved::Copy(..) => {
                         self.untrack_empty(to);
                         self.invalidate(&parent.path);
                         return Ok(());
                     }
                 }
             }
-            None => self.backend.upload(parent.id.as_deref(), &server_name, staging)?,
+            None => self.backend.upload(parent.id.as_deref(), &server_name, staging)?.0,
         };
         self.untrack_empty(to);
         self.track_created(to, &id);

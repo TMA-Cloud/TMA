@@ -118,6 +118,15 @@ impl Client {
             .map(String::from)
     }
 
+    /// Whose session it is, which the token says itself: known without asking the server.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn session_user(&self) -> Option<String> {
+        use base64::Engine;
+        let token = self.session_token()?;
+        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(token.split('.').nth(1)?).ok()?;
+        serde_json::from_slice::<serde_json::Value>(&claims).ok()?["id"].as_str().map(String::from)
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub fn restore_session(&self, token: &str) {
         if let Ok(url) = url::Url::parse(&self.inner.base) {

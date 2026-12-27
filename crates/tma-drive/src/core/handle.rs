@@ -22,6 +22,10 @@ pub struct State {
     /// Received at least one write (a bare create is only a placeholder).
     written: bool,
     deleted: bool,
+    /// Holds all its app has to save: nothing was read from the server for it.
+    pub(super) whole: bool,
+    /// Its saves go to a conflicted copy, no longer to the file at its path.
+    pub(super) copied: bool,
     pub(super) parent: Option<Node>,
     /// A scratch file (see `scratch.rs`): its contents stay here and never upload.
     scratch: bool,
@@ -46,6 +50,8 @@ impl Handle {
                 is_new,
                 written: false,
                 deleted: false,
+                whole: is_new,
+                copied: false,
                 parent,
                 scratch: false,
             }),
@@ -172,10 +178,13 @@ impl Core {
         }
         let local = state.local.clone().unwrap_or_else(|| self.new_staging_file());
         match &state.node.id {
-            Some(id) => self.backend.download(id, &local).map_err(|e| {
-                log::warn!("download failed: {e}");
-                FsError::NotFound
-            })?,
+            Some(id) => {
+                self.backend.download(id, &local).map_err(|e| {
+                    log::warn!("download failed: {e}");
+                    FsError::NotFound
+                })?;
+                self.read_again(&state.node.path);
+            }
             None => {
                 File::create(&local).map_err(io)?;
             }
@@ -200,6 +209,7 @@ impl Core {
                 }
                 state.local = Some(local);
                 state.file = Some(file);
+                state.whole = true;
             }
         }
         state.dirty = true;
@@ -279,6 +289,22 @@ impl Core {
         Ok(())
     }
 
+    /// An app closed the file: upload what it wrote, so it hears if that fails. Other
+    /// descriptors may still have it open; a file not written yet waits for `cleanup`.
+    pub fn flush(&self, handle: &Handle) -> FsResult<()> {
+        let mut state = lock(&handle.state);
+        if handle.is_dir || state.scratch || state.deleted || !state.dirty || !state.written {
+            return Ok(());
+        }
+        if let Some(file) = &state.file {
+            file.sync_all().map_err(io)?;
+        }
+        self.upload_back(&mut state).map_err(FsError::Io)?;
+        state.dirty = false;
+        self.saved(&mut state);
+        Ok(())
+    }
+
     /// The last handle closed: delete if asked, else upload changes.
     pub fn cleanup(&self, handle: &Handle, delete: bool) {
         let mut state = lock(&handle.state);
@@ -294,13 +320,15 @@ impl Core {
             return;
         }
         if delete {
-            if let Some(id) = &state.node.id
-                && let Err(err) = self.backend.delete(id)
-            {
+            let path = state.node.path.clone();
+            // First, or one sent just after the file is gone would make it again.
+            let kept = self.set_aside(&path);
+            let deleted = state.node.id.as_ref().map_or(Ok(()), |id| self.backend.delete(id));
+            if let Err(err) = &deleted {
                 log::warn!("delete failed: {err}");
             }
+            self.settle(kept, deleted.is_ok());
             state.deleted = true;
-            let path = state.node.path.clone();
             self.forget_subtree(&path);
             self.invalidate(&paths::parent(&path).unwrap_or_else(|| paths::ROOT.into()));
             return;
@@ -308,9 +336,7 @@ impl Core {
         if !state.dirty || state.deleted {
             return;
         }
-        if let Some(file) = state.file.take() {
-            let _ = file.sync_all();
-        }
+        let synced = state.file.take().is_none_or(|file| file.sync_all().is_ok());
         let staged = state.local.as_ref().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0);
         let path = state.node.path.clone();
         if state.is_new && !state.written && staged == 0 {
@@ -318,8 +344,11 @@ impl Core {
             self.track_empty(&path);
         } else {
             match self.upload_back(&mut state) {
-                Ok(()) => self.untrack_empty(&path),
-                Err(err) => log::warn!("upload failed for {path}: {err}"),
+                Ok(()) => self.saved(&mut state),
+                Err(err) => {
+                    log::warn!("upload failed for {path}: {err}");
+                    self.keep_unsaved(&mut state, synced);
+                }
             }
         }
         state.dirty = false;
@@ -334,79 +363,5 @@ impl Core {
         if let Some(local) = state.local.take() {
             let _ = std::fs::remove_file(local);
         }
-    }
-
-    /// Rename or move; an item already at the destination is replaced (moved to the trash).
-    pub fn rename(&self, from: &str, to: &str) -> FsResult<()> {
-        let (from, to) = (paths::normalize(from), paths::normalize(to));
-        if self.scratch(&from).is_some() {
-            return self.rename_scratch(&from, &to);
-        }
-        let node = self.resolve(&from)?.ok_or(FsError::NotFound)?;
-        if !node.is_folder
-            && let Some(id) = node.id.as_deref()
-            && scratch::is_scratch_name(&to)
-            && !scratch::is_scratch_name(&from)
-        {
-            // An editor's save backup: see `scratch.rs`.
-            self.stash_backup(&node, id, &to);
-            return Ok(());
-        }
-        let old_parent = paths::parent(&from).unwrap_or_else(|| paths::ROOT.into());
-        let new_parent = paths::parent(&to).ok_or(FsError::AccessDenied)?;
-        let new_name = paths::leaf(&to).to_string();
-        let Some(id) = node.id.clone() else {
-            // A local placeholder only moves locally.
-            self.untrack_empty(&from);
-            self.untrack_empty(&to);
-            self.track_empty(&to);
-            self.invalidate(&old_parent);
-            self.invalidate(&new_parent);
-            return Ok(());
-        };
-        if !paths::is_safe_name(&new_name) {
-            return Err(FsError::AccessDenied);
-        }
-        self.untrack_empty(&to);
-        let dest_parent = self.resolve(&new_parent)?;
-        let dest_parent_id = dest_parent.as_ref().and_then(|p| p.id.clone());
-        let conflict = match self.created_id(&to) {
-            Some(cid) if cid != id => Some(cid),
-            Some(_) => None,
-            None => self
-                .find_child(dest_parent_id.as_deref(), &new_name, node.is_folder)?
-                .map(|e| e.id)
-                .filter(|cid| *cid != id),
-        };
-        let moves = paths::key(&old_parent) != paths::key(&new_parent);
-        if moves && !dest_parent.as_ref().is_some_and(|p| p.is_folder) {
-            return Err(FsError::PathNotFound);
-        }
-        if let Some(conflict) = &conflict {
-            if let Err(err) = self.backend.delete(conflict) {
-                log::warn!("rename: could not replace the existing item: {err}");
-            }
-            lock(&self.created).remove(&paths::key(&to));
-        }
-        let fail = |err: String| {
-            log::warn!("rename failed: {err}");
-            // Nothing took its place, so it comes back.
-            if let Some(Err(err)) = conflict.as_ref().map(|id| self.backend.restore(id)) {
-                log::warn!("rename: the item it would have replaced stays in the trash: {err}");
-            }
-            FsError::AccessDenied
-        };
-        if moves {
-            self.backend.move_to(&id, dest_parent_id.as_deref()).map_err(fail)?;
-            self.invalidate(&new_parent);
-        }
-        if paths::leaf(&from) != new_name {
-            self.backend.rename(&id, &self.to_server_name(&new_name)).map_err(fail)?;
-        }
-        self.rekey_subtree(&from, &to);
-        self.track_created(&to, &id);
-        self.invalidate(&old_parent);
-        self.invalidate(&new_parent);
-        Ok(())
     }
 }

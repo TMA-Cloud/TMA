@@ -38,7 +38,8 @@ impl From<FsError> for Errno {
 pub struct CloudFuse {
     core: Arc<Core>,
     inodes: Mutex<IdTable>,
-    handles: Mutex<HashMap<u64, Arc<Handle>>>,
+    /// Open files, each with the process that opened it.
+    handles: Mutex<HashMap<u64, (Arc<Handle>, u32)>>,
     next_fh: Mutex<u64>,
     uid: u32,
     gid: u32,
@@ -46,6 +47,12 @@ pub struct CloudFuse {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The process a thread belongs to: the kernel names the thread that asks.
+fn process(thread: u32) -> u32 {
+    let status = std::fs::read_to_string(format!("/proc/{thread}/status")).unwrap_or_default();
+    status.lines().find_map(|l| l.strip_prefix("Tgid:")?.trim().parse().ok()).unwrap_or(thread)
 }
 
 fn system_time(at: jiff::Timestamp) -> SystemTime {
@@ -89,16 +96,16 @@ impl CloudFuse {
         Ok(paths::join(&self.path(parent)?, name))
     }
 
-    fn store(&self, handle: Handle) -> (u64, Arc<Handle>) {
+    fn store(&self, handle: Handle, req: &Request) -> (u64, Arc<Handle>) {
         let mut next = lock(&self.next_fh);
         *next += 1;
         let handle = Arc::new(handle);
-        lock(&self.handles).insert(*next, handle.clone());
+        lock(&self.handles).insert(*next, (handle.clone(), process(req.pid())));
         (*next, handle)
     }
 
     fn handle(&self, fh: FileHandle) -> Result<Arc<Handle>, Errno> {
-        lock(&self.handles).get(&fh.0).cloned().ok_or(Errno::EBADF)
+        lock(&self.handles).get(&fh.0).map(|(handle, _)| handle.clone()).ok_or(Errno::EBADF)
     }
 
     fn entry_for(&self, path: &str) -> Result<FileAttr, Errno> {
@@ -109,7 +116,11 @@ impl CloudFuse {
 
     /// Delete the item at `path` (to the trash), refusing a non-empty folder for rmdir.
     fn remove(&self, path: &str, folder: bool) -> Result<(), Errno> {
-        let handle = self.core.open(path)?;
+        let handle = match self.core.open(path) {
+            // Never saved, only kept to be sent again.
+            Err(FsError::NotFound) if self.core.drop_unsaved(&paths::normalize(path)) => return Ok(()),
+            handle => handle?,
+        };
         if folder {
             self.core.can_delete(&handle)?;
         }
@@ -226,13 +237,13 @@ impl Filesystem for CloudFuse {
         }
     }
 
-    fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, _kill_suid_gid: bool, reply: ReplyOpen) {
+    fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, _kill_suid_gid: bool, reply: ReplyOpen) {
         let result = self.path(ino).and_then(|path| {
             let handle = self.core.open(&path)?;
             if flags.0 & libc::O_TRUNC != 0 {
                 self.core.overwrite(&handle)?;
             }
-            Ok(self.store(handle).0)
+            Ok(self.store(handle, req).0)
         });
         match result {
             Ok(fh) => reply.opened(FileHandle(fh), FopenFlags::empty()),
@@ -287,8 +298,16 @@ impl Filesystem for CloudFuse {
         }
     }
 
-    fn flush(&self, _req: &Request, _ino: INodeNo, _fh: FileHandle, _lock: LockOwner, reply: ReplyEmpty) {
-        reply.ok();
+    fn flush(&self, req: &Request, _ino: INodeNo, fh: FileHandle, _lock: LockOwner, reply: ReplyEmpty) {
+        // Every program started with this file as its output closes it too, the opener for good.
+        if lock(&self.handles).get(&fh.0).is_some_and(|(_, opener)| *opener != process(req.pid())) {
+            return reply.ok();
+        }
+        // What this returns is what close() returns; nobody hears about a failure in release.
+        match self.handle(fh).and_then(|h| self.core.flush(&h).map_err(Errno::from)) {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(e),
+        }
     }
 
     fn release(
@@ -301,7 +320,8 @@ impl Filesystem for CloudFuse {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        if let Some(handle) = lock(&self.handles).remove(&fh.0) {
+        let closed = lock(&self.handles).remove(&fh.0);
+        if let Some((handle, _)) = closed {
             self.core.cleanup(&handle, false);
             self.core.close(&handle);
         }
@@ -346,7 +366,7 @@ impl Filesystem for CloudFuse {
 
     fn create(
         &self,
-        _req: &Request,
+        req: &Request,
         parent: INodeNo,
         name: &OsStr,
         _mode: Mode,
@@ -362,7 +382,7 @@ impl Filesystem for CloudFuse {
             let node = handle.node();
             let ino = lock(&self.inodes).id(&node.path);
             let attr = self.attr(ino, &node, 0);
-            Ok((self.store(handle).0, attr))
+            Ok((self.store(handle, req).0, attr))
         });
         match result {
             Ok((fh, attr)) => reply.created(&TTL, &attr, Generation(0), FileHandle(fh), FopenFlags::empty()),
@@ -416,5 +436,6 @@ pub fn mount(core: Arc<Core>, label: &str, at: Option<&str>) -> Result<Mounted, 
     ];
     let session =
         fuser::spawn_mount(fs, &point, &config).map_err(|e| format!("Cannot mount at {}: {e}", point.display()))?;
+    core.keep_retrying();
     Ok(Mounted { _session: session, mount_point: point.display().to_string(), core })
 }

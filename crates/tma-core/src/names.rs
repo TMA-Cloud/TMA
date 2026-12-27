@@ -83,6 +83,16 @@ pub fn numbered_name(name: &str, counter: u32, is_file: bool) -> String {
     }
 }
 
+/// The name a refused save is kept under, beside the file: "Report (conflicted copy
+/// 2026-10-15 1946).xlsx", as OneDrive and Dropbox name theirs.
+pub fn conflict_name(name: &str, when: &str) -> String {
+    let (stem, ext) = match name.rfind('.') {
+        Some(dot) if dot > 0 => (&name[..dot], &name[dot..]),
+        _ => (name, ""),
+    };
+    format!("{stem} (conflicted copy {when}){ext}")
+}
+
 /// Whether `name` is already taken among `names`, ignoring case as Windows and macOS do.
 pub fn is_taken<'a>(name: &str, names: impl IntoIterator<Item = &'a str>) -> bool {
     let wanted = name.trim().to_lowercase();
@@ -167,6 +177,16 @@ pub fn windows_to_server(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn conflicted_copies_keep_the_extension() {
+        assert_eq!(
+            super::conflict_name("Report.xlsx", "2026-10-15 1946"),
+            "Report (conflicted copy 2026-10-15 1946).xlsx"
+        );
+        assert_eq!(super::conflict_name("Makefile", "d"), "Makefile (conflicted copy d)");
+        assert_eq!(super::conflict_name(".env", "d"), ".env (conflicted copy d)");
+    }
+
     #[test]
     fn free_names_count_up_past_clashes() {
         let names = ["New folder", "new folder (2)", "Other"];

@@ -110,6 +110,7 @@ pub fn mount(core: Arc<Core>, _label: &str, at: Option<&str>) -> Result<Mounted,
         server.abort();
         return Err(format!("Cannot mount at {point_str}: {err}"));
     }
+    core.keep_retrying();
     Ok(Mounted { mount_point: point_str, core, inner, server, stop })
 }
 

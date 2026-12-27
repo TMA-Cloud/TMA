@@ -233,7 +233,11 @@ fn run(
     let backend: Arc<dyn tma_drive::Backend> = Arc::new(tma_drive::ClientBackend::new(client.clone()));
     // Windows refuses some characters in names; they map to look-alikes and back.
     let core = match tma_drive::Core::new(backend.clone(), staging, cfg!(windows)) {
-        Ok(core) => Arc::new(core),
+        // The system may empty the cache folder, and a kept save can be the only copy there is.
+        Ok(core) => Arc::new(match dirs::data_local_dir() {
+            Some(data) => core.keep_in(data.join(crate::profile::name()).join("unsaved")),
+            None => core,
+        }),
         Err(err) => {
             set(status, Status::Failed(err.to_string()));
             return;

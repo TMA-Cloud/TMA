@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use jiff::Timestamp;
 
 use super::*;
-use crate::backend::{Backend, BackendResult, CONFLICT, Entry, Lock, Space};
+use crate::backend::{Backend, BackendResult, CONFLICT, Entry, GONE, Lock, Space};
 
 /// parent, name, is_folder, bytes
 type Item = (Option<String>, String, bool, Vec<u8>);
@@ -26,6 +26,10 @@ struct Mock {
     trash: Mutex<HashMap<String, Item>>,
     /// Refuses whatever changes a file while set, as a server out of reach or out of space does.
     failing: std::sync::atomic::AtomicBool,
+    /// Runs once an upload has arrived, before the drive hears of it.
+    uploaded: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once an item is in the trash, before the drive hears of it.
+    deleted: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Mock {
@@ -83,13 +87,17 @@ impl Backend for Mock {
     fn download_with(&self, id: &str, sink: &mut (dyn FnMut(&[u8]) -> Result<(), String> + Send)) -> BackendResult<()> {
         sink(&self.bytes(id))
     }
-    fn upload(&self, parent: Option<&str>, name: &str, src: &Path) -> BackendResult<String> {
+    fn upload(&self, parent: Option<&str>, name: &str, src: &Path) -> BackendResult<(String, i64)> {
         self.up()?;
         *self.uploads.lock().unwrap() += 1;
         let id = self.id();
         let data = std::fs::read(src).map_err(|e| e.to_string())?;
         self.items.lock().unwrap().insert(id.clone(), (parent.map(String::from), name.into(), false, data));
-        Ok(id)
+        let meanwhile = self.uploaded.lock().unwrap().take();
+        if let Some(meanwhile) = meanwhile {
+            meanwhile();
+        }
+        Ok((id, 1))
     }
     fn replace(&self, id: &str, _name: &str, src: &Path, base: Option<i64>) -> BackendResult<i64> {
         self.up()?;
@@ -97,7 +105,7 @@ impl Backend for Mock {
             return Err(CONFLICT.into());
         }
         let data = std::fs::read(src).map_err(|e| e.to_string())?;
-        self.items.lock().unwrap().get_mut(id).ok_or("missing")?.3 = data;
+        self.items.lock().unwrap().get_mut(id).ok_or(GONE)?.3 = data;
         let next = self.version(id) + 1;
         self.versions.lock().unwrap().insert(id.to_string(), next);
         Ok(next)
@@ -126,11 +134,21 @@ impl Backend for Mock {
         self.items.lock().unwrap().get_mut(id).ok_or("missing")?.0 = parent.map(String::from);
         Ok(())
     }
+    fn current_version(&self, id: &str) -> BackendResult<Option<i64>> {
+        self.up()?;
+        Ok(self.items.lock().unwrap().contains_key(id).then(|| self.version(id)))
+    }
     fn delete(&self, id: &str) -> BackendResult<()> {
+        self.up()?;
         if let Some(item) = self.items.lock().unwrap().remove(id) {
             self.trash.lock().unwrap().insert(id.to_string(), item);
         }
-        Ok(())
+        let meanwhile = self.deleted.lock().unwrap().take();
+        if let Some(meanwhile) = meanwhile {
+            meanwhile();
+        }
+        // The answer may still get lost.
+        self.up()
     }
     fn restore(&self, id: &str) -> BackendResult<()> {
         let item = self.trash.lock().unwrap().remove(id).ok_or("missing")?;
@@ -249,7 +267,492 @@ fn temp_then_rename_over_existing() {
 }
 
 /// The app hears that a save failed, and what it wrote is kept and goes up later.
+#[test]
+fn a_save_that_fails_is_reported_and_kept() {
+    let (mock, core, dir) = setup();
+    save(&core, "\\a.txt", b"first");
+    let id = mock.find(None, "a.txt").unwrap();
+    mock.fail(true);
+    for (path, data) in [("\\a.txt", b"second"), ("\\b.txt", b"newone")] {
+        let h = core.open(path).or_else(|_| core.create(path, false)).unwrap();
+        core.write(&h, 0, data, false, false).unwrap();
+        assert!(matches!(core.flush(&h), Err(FsError::Io(_))), "{path}: close() must not report success");
+        core.cleanup(&h, false);
+        core.close(&h);
+    }
+    core.retry_unsaved();
+    assert_eq!(mock.bytes(&id), b"first");
+
+    // The app was closed before the server came back; another account's saves are not ours to send.
+    mock.fail(false);
+    let kept = dir.0.join("unsaved");
+    std::fs::write(kept.join("other.txt"), "bob\n\n0\n\\c.txt").unwrap();
+    std::fs::write(kept.join("other.data"), b"bob's").unwrap();
+    let again = Core::new(mock.clone(), dir.0.clone(), true).unwrap();
+    again.retry_unsaved();
+    assert_eq!(mock.bytes(&id), b"second");
+    assert_eq!(mock.bytes(&mock.find(None, "b.txt").unwrap()), b"newone");
+    assert_eq!(names(&mock), ["a.txt", "b.txt"]);
+    assert_eq!(std::fs::read_dir(&kept).unwrap().count(), 2, "only the other account's is left");
+}
+
+#[test]
+fn a_kept_save_never_overwrites_a_newer_one() {
+    let (mock, core, _d) = setup();
+    save(&core, "\\a.txt", b"first");
+    let id = mock.find(None, "a.txt").unwrap();
+    core.invalidate_all();
+    let h = core.open("\\a.txt").unwrap();
+    core.write(&h, 0, b"mine!", false, false).unwrap();
+    mock.fail(true);
+    core.cleanup(&h, false);
+    core.close(&h);
+    mock.fail(false);
+    someone_else_saves(&mock, &id, b"theirs");
+    core.retry_unsaved();
+    assert_eq!(mock.bytes(&id), b"theirs");
+    assert_eq!(conflicted_copy(&mock).as_deref(), Some(&b"mine!"[..]));
+}
+
+/// Write to a file, new or there already, as an app that opens it for each save does.
+fn save_again(core: &Core, path: &str, data: &[u8], read: bool) {
+    let h = core.open(path).or_else(|_| core.create(path, false)).unwrap();
+    if read {
+        core.read(&h, 0, &mut [0; 64]).unwrap();
+    }
+    core.overwrite(&h).unwrap();
+    core.write(&h, 0, data, false, false).unwrap();
+    core.cleanup(&h, false);
+    core.close(&h);
+}
+
+fn kept(dir: &tempdir::Dir) -> usize {
+    std::fs::read_dir(dir.0.join("unsaved")).map_or(0, |d| d.count() / 2)
+}
+
+/// Fifty autosaves while the server refuses are one document, not fifty conflicted copies of it.
+#[test]
+fn the_newest_kept_save_of_a_file_wins() {
+    let (mock, core, dir) = setup();
+    save(&core, "\\a.txt", b"v1");
+    let id = mock.find(None, "a.txt").unwrap();
+    core.invalidate_all();
+    mock.fail(true);
+    for data in [b"one", b"two", b"six"] {
+        save_again(&core, "\\a.txt", data, false);
+    }
+    assert_eq!(kept(&dir), 1);
+    // Read again, it shows the server's contents: what is saved now does not hold the kept edits.
+    save_again(&core, "\\a.txt", b"new", true);
+    assert_eq!(kept(&dir), 2);
+    mock.fail(false);
+    core.retry_unsaved();
+    assert_eq!(mock.bytes(&id), b"six");
+    assert_eq!(conflicted_copy(&mock).as_deref(), Some(&b"new"[..]));
+}
+
+#[test]
+fn a_kept_save_follows_its_file() {
+    let (mock, core, dir) = setup();
+    let folder = mock.mkdir(None, "Work").unwrap();
+    for name in ["kept", "gone", "away"] {
+        save(&core, &format!("\\Work\\{name}.txt"), b"v1");
+    }
+    core.invalidate_all();
+    mock.fail(true);
+    for name in ["kept", "gone", "away", "new"] {
+        save_again(&core, &format!("\\Work\\{name}.txt"), name.as_bytes(), false);
+    }
+    mock.fail(false);
+    let h = core.open("\\Work\\gone.txt").unwrap();
+    core.cleanup(&h, true);
+    core.close(&h);
+    core.rename("\\Work", "\\Job").unwrap();
+    // Renamed on the server as well, which the drive has not heard of.
+    mock.rename(&folder, "Elsewhere").unwrap();
+    core.invalidate_all();
+    core.retry_unsaved();
+    let parent = Some(folder.as_str());
+    assert_eq!(mock.bytes(&mock.find(parent, "kept.txt").unwrap()), b"kept");
+    assert_eq!(mock.bytes(&mock.find(parent, "away.txt").unwrap()), b"away");
+    assert!(mock.find(parent, "gone.txt").is_none() && mock.find(None, "gone.txt").is_none(), "deleted stays deleted");
+    assert_eq!(mock.bytes(&mock.find(None, "new.txt").unwrap()), b"new", "its folder is not to be found");
+    assert_eq!(kept(&dir), 0);
+}
+
+/// An app that empties a file and writes it anew has saved all there is: nothing older goes up later.
+#[test]
+fn a_save_that_arrives_ends_the_kept_one() {
+    let (mock, core, dir) = setup();
+    save(&core, "\\a.txt", b"v1");
+    core.invalidate_all();
+    mock.fail(true);
+    for path in ["\\a.txt", "\\new.txt"] {
+        save_again(&core, path, b"old", false);
+    }
+    assert_eq!(kept(&dir), 2);
+    mock.fail(false);
+    for path in ["\\a.txt", "\\new.txt"] {
+        save_again(&core, path, b"new", false);
+    }
+    assert_eq!(kept(&dir), 0);
+    core.retry_unsaved();
+    assert_eq!(names(&mock), ["a.txt", "new.txt"]);
+}
+
+/// A program that still has the file open from before did not see the kept edits, so they stay.
+#[test]
+fn a_kept_save_outlives_a_save_that_does_not_hold_it() {
+    let (mock, core, dir) = setup();
+    save(&core, "\\a.txt", b"v1");
+    core.invalidate_all();
+    let other = core.open("\\a.txt").unwrap();
+    core.write(&other, 0, b"other", false, false).unwrap();
+    mock.fail(true);
+    save_again(&core, "\\a.txt", b"mine!", false);
+    mock.fail(false);
+    core.cleanup(&other, false);
+    core.close(&other);
+    assert_eq!(kept(&dir), 1);
+    core.retry_unsaved();
+    assert_eq!(conflicted_copy(&mock).as_deref(), Some(&b"mine!"[..]));
+}
+
+#[test]
+fn a_kept_save_survives_every_kind_of_rename() {
+    let (mock, core, _d) = setup();
+    save(&core, "\\a.txt", b"v1");
+    let id = mock.find(None, "a.txt").unwrap();
+    let empty = core.create("\\empty.txt", false).unwrap();
+    core.cleanup(&empty, false);
+    core.close(&empty);
+    core.invalidate_all();
+    mock.fail(true);
+    save_again(&core, "\\a.txt", b"mine", false);
+    save_again(&core, "\\empty.txt", b"full", false);
+    mock.fail(false);
+    core.rename("\\a.txt", "\\a.txt").unwrap();
+    core.rename("\\empty.txt", "\\named.txt").unwrap();
+    core.retry_unsaved();
+    assert_eq!(mock.bytes(&id), b"mine", "renamed to its own name");
+    assert_eq!(names(&mock), ["a.txt", "named.txt"], "not on the server yet when it was renamed");
+}
+
+/// Deleted here while its kept save was on the way: what arrived is taken back.
+#[test]
+fn a_file_deleted_while_it_is_sent_stays_deleted() {
+    let (mock, core, dir) = setup();
+    let core = Arc::new(core);
+    mock.fail(true);
+    save_again(&core, "\\a.txt", b"mine", false);
+    mock.fail(false);
+    let deleting = core.clone();
+    *mock.uploaded.lock().unwrap() = Some(Box::new(move || {
+        assert!(deleting.drop_unsaved("\\a.txt"));
+    }));
+    core.retry_unsaved();
+    assert_eq!((names(&mock).len(), kept(&dir)), (0, 0));
+}
+
+/// The disk could not say that the new contents are on it, so what was kept before stays too.
+#[test]
+fn a_doubtful_save_does_not_replace_a_kept_one() {
+    let (mock, core, dir) = setup();
+    mock.fail(true);
+    save_again(&core, "\\a.txt", b"safe", false);
+    let h = core.create("\\a.txt", false).unwrap();
+    core.write(&h, 0, b"doubtful", false, false).unwrap();
+    core.keep_unsaved(&mut h.state.lock().unwrap(), false);
+    assert_eq!(kept(&dir), 2);
+}
+
+/// The kept save may go up at the very moment its file is deleted.
+#[test]
+fn a_kept_save_does_not_outlive_its_file() {
+    let (mock, core, dir) = setup();
+    let core = Arc::new(core);
+    save(&core, "\\a.txt", b"v1");
+    core.invalidate_all();
+    mock.fail(true);
+    save_again(&core, "\\a.txt", b"mine", false);
+    mock.fail(false);
+    let sending = core.clone();
+    *mock.deleted.lock().unwrap() = Some(Box::new(move || sending.retry_unsaved()));
+    delete(&core, "\\a.txt");
+    core.retry_unsaved();
+    assert_eq!((names(&mock).len(), kept(&dir)), (0, 0));
+}
+
+/// What arrived after its file was deleted goes to the trash, if need be after a restart.
+#[test]
+fn an_unwanted_upload_is_deleted_in_the_end() {
+    let (mock, core, dir) = setup();
+    let core = Arc::new(core);
+    mock.fail(true);
+    save_again(&core, "\\a.txt", b"mine", false);
+    mock.fail(false);
+    let (deleting, server) = (core.clone(), mock.clone());
+    *mock.uploaded.lock().unwrap() = Some(Box::new(move || {
+        assert!(deleting.drop_unsaved("\\a.txt"));
+        server.fail(true);
+    }));
+    core.retry_unsaved();
+    assert_eq!(names(&mock), ["a.txt"], "the server did not answer");
+    mock.fail(false);
+    let restarted = Core::new(mock.clone(), dir.0.clone(), true).unwrap();
+    restarted.recover_unsaved();
+    restarted.retry_unsaved();
+    assert_eq!(names(&mock).len(), 0);
+    assert_eq!(std::fs::read_dir(dir.0.join("unsaved")).unwrap().count(), 0);
+}
+
+/// Renamed while it goes up, or just before: it ends up under the new name, and only there.
+#[test]
+fn a_kept_save_renamed_while_it_is_sent_goes_by_its_new_name() {
+    let (mock, core, dir) = setup();
+    let core = Arc::new(core);
+    core.create("\\Dir", true).unwrap();
+    // An app creates it empty and writes it later, so the drive shows it already.
+    let empty = core.create("\\a.txt", false).unwrap();
+    core.cleanup(&empty, false);
+    core.close(&empty);
+    mock.fail(true);
+    save_again(&core, "\\a.txt", b"first", false);
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    save_again(&core, "\\Dir\\z.txt", b"second", false);
+    mock.fail(false);
+    let moving = core.clone();
+    *mock.uploaded.lock().unwrap() = Some(Box::new(move || {
+        moving.rename("\\a.txt", "\\b.txt").unwrap();
+        moving.rename("\\Dir", "\\New").unwrap();
+    }));
+    core.retry_unsaved();
+    core.retry_unsaved();
+    assert_eq!((names(&mock), kept(&dir)), (vec!["New".into(), "b.txt".into()], 0));
+    assert_eq!(mock.bytes(&mock.find(None, "b.txt").unwrap()), b"first");
+    assert!(mock.find(mock.find(None, "New").as_deref(), "z.txt").is_some());
+}
+
+/// Saved again while an earlier save goes up: what is sent then may not go to the trash with it.
+#[test]
+fn a_save_over_an_upload_no_longer_wanted_stays() {
+    for renamed in [false, true] {
+        let (mock, core, dir) = setup();
+        let core = Arc::new(core);
+        let empty = core.create("\\a.txt", false).unwrap();
+        core.cleanup(&empty, false);
+        core.close(&empty);
+        mock.fail(true);
+        save_again(&core, "\\a.txt", b"older", false);
+        mock.fail(false);
+        let saving = core.clone();
+        *mock.uploaded.lock().unwrap() = Some(Box::new(move || {
+            if renamed {
+                saving.rename("\\a.txt", "\\b.txt").unwrap();
+            }
+            save_again(&saving, "\\a.txt", b"newer", false);
+        }));
+        core.retry_unsaved();
+        core.retry_unsaved();
+        assert_eq!(names(&mock), if renamed { vec!["a.txt", "b.txt"] } else { vec!["a.txt"] });
+        assert_eq!(mock.bytes(&mock.find(None, "a.txt").unwrap()), b"newer");
+        assert_eq!(std::fs::read_dir(dir.0.join("unsaved")).unwrap().count(), 0);
+    }
+}
+
+/// The server did not delete the file, so its kept save is still all there is of the edits.
+#[test]
+fn a_refused_delete_keeps_the_kept_save() {
+    let (mock, core, dir) = setup();
+    save(&core, "\\a.txt", b"v1");
+    let id = mock.find(None, "a.txt").unwrap();
+    core.invalidate_all();
+    mock.fail(true);
+    save_again(&core, "\\a.txt", b"mine", false);
+    delete(&core, "\\a.txt");
+    assert_eq!(kept(&dir), 1);
+    mock.fail(false);
+    core.retry_unsaved();
+    assert_eq!((mock.bytes(&id), kept(&dir)), (b"mine".to_vec(), 0));
+}
+
+/// Saved whole after a refused delete: the older kept save is in it, as without the delete.
+#[test]
+fn a_save_after_a_refused_delete_ends_the_kept_one() {
+    let (mock, core, dir) = setup();
+    save(&core, "\\a.txt", b"v1");
+    core.invalidate_all();
+    mock.fail(true);
+    save_again(&core, "\\a.txt", b"older", false);
+    delete(&core, "\\a.txt");
+    mock.fail(false);
+    save_again(&core, "\\a.txt", b"newer", false);
+    core.retry_unsaved();
+    assert_eq!((names(&mock), kept(&dir)), (vec!["a.txt".into()], 0));
+}
+
+/// The file was deleted, but the app was killed, or the answer lost, before it knew.
+#[test]
+fn a_deleted_file_does_not_come_back() {
+    for killed in [false, true] {
+        let (mock, core, dir) = setup();
+        save(&core, "\\a.txt", b"v1");
+        core.invalidate_all();
+        mock.fail(true);
+        save_again(&core, "\\a.txt", b"mine", false);
+        mock.fail(false);
+        let (server, at) = (mock.clone(), dir.0.clone());
+        *mock.deleted.lock().unwrap() = Some(Box::new(move || {
+            if killed {
+                let restarted = Core::new(server, at, true).unwrap();
+                restarted.recover_unsaved();
+                restarted.retry_unsaved();
+            } else {
+                server.fail(true);
+            }
+        }));
+        delete(&core, "\\a.txt");
+        mock.fail(false);
+        core.retry_unsaved();
+        assert_eq!((names(&mock).len(), kept(&dir)), (0, 0), "killed: {killed}");
+    }
+}
+
+/// A folder missing under its old name may have been renamed elsewhere, so what was kept of a
+/// new file in it, which the server never had, is sent whatever came of the delete.
+#[test]
+fn a_new_file_outlives_a_refused_delete_of_its_folder() {
+    let (mock, core, dir) = setup();
+    core.create("\\Dir", true).unwrap();
+    mock.fail(true);
+    save_again(&core, "\\Dir\\new.txt", b"mine", false);
+    delete(&core, "\\Dir");
+    mock.fail(false);
+    mock.rename(&mock.find(None, "Dir").unwrap(), "Renamed").unwrap();
+    core.retry_unsaved();
+    assert_eq!((names(&mock), kept(&dir)), (vec!["Renamed".into(), "new.txt".into()], 0));
+    assert_eq!(mock.bytes(&mock.find(None, "new.txt").unwrap()), b"mine");
+}
+
+/// Killed before the unwanted upload was in the trash, the app still knows of it.
+#[test]
+fn an_unwanted_upload_is_noted_before_it_is_deleted() {
+    let (mock, core, dir) = setup();
+    let core = Arc::new(core);
+    mock.fail(true);
+    save_again(&core, "\\a.txt", b"mine", false);
+    mock.fail(false);
+    let (deleting, server, unsaved) = (core.clone(), mock.clone(), dir.0.join("unsaved"));
+    let noted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = noted.clone();
+    *mock.uploaded.lock().unwrap() = Some(Box::new(move || {
+        assert!(deleting.drop_unsaved("\\a.txt"));
+        *server.deleted.lock().unwrap() = Some(Box::new(move || {
+            let mut files = std::fs::read_dir(unsaved).unwrap().flatten();
+            seen.store(files.any(|f| f.path().extension().is_some_and(|e| e == "del")), Ordering::Relaxed);
+        }));
+    }));
+    core.retry_unsaved();
+    assert!(noted.load(Ordering::Relaxed));
+    assert_eq!(std::fs::read_dir(dir.0.join("unsaved")).unwrap().count(), 0);
+}
+
+/// Cut off between the steps of keeping or sending, nothing is forgotten and nothing is retried for ever.
+#[test]
+fn half_kept_saves_are_picked_up() {
+    let (mock, core, dir) = setup();
+    let unsaved = dir.0.join("unsaved");
+    std::fs::create_dir_all(&unsaved).unwrap();
+    std::fs::write(unsaved.join("1.tmp"), "ada\n\n0\n\\a.txt").unwrap();
+    std::fs::write(unsaved.join("1.data"), b"mine").unwrap();
+    std::fs::write(unsaved.join("2.txt"), "ada\n\n0\n\\sent.txt").unwrap();
+    // Copied from another disk, and not to the end.
+    std::fs::write(unsaved.join("3.tmp"), "ada\n\n0\n\\half.txt").unwrap();
+    std::fs::write(unsaved.join("3.part"), b"ha").unwrap();
+    core.recover_unsaved();
+    core.retry_unsaved();
+    assert_eq!(mock.bytes(&mock.find(None, "a.txt").unwrap()), b"mine");
+    assert_eq!(names(&mock), ["a.txt"]);
+    assert_eq!(std::fs::read_dir(&unsaved).unwrap().count(), 0);
+}
+
+#[test]
+fn a_refused_save_is_not_sent_every_time() {
+    let (mock, core, dir) = setup();
+    mock.fail(true);
+    save_again(&core, "\\big.bin", b"too big", false);
+    core.retry_unsaved();
+    mock.fail(false);
+    core.retry_unsaved();
+    assert_eq!((names(&mock).len(), kept(&dir)), (0, 1), "it waits longer after each refusal");
+}
+
+/// A new file has a version too: one open file may be saved more than once.
+#[test]
+fn a_new_files_second_save_never_overwrites_someone_elses() {
+    let (mock, core, _d) = setup();
+    let h = core.create("\\new.txt", false).unwrap();
+    core.write(&h, 0, b"one", false, false).unwrap();
+    core.flush(&h).unwrap();
+    let id = mock.find(None, "new.txt").unwrap();
+    someone_else_saves(&mock, &id, b"theirs");
+    core.write(&h, 0, b"two", false, false).unwrap();
+    core.flush(&h).unwrap();
+    assert_eq!(mock.bytes(&id), b"theirs");
+    assert_eq!(conflicted_copy(&mock).as_deref(), Some(&b"two"[..]));
+}
+
+/// What a conflicted copy is at says nothing about the file it stands beside.
+#[test]
+fn saving_a_conflicted_copy_again_never_lets_the_next_save_over_the_file() {
+    let (mock, core, _d) = setup();
+    save(&core, "\\a.docx", b"v1");
+    let id = mock.find(None, "a.docx").unwrap();
+    core.invalidate_all();
+    let h = core.open("\\a.docx").unwrap();
+    core.write(&h, 0, b"mine 1", false, false).unwrap();
+    someone_else_saves(&mock, &id, b"theirs");
+    core.flush(&h).unwrap();
+    core.write(&h, 0, b"mine 2", false, false).unwrap();
+    core.flush(&h).unwrap();
+    assert_eq!(conflicted_copy(&mock).as_deref(), Some(&b"mine 2"[..]));
+    // An app that saves by renaming a new file over it goes by the version it was opened at.
+    save(&core, "\\~WRD0001.tmp", b"mine 3");
+    core.rename("\\~WRD0001.tmp", "\\a.docx").unwrap();
+    assert_eq!(mock.bytes(&id), b"theirs");
+}
+
 /// close() on a copied descriptor flushes too, so one open file may be saved several times.
+#[test]
+fn flushing_sends_only_what_changed() {
+    let (mock, core, _d) = setup();
+    let h = core.create("\\log.txt", false).unwrap();
+    core.flush(&h).unwrap();
+    assert!(mock.find(None, "log.txt").is_none(), "an empty new file waits for its contents");
+    core.write(&h, 0, b"one", false, false).unwrap();
+    core.flush(&h).unwrap();
+    core.flush(&h).unwrap();
+    let id = mock.find(None, "log.txt").unwrap();
+    assert_eq!(mock.version(&id), 1);
+    core.write(&h, 3, b" two", false, false).unwrap();
+    core.cleanup(&h, false);
+    core.close(&h);
+    assert_eq!(mock.bytes(&id), b"one two");
+    assert_eq!(names(&mock), ["log.txt"]);
+
+    // Refused once, the rest of the edits belong to the conflicted copy as well.
+    core.invalidate_all();
+    let h = core.open("\\log.txt").unwrap();
+    core.write(&h, 0, b"ONE", false, false).unwrap();
+    someone_else_saves(&mock, &id, b"theirs");
+    core.flush(&h).unwrap();
+    core.write(&h, 0, b"1", false, false).unwrap();
+    core.cleanup(&h, false);
+    assert_eq!(mock.bytes(&id), b"theirs");
+    assert_eq!(names(&mock).len(), 2);
+    assert_eq!(conflicted_copy(&mock).as_deref(), Some(&b"1NE two"[..]));
+}
+
 #[test]
 fn a_failed_rename_leaves_what_it_would_have_replaced() {
     let (mock, core, _d) = setup();

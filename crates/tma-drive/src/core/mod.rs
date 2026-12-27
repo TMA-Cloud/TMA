@@ -5,8 +5,10 @@
 
 mod handle;
 mod leases;
+mod rename;
 mod save;
 mod scratch;
+mod unsaved;
 
 pub use handle::Handle;
 pub use leases::Leases;
@@ -14,7 +16,7 @@ pub use leases::Leases;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
@@ -109,6 +111,7 @@ pub struct Core {
     /// Server files an app renamed to a backup name, by path: (id, path).
     hidden: Mutex<HashMap<String, (String, String)>>,
     path_locks: Vec<Mutex<()>>,
+    id_locks: Vec<Mutex<()>>,
     leases: Arc<Leases>,
     pub deny_read: AtomicBool,
     /// Paths TMA Cloud itself opened or copied, readable in save-only mode until they expire.
@@ -122,10 +125,21 @@ pub struct Core {
     free: AtomicU64,
     space_checked: Mutex<Option<Instant>>,
     populate: Mutex<Option<Weak<dyn Populate>>>,
+    /// Who is signed in, once known, and a name for this run until then (see `unsaved.rs`).
+    account: OnceLock<String>,
+    run: String,
+    unsaved: unsaved::Unsaved,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_of<'a>(locks: &'a [Mutex<()>], key: &str) -> MutexGuard<'a, ()> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut h);
+    lock(&locks[(h.finish() as usize) % locks.len()])
 }
 
 impl Core {
@@ -134,6 +148,7 @@ impl Core {
         let leases = Leases::new(Arc::clone(&backend));
         let core = Self {
             backend,
+            unsaved: unsaved::Unsaved::new(staging.join("unsaved")),
             staging,
             windows_names,
             dirs: Mutex::new(HashMap::new()),
@@ -143,6 +158,7 @@ impl Core {
             opened: Mutex::new(HashMap::new()),
             hidden: Mutex::new(HashMap::new()),
             path_locks: (0..64).map(|_| Mutex::new(())).collect(),
+            id_locks: (0..64).map(|_| Mutex::new(())).collect(),
             leases,
             deny_read: AtomicBool::new(false),
             readable: Mutex::new(Vec::new()),
@@ -152,6 +168,8 @@ impl Core {
             free: AtomicU64::new(SYNTHETIC_CAPACITY),
             space_checked: Mutex::new(None),
             populate: Mutex::new(None),
+            account: OnceLock::new(),
+            run: format!("run {}", uuid::Uuid::new_v4().simple()),
         };
         core.clean_staging(false);
         Ok(core)
@@ -167,11 +185,13 @@ impl Core {
 
     /// Serializes creates and uploads per path, so two handles cannot both create one file.
     fn path_lock(&self, path: &str) -> MutexGuard<'_, ()> {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        paths::key(path).hash(&mut h);
-        let index = (h.finish() as usize) % self.path_locks.len();
-        lock(&self.path_locks[index])
+        lock_of(&self.path_locks, &paths::key(path))
+    }
+
+    /// Serializes saves over a server file with the check that it may go to the trash.
+    /// Taken after a path's lock, never before.
+    fn id_lock(&self, id: &str) -> MutexGuard<'_, ()> {
+        lock_of(&self.id_locks, id)
     }
 
     /// Let other apps read `path` and what is under it for `time`, even in save-only
@@ -391,42 +411,6 @@ impl Core {
         lock(&self.scratch).retain(|k, _| !paths::is_at_or_under(k, root));
         lock(&self.local_empty).retain(|k| !paths::is_at_or_under(k, root));
         lock(&self.dirs).retain(|k, _| !paths::is_at_or_under(k, root));
-    }
-
-    fn rekey_subtree(&self, old: &str, new: &str) {
-        let old_len = paths::key(old).len();
-        let moved: Vec<(String, String)> = {
-            let mut created = lock(&self.created);
-            let keys: Vec<String> = created.keys().filter(|k| paths::is_at_or_under(k, old)).cloned().collect();
-            keys.into_iter()
-                .filter_map(|k| created.remove(&k).map(|id| (format!("{new}{}", &k[old_len.min(k.len())..]), id)))
-                .collect()
-        };
-        for (path, id) in moved {
-            self.track_created(&path, &id);
-        }
-        let empties: Vec<String> = {
-            let mut set = lock(&self.local_empty);
-            let hits: Vec<String> = set.iter().filter(|k| paths::is_at_or_under(k, old)).cloned().collect();
-            for h in &hits {
-                set.remove(h);
-            }
-            hits
-        };
-        for path in empties {
-            self.track_empty(&format!("{new}{}", &path[old.len().min(path.len())..]));
-        }
-        // A folder moved with a save in progress inside: its scratch files move along.
-        let mut scratch = lock(&self.scratch);
-        let hits: Vec<String> = scratch.keys().filter(|k| paths::is_at_or_under(k, old)).cloned().collect();
-        for key in hits {
-            if let Some(mut s) = scratch.remove(&key) {
-                s.path = format!("{new}{}", &s.path[old.len().min(s.path.len())..]);
-                scratch.insert(paths::key(&s.path), s);
-            }
-        }
-        drop(scratch);
-        lock(&self.dirs).retain(|k, _| !paths::is_at_or_under(k, old));
     }
 
     pub(crate) fn new_staging_file(&self) -> PathBuf {

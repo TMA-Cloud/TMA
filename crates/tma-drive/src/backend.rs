@@ -32,6 +32,9 @@ pub const IN_BROWSER: &str = "you, in the browser";
 /// kept its copy, so the caller keeps the local one as a conflicted copy.
 pub const CONFLICT: &str = "conflict: the file was saved by someone else";
 
+/// The error a replace returns when the file is not on the server any more.
+pub const GONE: &str = "gone: the file is no longer on the server";
+
 /// What asking for a file's edit lock came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Lock {
@@ -54,8 +57,8 @@ pub trait Backend: Send + Sync {
     fn download(&self, id: &str, dest: &Path) -> BackendResult<()>;
     /// Hand a file's bytes to `sink` as they arrive (Cloud Files writes them into the placeholder).
     fn download_with(&self, id: &str, sink: &mut (dyn FnMut(&[u8]) -> Result<(), String> + Send)) -> BackendResult<()>;
-    /// Upload a new file and return its id.
-    fn upload(&self, parent: Option<&str>, name: &str, src: &Path) -> BackendResult<String>;
+    /// Upload a new file and return its id and content version.
+    fn upload(&self, parent: Option<&str>, name: &str, src: &Path) -> BackendResult<(String, i64)>;
     /// Replace a file's contents; `name` is its current name (the type is read from it).
     /// With `base`, only while the server is still at that content version, else `CONFLICT`.
     /// Returns the new content version.
@@ -63,6 +66,8 @@ pub trait Backend: Send + Sync {
     fn mkdir(&self, parent: Option<&str>, name: &str) -> BackendResult<String>;
     fn rename(&self, id: &str, name: &str) -> BackendResult<()>;
     fn move_to(&self, id: &str, parent: Option<&str>) -> BackendResult<()>;
+    /// The content version file `id` is at now, or `None` once it is gone.
+    fn current_version(&self, id: &str) -> BackendResult<Option<i64>>;
     /// Move to the trash, as deleting in the app does.
     fn delete(&self, id: &str) -> BackendResult<()>;
     /// Take back out of the trash.
@@ -177,11 +182,11 @@ impl Backend for ClientBackend {
         tma_client::rt::block_on(self.client.download_with(id, sink)).map_err(|e| e.message)
     }
 
-    fn upload(&self, parent: Option<&str>, name: &str, src: &Path) -> BackendResult<String> {
+    fn upload(&self, parent: Option<&str>, name: &str, src: &Path) -> BackendResult<(String, i64)> {
         let file = upload_file(name, src)?;
         let options = UploadOptions { parent_id: parent.map(String::from) };
         tma_client::rt::block_on(self.client.upload(&file, &options, Progress::new(file.size)))
-            .map(|f| f.id)
+            .map(|f| (f.id, f.content_version))
             .map_err(|e| e.message)
     }
 
@@ -189,7 +194,11 @@ impl Backend for ClientBackend {
         let file = upload_file(name, src)?;
         tma_client::rt::block_on(self.client.replace_from(id, &file, base, Progress::new(file.size)))
             .map(|f| f.content_version)
-            .map_err(|e| if e.is_conflict() { CONFLICT.to_string() } else { e.message })
+            .map_err(|e| match e.status {
+                404 => GONE.to_string(),
+                _ if e.is_conflict() => CONFLICT.to_string(),
+                _ => e.message,
+            })
     }
 
     fn mkdir(&self, parent: Option<&str>, name: &str) -> BackendResult<String> {
@@ -202,6 +211,15 @@ impl Backend for ClientBackend {
 
     fn move_to(&self, id: &str, parent: Option<&str>) -> BackendResult<()> {
         tma_client::rt::block_on(self.client.move_items(&[id.to_string()], parent)).map(|_| ()).map_err(|e| e.message)
+    }
+
+    fn current_version(&self, id: &str) -> BackendResult<Option<i64>> {
+        let info = match tma_client::rt::block_on(self.client.info(id)) {
+            Err(err) if err.status == 404 => return Ok(None),
+            info => info.map_err(|e| e.message)?,
+        };
+        let listed = self.list(info.parent_id.as_deref())?.into_iter().find(|e| e.id == id);
+        listed.map(|e| Some(e.version)).ok_or_else(|| "it was moved just now".into())
     }
 
     fn delete(&self, id: &str) -> BackendResult<()> {
@@ -222,6 +240,9 @@ impl Backend for ClientBackend {
     }
 
     fn account(&self) -> BackendResult<String> {
+        if let Some(id) = self.client.session_user() {
+            return Ok(id);
+        }
         tma_client::rt::block_on(self.client.profile()).map(|u| u.id).map_err(|e| e.message)
     }
 
@@ -245,5 +266,19 @@ impl Backend for ClientBackend {
             Err(err) if err.status == 404 => Err(NO_FEED.into()),
             Err(err) => Err(err.message),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Saves kept while the server is away belong to someone all the same, also after a restart.
+    #[test]
+    fn the_account_is_known_without_the_server() {
+        let client = Client::new("http://127.0.0.1:1").unwrap();
+        // {"id":"ada","exp":1}
+        client.restore_session("e30.eyJpZCI6ImFkYSIsImV4cCI6MX0.sig");
+        assert_eq!(ClientBackend::new(client).account().as_deref(), Ok("ada"));
     }
 }

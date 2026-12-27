@@ -16,8 +16,8 @@ use crate::sync_plan;
 pub(super) enum Saved {
     /// Over the file, which is now at this content version.
     Replaced(i64),
-    /// Beside it as a conflicted copy with this name: someone else saved first.
-    Copy(String),
+    /// Beside it as a conflicted copy with this id and content version: someone else saved first.
+    Copy(String, i64),
 }
 
 impl Core {
@@ -34,30 +34,41 @@ impl Core {
     }
 
     /// Save `src` over file `id` at `path`, checked against `base`. A refused save is
-    /// uploaded into `parent` as a conflicted copy; a saved one moves `path` to the new version.
+    /// uploaded into `parent` as a conflicted copy.
     pub(super) fn save_over(
         &self,
-        path: &str,
         id: &str,
         parent: Option<&str>,
         server_name: &str,
         src: &Path,
         base: Option<i64>,
     ) -> Result<Saved, String> {
-        match self.backend.replace(id, server_name, src, base) {
-            Ok(version) => {
-                self.remember_opened(path, version);
-                Ok(Saved::Replaced(version))
-            }
+        let replaced = {
+            let _one = self.id_lock(id);
+            self.backend.replace(id, server_name, src, base)
+        };
+        match replaced {
+            Ok(version) => Ok(Saved::Replaced(version)),
             Err(err) if err == CONFLICT => {
-                let when = jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H%M").to_string();
-                let copy = sync_plan::conflict_name(server_name, &when);
-                self.backend.upload(parent, &copy, src)?;
-                log::warn!("{path} changed on the server since it was opened; kept this save as {copy}");
-                Ok(Saved::Copy(copy))
+                let (id, version) = self.save_beside(parent, server_name, src)?;
+                Ok(Saved::Copy(id, version))
             }
             Err(err) => Err(err),
         }
+    }
+
+    /// Upload `src` as a conflicted copy of `server_name`; returns the copy's id and version.
+    pub(crate) fn save_beside(
+        &self,
+        parent: Option<&str>,
+        server_name: &str,
+        src: &Path,
+    ) -> Result<(String, i64), String> {
+        let when = jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H%M").to_string();
+        let copy = tma_core::names::conflict_name(server_name, &when);
+        let made = self.backend.upload(parent, &copy, src)?;
+        log::warn!("{server_name} changed on the server since it was opened; kept this save as {copy}");
+        Ok(made)
     }
 
     /// Upload a changed file: over the file it was opened from, checked against
@@ -71,9 +82,18 @@ impl Core {
             let parent_path = paths::parent(&state.node.path).unwrap_or_else(|| paths::ROOT.into());
             let parent = self.resolve(&parent_path).ok().flatten().and_then(|p| p.id);
             let base = sync_plan::base(state.node.version);
-            let path = state.node.path.clone();
-            if let Saved::Replaced(version) = self.save_over(&path, &id, parent.as_deref(), &server_name, &src, base)? {
-                state.node.version = version;
+            match self.save_over(&id, parent.as_deref(), &server_name, &src, base)? {
+                Saved::Replaced(version) => {
+                    state.node.version = version;
+                    // The copy's version would let the next save over the file itself.
+                    if !state.copied {
+                        self.remember_opened(&state.node.path, version);
+                    }
+                }
+                // What else this open file writes belongs to the copy too.
+                Saved::Copy(copy, version) => {
+                    (state.node.id, state.node.version, state.copied) = (Some(copy), version, true);
+                }
             }
             self.invalidate(&parent_path);
             return Ok(());
@@ -97,24 +117,27 @@ impl Core {
                 return Ok(());
             }
             // An app that saves by writing a new file still saves from the version it opened.
-            match self.save_over(&path, &id, parent_id.as_deref(), &server_name, &src, self.opened_version(&path)) {
+            match self.save_over(&id, parent_id.as_deref(), &server_name, &src, self.opened_version(&path)) {
                 Ok(Saved::Replaced(version)) => {
                     state.node.id = Some(id.clone());
                     state.node.version = version;
                     state.is_new = false;
+                    self.remember_opened(&path, version);
                     self.track_created(&path, &id);
                     self.invalidate(&paths::parent(&path).unwrap_or_else(|| paths::ROOT.into()));
                     return Ok(());
                 }
-                Ok(Saved::Copy(_)) => {
+                Ok(Saved::Copy(copy, version)) => {
+                    (state.node.id, state.node.version, state.copied) = (Some(copy), version, true);
+                    state.is_new = false;
                     self.invalidate(&paths::parent(&path).unwrap_or_else(|| paths::ROOT.into()));
                     return Ok(());
                 }
                 Err(err) => log::warn!("replace failed, uploading as new: {err}"),
             }
         }
-        let id = self.backend.upload(parent_id.as_deref(), &server_name, &src)?;
-        state.node.id = Some(id.clone());
+        let (id, version) = self.backend.upload(parent_id.as_deref(), &server_name, &src)?;
+        (state.node.id, state.node.version) = (Some(id.clone()), version);
         state.is_new = false;
         self.track_created(&path, &id);
         self.invalidate(&paths::parent(&path).unwrap_or_else(|| paths::ROOT.into()));

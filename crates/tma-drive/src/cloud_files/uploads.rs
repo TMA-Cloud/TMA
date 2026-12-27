@@ -100,7 +100,9 @@ impl Shared {
                 continue;
             }
             let result = match step {
-                Upload::File { .. } | Upload::Changed { .. } => backend.upload(node.id.as_deref(), &server_name, &path),
+                Upload::File { .. } | Upload::Changed { .. } => {
+                    backend.upload(node.id.as_deref(), &server_name, &path).map(|(id, _)| id)
+                }
                 Upload::Folder { existing, .. } => {
                     let made = existing.map(Ok).unwrap_or_else(|| backend.mkdir(node.id.as_deref(), &server_name));
                     match made.and_then(|id| local::adopt(&path, &Stamp { id, version: 0 }).map_err(|e| e.to_string()))
