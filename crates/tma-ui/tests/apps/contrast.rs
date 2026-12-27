@@ -4,8 +4,9 @@
 use std::collections::BTreeSet;
 
 use egui::{Color32, Pos2, Shape};
-use tma_ui::theme;
+use tma_ui::{HostKind, theme};
 
+use crate::server::Server;
 use crate::window::Window;
 
 struct Written {
@@ -80,4 +81,18 @@ pub fn check(window: &mut Window, screen: &str, found: &mut BTreeSet<String>) {
     }
     window.app.prefs.theme = own;
     window.frames(20);
+}
+
+/// The browser draws one frame when the system's theme changes, then waits for input.
+#[test]
+fn a_new_theme_is_complete_in_one_frame() {
+    let server = Server::start();
+    let mut window = Window::signed_in(HostKind::Web, &server);
+    for choice in [theme::ThemeChoice::Dark, theme::ThemeChoice::Light, theme::ThemeChoice::Dark] {
+        window.app.prefs.theme = choice;
+        window.frames(1);
+        let all = written(&window);
+        let hint = all.iter().find(|w| w.text.ends_with("Search files and folders")).unwrap();
+        assert!(hint.ratio >= hint.least, "{choice:?}: the search hint has contrast {:.1}", hint.ratio);
+    }
 }

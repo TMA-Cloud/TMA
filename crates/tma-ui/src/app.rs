@@ -333,6 +333,8 @@ impl App {
             theme::apply(ctx, &tokens);
             let still = widgets::still(ctx);
             ctx.all_styles_mut(|style| theme::apply_motion(style, still));
+            // `ui` took its style before the change, and no other frame may follow until there is input.
+            ui.reset_style();
             crate::platform::use_app_cursors(tokens.dark);
         }
         // The Text size setting is the one zoom; egui's Ctrl +/- would only undo it.
