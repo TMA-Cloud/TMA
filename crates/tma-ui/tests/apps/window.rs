@@ -194,6 +194,15 @@ impl Window {
         &self.shapes
     }
 
+    /// Lines that run past the right edge of what they are drawn in.
+    pub fn cut_off(&self) -> Vec<String> {
+        let texts = self.shapes.iter().filter_map(|c| match &c.shape {
+            Shape::Text(text) if text.visual_bounding_rect().right() > c.clip_rect.right() => Some(text.galley.text()),
+            _ => None,
+        });
+        texts.map(String::from).collect()
+    }
+
     /// Where controls that are switched off are.
     pub fn disabled(&self) -> Vec<Rect> {
         self.ctx.viewport(|v| {

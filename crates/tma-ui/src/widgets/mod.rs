@@ -1,7 +1,10 @@
 //! Small styled controls used across screens: buttons, cards, fields, the
 //! switch, badges and empty states.
 
-use egui::{Color32, CornerRadius, Frame, Margin, Response, RichText, Sense, Stroke, Ui, Vec2};
+use std::sync::Arc;
+
+use egui::text::{LayoutJob, TextWrapping};
+use egui::{Color32, CornerRadius, FontId, Frame, Galley, Margin, Pos2, Response, RichText, Sense, Stroke, Ui, Vec2};
 
 use crate::icons::ph;
 use crate::theme::Weight;
@@ -29,6 +32,19 @@ pub struct TokensCell(pub Tokens);
 
 pub fn store_tokens(ctx: &egui::Context, t: Tokens) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, TokensCell(t)));
+}
+
+/// One line of text laid out in `room`; "…" ends one too long for it.
+pub fn fitted(ui: &Ui, text: String, font: FontId, color: Color32, room: f32) -> Arc<Galley> {
+    let mut job = LayoutJob::simple_singleline(text, font, color);
+    job.wrap = TextWrapping::truncate_at_width(room);
+    ui.painter().layout_job(job)
+}
+
+/// Draw one line starting at `at`, its left middle, and ending before `right`.
+pub fn line(ui: &Ui, at: Pos2, right: f32, text: String, font: FontId, color: Color32) {
+    let galley = fitted(ui, text, font, color, right - at.x);
+    ui.painter().galley(at - Vec2::new(0.0, galley.size().y / 2.0), galley, color);
 }
 
 pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {

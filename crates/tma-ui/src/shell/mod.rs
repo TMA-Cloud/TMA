@@ -194,27 +194,16 @@ fn header(app: &mut App, root: &mut egui::Ui) {
                         |s: &str, font: FontId| ui.painter().layout_no_wrap(s.to_string(), font, t.label).size().x;
                     let text_width =
                         measure(&name, name_font.clone()).max(measure(&main.user.email, email_font.clone()));
-                    // Fits the name and email; a very long one is clipped rather than crowding the search box.
+                    // Fits the name and email; a very long one ends in "…" rather than crowding the search box.
                     let width = (text_width + 64.0).clamp(170.0, 260.0);
                     let (rect, menu) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::click());
                     let account = format!("Account: {name}");
                     widgets::surface(ui, &menu, rect, rect.height() / 2.0, &account, Skin::plain(&t));
                     icons::avatar(ui.painter(), rect.left_center() + Vec2::new(17.0, 0.0), 13.0, &name, &t);
-                    let text = ui.painter().with_clip_rect(rect.shrink2(Vec2::new(20.0, 0.0)));
-                    text.text(
-                        rect.left_center() + Vec2::new(36.0, -7.0),
-                        Align2::LEFT_CENTER,
-                        &name,
-                        name_font,
-                        t.label,
-                    );
-                    text.text(
-                        rect.left_center() + Vec2::new(36.0, 8.0),
-                        Align2::LEFT_CENTER,
-                        &main.user.email,
-                        email_font,
-                        t.label_tertiary,
-                    );
+                    let (left, right) = (rect.left_center() + Vec2::new(36.0, 0.0), rect.max.x - 20.0);
+                    widgets::line(ui, left - Vec2::new(0.0, 7.0), right, name, name_font, t.label);
+                    let email = main.user.email.clone();
+                    widgets::line(ui, left + Vec2::new(0.0, 8.0), right, email, email_font, t.label_tertiary);
                     crate::icons::glyph(
                         ui.painter(),
                         rect.right_center() - Vec2::new(10.0, 0.0),

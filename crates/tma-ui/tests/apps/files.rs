@@ -292,15 +292,32 @@ fn recent_files_fit_a_phone() {
     window.resize(390.0, 1400.0);
     window.click("Home");
     window.see("Rivera-Castellanos");
-    let cut: Vec<String> = window
-        .shapes()
-        .iter()
-        .filter_map(|clipped| match &clipped.shape {
-            egui::Shape::Text(text) if text.visual_bounding_rect().right() > clipped.clip_rect.right() => {
-                Some(text.galley.text().to_string())
-            }
-            _ => None,
-        })
-        .collect();
-    assert!(cut.is_empty(), "cut off: {cut:?}");
+    assert_eq!(window.cut_off(), Vec::<String>::new());
+}
+
+/// The marks after a name say more than its last letters, so a long name leaves room for them.
+#[test]
+fn long_names_end_before_their_marks() {
+    let server = Server::start();
+    for file in &mut server.state().files {
+        if file.id == "photo" {
+            file.name = "Holiday by the lake, the whole family on the last evening.png".into();
+            (file.starred, file.shared) = (true, true);
+        }
+    }
+    let mut window = Window::signed_in(HostKind::Web, &server);
+    window.resize(390.0, 880.0);
+    window.see("Holiday");
+    assert_eq!(window.cut_off(), Vec::<String>::new());
+    assert!(window.shows(tma_ui::icons::ph::LINK), "the shared mark is on screen");
+}
+
+#[test]
+fn a_long_account_name_fits_its_button() {
+    let server = Server::start();
+    server.state().user.name = Some("Samantha Alexandra Rivera-Castellanos de la Fuente".into());
+    server.state().user.email = "samantha.rivera-castellanos@studio.example.test".into();
+    let window = Window::signed_in(HostKind::Web, &server);
+    assert!(window.shows("Samantha Alexandra"));
+    assert_eq!(window.cut_off(), Vec::<String>::new());
 }
