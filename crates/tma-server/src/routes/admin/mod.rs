@@ -18,8 +18,6 @@ pub fn routes() -> Router<AppState> {
         .route("/storage-status", get(integrations::storage_status))
         .route("/storage-config", get(integrations::storage_config).put(integrations::save_storage_config))
         .route("/storage-config/test", post(integrations::test_storage_config))
-        .route("/onlyoffice-configured", get(config::onlyoffice_configured))
-        .route("/onlyoffice-config", get(config::onlyoffice_config).put(config::save_onlyoffice_config))
         .route("/share-base-url-config", get(config::share_base_url).put(config::save_share_base_url))
         .route("/max-upload-size-config", get(config::max_upload).put(config::save_max_upload))
         .route("/known-proxies-config", get(config::known_proxies).put(config::save_known_proxies))

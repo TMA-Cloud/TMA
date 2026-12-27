@@ -26,7 +26,6 @@ pub struct Config {
     pub web_dist_dir: Option<PathBuf>,
     /// Where tma-office answers: the compose files start it beside the server. Not a setting; tests put a stub here.
     pub office_url: String,
-    pub onlyoffice_reject_unauthorized: bool,
 }
 
 /// Read `NAME`, or the file `NAME_FILE` points at (Docker and Kubernetes secrets).
@@ -134,9 +133,6 @@ impl Config {
             worker_concurrency,
             web_dist_dir: locate_web_dist(),
             office_url: if production { "http://tma-office:3200" } else { "http://127.0.0.1:3200" }.into(),
-            onlyoffice_reject_unauthorized: std::env::var("ONLYOFFICE_REJECT_UNAUTHORIZED")
-                .map(|v| v != "false")
-                .unwrap_or(true),
         })
     }
 

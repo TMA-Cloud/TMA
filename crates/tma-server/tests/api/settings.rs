@@ -16,8 +16,6 @@ async fn settings_refuse_nonsense_and_survive_a_restart() {
         ("PUT", "desktop-only-config", json!({ "enabled": 1 })),
         ("PUT", "password-change-config", Value::Null),
         ("PUT", "cloud-drive-config", json!({ "saveOnly": "true" })),
-        ("PUT", "onlyoffice-config", json!({ "url": "http://docs.test" })),
-        ("PUT", "onlyoffice-config", json!({ "url": "ftp://docs.test", "jwtSecret": "s" })),
         ("PUT", "share-base-url-config", json!({ "url": "not a url" })),
         ("PUT", "known-proxies-config", json!({ "knownProxies": ["999.1.1.1"] })),
         ("PUT", "known-proxies-config", json!({ "knownProxies": "10.0.0.1" })),

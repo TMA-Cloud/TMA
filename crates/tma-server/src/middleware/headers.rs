@@ -1,5 +1,5 @@
-//! Security headers and the Content Security Policy. Server-rendered pages get
-//! a per-request nonce; the web app's static inline scripts are allowed by hash.
+//! Security headers and the Content Security Policy. The web app's
+//! static inline scripts are allowed by hash.
 
 use axum::extract::{Request, State};
 use axum::http::HeaderValue;
@@ -9,29 +9,14 @@ use base64::Engine as _;
 
 use crate::state::AppState;
 
-/// The nonce a server-rendered page puts on its inline scripts.
-#[derive(Debug, Clone)]
-pub struct CspNonce(pub String);
-
-pub async fn security_headers(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
-    let nonce = base64::engine::general_purpose::STANDARD.encode(crate::crypto::random_bytes::<16>());
-    req.extensions_mut().insert(CspNonce(nonce.clone()));
-    let onlyoffice = state.settings.get().await.onlyoffice_origin();
+pub async fn security_headers(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let mut response = next.run(req).await;
 
     // 'wasm-unsafe-eval' lets the browser compile the app's WebAssembly; it does not allow eval().
-    let mut script_src = format!("script-src 'self' 'wasm-unsafe-eval' 'nonce-{nonce}'");
+    let mut script_src = String::from("script-src 'self' 'wasm-unsafe-eval'");
     for hash in state.spa_script_hashes.current().iter() {
         script_src.push(' ');
         script_src.push_str(hash);
-    }
-    let mut connect_src = String::from("connect-src 'self'");
-    let mut frame_src = String::from("frame-src 'self'");
-    if let Some(origin) = &onlyoffice {
-        for part in [&mut script_src, &mut connect_src, &mut frame_src] {
-            part.push(' ');
-            part.push_str(origin);
-        }
     }
     let csp = [
         "default-src 'self'",
@@ -40,8 +25,8 @@ pub async fn security_headers(State(state): State<AppState>, mut req: Request, n
         "style-src 'self' 'unsafe-inline'",
         "img-src 'self' data: blob:",
         "font-src 'self' data:",
-        &connect_src,
-        &frame_src,
+        "connect-src 'self'",
+        "frame-src 'self'",
         "worker-src 'self' blob:",
         "frame-ancestors 'none'",
         "base-uri 'self'",

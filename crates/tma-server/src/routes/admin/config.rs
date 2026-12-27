@@ -1,4 +1,4 @@
-//! Instance switches and settings: signup, OnlyOffice, share domain, upload
+//! Instance switches and settings: signup, share domain, upload
 //! size, proxies, extensions, desktop-only, Cloud Drive, passwords, sessions.
 
 use axum::Json;
@@ -199,40 +199,6 @@ pub async fn save_cloud_drive(
     .await?;
     audit_update(&state, &ctx, json!({ "setting": "cloud_drive_save_only", "saveOnly": save_only }));
     Ok(Json(CloudDriveConfig { save_only, can_configure: true }))
-}
-
-pub async fn onlyoffice_configured(State(state): State<AppState>) -> Json<Value> {
-    Json(json!({ "configured": state.settings.get().await.onlyoffice().is_some() }))
-}
-
-pub async fn onlyoffice_config(State(state): State<AppState>, ctx: ReqCtx, auth: AuthUser) -> ApiResult<Json<Value>> {
-    require_first_user(
-        &state,
-        &auth,
-        &ctx,
-        "get_onlyoffice_config",
-        "Only the first user can view OnlyOffice settings",
-    )
-    .await?;
-    let s = state.settings.get().await;
-    Ok(Json(json!({ "jwtSecretSet": s.onlyoffice_jwt_secret.is_some(), "url": s.onlyoffice_url })))
-}
-
-pub async fn save_onlyoffice_config(
-    State(state): State<AppState>,
-    ctx: ReqCtx,
-    auth: AuthUser,
-    JsonBody(body): JsonBody<Value>,
-) -> ApiResult<Json<Value>> {
-    require_first_user(&state, &auth, &ctx, "update_onlyoffice_config", "Only the first user can configure OnlyOffice")
-        .await?;
-    let text = |f: &str| body.get(f).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(String::from);
-    let (secret, url) = (text("jwtSecret"), text("url"));
-    settings::set_onlyoffice(&state.pool, &auth.user_id, secret.clone(), url.clone()).await?;
-    state.settings_changed().await;
-    audit_update(&state, &ctx, json!({ "setting": "onlyoffice_config", "hasJwtSecret": secret.is_some(), "url": url }));
-    let s = state.settings.get().await;
-    Ok(Json(json!({ "jwtSecretSet": s.onlyoffice_jwt_secret.is_some(), "url": s.onlyoffice_url })))
 }
 
 pub async fn share_base_url(State(state): State<AppState>, ctx: ReqCtx, auth: AuthUser) -> ApiResult<Json<Value>> {

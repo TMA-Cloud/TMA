@@ -71,18 +71,13 @@ h1{margin:0 0 8px;font-size:20px}p{margin:0;color:var(--muted);line-height:1.55;
 <p>This TMA Cloud instance only accepts the TMA Cloud desktop app. Open it there to sign in.</p></main></body></html>"#;
 
 /// When the first user limits the instance to the desktop app, refuse everything
-/// else except share links, health checks and the OnlyOffice server's own calls.
+/// else except share links and health checks.
 pub async fn desktop_only(State(state): State<AppState>, req: Request, next: Next) -> Response {
     if state.settings.get().await.desktop_only != Some(true) {
         return next.run(req).await;
     }
     let path = req.uri().path();
-    let exempt = path.starts_with("/s/")
-        || path == "/health"
-        || path == "/metrics"
-        || path == "/api/onlyoffice/callback"
-        || path.starts_with("/api/onlyoffice/file/")
-        || path.starts_with("/api/onlyoffice/open/");
+    let exempt = path.starts_with("/s/") || path == "/health" || path == "/metrics";
     let has_header =
         req.headers().get(tma_core::DESKTOP_HEADER_NAME).is_some_and(|v| v == tma_core::DESKTOP_HEADER_VALUE);
     if exempt || has_header {

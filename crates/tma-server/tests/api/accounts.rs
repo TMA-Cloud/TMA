@@ -173,7 +173,6 @@ async fn only_the_first_user_manages_the_server() {
     let reads = [
         "all",
         "storage-config",
-        "onlyoffice-config",
         "share-base-url-config",
         "known-proxies-config",
         "activity-config",
@@ -186,7 +185,6 @@ async fn only_the_first_user_manages_the_server() {
         ("PUT", "desktop-only-config", json!({ "enabled": true })),
         ("PUT", "password-change-config", json!({ "enabled": true })),
         ("PUT", "cloud-drive-config", json!({ "saveOnly": false })),
-        ("PUT", "onlyoffice-config", json!({ "url": "http://evil.test", "jwtSecret": "x" })),
         ("PUT", "share-base-url-config", json!({ "url": "http://evil.test" })),
         ("PUT", "max-upload-size-config", json!({ "maxBytes": 2_000_000 })),
         ("PUT", "known-proxies-config", json!({ "knownProxies": ["0.0.0.0/0"] })),

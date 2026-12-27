@@ -8,4 +8,3 @@ pub mod keys;
 pub mod limits;
 pub mod maintenance;
 pub mod metrics;
-pub mod onlyoffice;

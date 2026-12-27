@@ -8,7 +8,7 @@ use std::time::Duration;
 use crate::harness::{answered_routes, required, servers_running};
 
 /// Where each file's routes are mounted, as `routes::router` nests them.
-const MOUNTED: [(&str, &str); 11] = [
+const MOUNTED: [(&str, &str); 10] = [
     ("mod.rs", ""),
     ("admin/mod.rs", "/api/user"),
     ("auth/mod.rs", "/api"),
@@ -16,7 +16,6 @@ const MOUNTED: [(&str, &str); 11] = [
     ("meta.rs", "/api"),
     ("mfa.rs", "/api"),
     ("office.rs", ""),
-    ("onlyoffice/mod.rs", "/api/onlyoffice"),
     ("public_share.rs", "/s"),
     ("sessions.rs", "/api"),
     ("subusers.rs", "/api/user"),

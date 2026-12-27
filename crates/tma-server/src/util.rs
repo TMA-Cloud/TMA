@@ -200,19 +200,6 @@ pub fn escape_html(text: &str) -> String {
     out
 }
 
-/// JSON safe to inline in a `<script>`: `<`, `>`, `&` and line separators are escaped.
-pub fn json_for_script(value: &serde_json::Value) -> String {
-    let text = value.to_string();
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '<' | '>' | '&' | '\u{2028}' | '\u{2029}' => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 /// Validate a client-supplied modification time in epoch milliseconds: before
 /// 1980 is a broken clock (dropped), a future time is clamped to now.
 pub fn client_mtime(value: Option<&str>) -> Option<jiff::Timestamp> {

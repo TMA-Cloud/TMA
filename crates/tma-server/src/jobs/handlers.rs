@@ -8,7 +8,6 @@ use super::{Job, queues};
 use crate::models::files::{listing, ops, orphans, trash};
 use crate::models::{sessions, shares};
 use crate::services::events::types;
-use crate::services::onlyoffice::{self as oo, ForceSave};
 use crate::services::{cleanup, maintenance};
 use crate::state::AppState;
 
@@ -37,7 +36,6 @@ pub async fn run(state: &AppState, job: &Job) -> anyhow::Result<Value> {
             let linked = cleanup::apply_share_linking(state, owner, &strings(&job.data, "itemIds")).await?;
             Ok(json!({ "linked": linked }))
         }
-        queues::ONLYOFFICE_FORCESAVE => force_save(state, &job.data).await,
         other => anyhow::bail!("Unknown queue: {other}"),
     }
 }
@@ -127,22 +125,4 @@ async fn orphan_task(state: &AppState, data: &Value) -> anyhow::Result<Value> {
         }
         other => anyhow::bail!("Unknown orphan maintenance task: {other}"),
     }
-}
-
-/// Once the editor has closed, its schedule is dropped.
-async fn force_save(state: &AppState, data: &Value) -> anyhow::Result<Value> {
-    let key = text(data, "documentKey").ok_or_else(|| anyhow::anyhow!("Missing documentKey"))?;
-    let outcome = match oo::force_save(state, key).await? {
-        ForceSave::Saved => "saved",
-        ForceSave::NoChanges => "unchanged",
-        ForceSave::Closed => {
-            oo::unregister_open_document(state, key).await;
-            oo::editing::end(state, key).await;
-            "closed"
-        }
-    };
-    if outcome != "closed" {
-        oo::editing::renew(state, key).await;
-    }
-    Ok(json!({ "outcome": outcome }))
 }

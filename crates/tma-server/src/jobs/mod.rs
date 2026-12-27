@@ -19,13 +19,11 @@ const SILENT_SECONDS: f64 = 120.0;
 
 pub mod queues {
     pub const MAINTENANCE: &str = "background-maintenance";
-    pub const ONLYOFFICE_FORCESAVE: &str = "onlyoffice-forcesave";
     pub const ORPHANS: &str = "orphan-maintenance";
     pub const FILE_OPERATIONS: &str = "account-file-operations";
     pub const OBJECT_CLEANUP: &str = "object-cleanup";
     pub const SHARE_LINKING: &str = "share-linking";
-    pub const ALL: [&str; 6] =
-        [MAINTENANCE, ONLYOFFICE_FORCESAVE, ORPHANS, FILE_OPERATIONS, OBJECT_CLEANUP, SHARE_LINKING];
+    pub const ALL: [&str; 5] = [MAINTENANCE, ORPHANS, FILE_OPERATIONS, OBJECT_CLEANUP, SHARE_LINKING];
 }
 
 /// Retry and retention policy of a queue.
@@ -52,15 +50,6 @@ pub fn policy(queue: &str) -> Policy {
             expire_seconds: 3600,
             keep_seconds: 7 * DAY,
             concurrency: 1,
-        },
-        queues::ONLYOFFICE_FORCESAVE => Policy {
-            retry_limit: 3,
-            retry_delay: 60,
-            backoff: true,
-            retry_delay_max: 3600,
-            expire_seconds: 300,
-            keep_seconds: DAY,
-            concurrency: 4,
         },
         queues::ORPHANS => Policy {
             retry_limit: 2,
@@ -374,11 +363,6 @@ impl JobQueue {
         .bind(&data)
         .execute(&self.pool)
         .await?;
-        Ok(())
-    }
-
-    pub async fn unschedule(&self, name: &str) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM job_schedules WHERE name = $1").bind(name).execute(&self.pool).await?;
         Ok(())
     }
 }

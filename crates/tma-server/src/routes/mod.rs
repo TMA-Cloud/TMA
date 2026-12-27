@@ -7,7 +7,6 @@ mod files;
 mod meta;
 mod mfa;
 mod office;
-mod onlyoffice;
 mod public_share;
 mod sessions;
 mod spa;
@@ -52,7 +51,6 @@ pub fn router(state: AppState) -> Router {
         .route("/health", get(meta::health))
         .route("/metrics", get(meta::metrics))
         // The document server calls back without the CSRF header, so these routes guard themselves.
-        .nest("/api/onlyoffice", onlyoffice::routes(state.clone()))
         .merge(ticketed)
         .nest("/api", api)
         .nest("/s", public_share::routes(state.clone()))

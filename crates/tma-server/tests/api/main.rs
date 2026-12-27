@@ -9,7 +9,6 @@
 mod accounts;
 mod auth;
 mod command_line;
-mod documents;
 mod files;
 mod harness;
 mod housekeeping;

@@ -106,7 +106,7 @@ pub async fn bulk_form(
     auth: AuthUser,
     Form(form): Form<TicketForm>,
 ) -> ApiResult<Response> {
-    let claims = jwt::verify_value(&state.config.jwt_secret, &form.ticket, true)
+    let claims = jwt::verify_value(&state.config.jwt_secret, &form.ticket)
         .filter(|c| {
             c["purpose"] == TICKET_PURPOSE
                 && c["userId"] == auth.user_id.as_str()

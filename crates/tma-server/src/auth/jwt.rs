@@ -36,20 +36,15 @@ pub fn verify(secret: &str, token: &str) -> Option<Claims> {
     jsonwebtoken::decode::<Claims>(token, &key, &validation()).ok().map(|d| d.claims)
 }
 
-/// Sign any claims with HS256 (OnlyOffice tokens, viewer and download tickets).
+/// Sign any claims with HS256 (download tickets).
 pub fn sign_value<T: Serialize>(secret: &str, claims: &T) -> anyhow::Result<String> {
     Ok(jsonwebtoken::encode(&Header::new(Algorithm::HS256), claims, &EncodingKey::from_secret(secret.as_bytes())?)?)
 }
 
-/// Verify an HS256 token whose claims may lack `exp`.
-pub fn verify_value(secret: &str, token: &str, require_exp: bool) -> Option<serde_json::Value> {
-    let mut v = validation();
-    if !require_exp {
-        v.required_spec_claims.clear();
-        v.validate_exp = false;
-    }
+/// The claims of a token from `sign_value` that hasn't expired.
+pub fn verify_value(secret: &str, token: &str) -> Option<serde_json::Value> {
     let key = DecodingKey::from_secret(secret.as_bytes()).ok()?;
-    jsonwebtoken::decode::<serde_json::Value>(token, &key, &v).ok().map(|d| d.claims)
+    jsonwebtoken::decode::<serde_json::Value>(token, &key, &validation()).ok().map(|d| d.claims)
 }
 
 fn http_date(at: Timestamp) -> String {
@@ -96,8 +91,9 @@ mod tests {
     fn an_empty_secret_signs_and_accepts_nothing() {
         assert!(issue("", "user1234567890ab", 1, "sid", 60).is_err());
         assert!(sign_value("", &serde_json::json!({ "a": 1 })).is_err());
-        let token = sign_value("s", &serde_json::json!({ "a": 1 })).unwrap();
-        assert!(verify_value("", &token, false).is_none());
-        assert_eq!(verify_value("s", &token, false).unwrap()["a"], 1);
+        let exp = Timestamp::now().as_second() + 60;
+        let token = sign_value("s", &serde_json::json!({ "a": 1, "exp": exp })).unwrap();
+        assert!(verify_value("", &token).is_none());
+        assert_eq!(verify_value("s", &token).unwrap()["a"], 1);
     }
 }
