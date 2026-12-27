@@ -197,7 +197,6 @@ jobs:
 
   changelog:
     name: Release notes
-    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -207,15 +206,16 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # A pull request is checked as the one commit it becomes, on top of today's main.
+      # A run started by hand has no range, so it checks the commit it runs on: a release trusts
+      # the latest run, however it was started.
       - name: Each change has its line in changelog/
         env:
-          BEFORE: ${{ github.event.before }}
+          BEFORE: ${{ github.event.before || format('{0}^', github.sha) }}
         run: |
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            scripts/check-changelog.sh merge
+            scripts/check-changelog.sh pull-request
           else
-            scripts/check-changelog.sh commits "$BEFORE..$GITHUB_SHA"
+            scripts/check-changelog.sh pushed "$BEFORE..$GITHUB_SHA"
           fi
 
   dependencies:
