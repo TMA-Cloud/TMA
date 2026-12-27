@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::backend::Entry;
+use crate::backend::{BackendResult, CONFLICT, Entry};
 
 /// One item in a local folder of the sync root.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +70,33 @@ pub enum Upload {
 /// The version to send with a save; 0 means the copy predates versions, so the save is not checked.
 pub fn base(version: i64) -> Option<i64> {
     (version > 0).then_some(version)
+}
+
+/// What a file written anew over server file `there` is checked against: the version its
+/// path was last `synced` at. When that is unknown the server's copy may be newer, which
+/// counts as a conflict, so both are kept.
+pub fn rewrite_base(there: &Entry, synced: Option<i64>) -> BackendResult<Option<i64>> {
+    match synced {
+        Some(version) => Ok(base(version)),
+        // A server without versions cannot tell either way.
+        None if there.version == 0 => Ok(None),
+        None => Err(CONFLICT.into()),
+    }
+}
+
+/// The versions synced paths hold, as kept between runs: a line each, "id\tversion\tpath".
+pub fn write_synced(synced: &HashMap<String, (String, i64)>) -> String {
+    synced.iter().map(|(path, (id, version))| format!("{id}\t{version}\t{path}\n")).collect()
+}
+
+pub fn read_synced(text: &str) -> HashMap<String, (String, i64)> {
+    text.lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            let (id, version, path) = (parts.next()?, parts.next()?.parse().ok()?, parts.next()?);
+            Some((path.to_string(), (id.to_string(), version)))
+        })
+        .collect()
 }
 
 /// How long to wait before looking again at a folder that has failed `attempts`
@@ -237,6 +264,21 @@ mod tests {
         assert_eq!(reconcile(&done, &server), [Fix::Remove("Invoice.xlsx".into())]);
         let edited = [placeholder("Invoice.xlsx", "a", 6, false), placeholder("Invoice details.xlsx", "a", 6, true)];
         assert_eq!(reconcile(&edited, &server), []);
+    }
+
+    #[test]
+    fn a_rewrite_is_checked_or_kept_beside() {
+        let there = entry("a", "Report.xlsx", false, 7);
+        assert_eq!(rewrite_base(&there, Some(5)), Ok(Some(5)), "the server refuses it, being at 7");
+        assert_eq!(rewrite_base(&there, None), Err(CONFLICT.into()), "never over a version nobody here has seen");
+        assert_eq!(rewrite_base(&entry("a", "Report.xlsx", false, 0), None), Ok(None));
+
+        let synced = HashMap::from([
+            ("c:\\drive\\a b.txt".to_string(), ("id1".to_string(), 5)),
+            ("c:\\drive\\\u{e9}.txt".to_string(), ("id2".to_string(), 0)),
+        ]);
+        assert_eq!(read_synced(&write_synced(&synced)), synced);
+        assert!(read_synced("cut off").is_empty());
     }
 
     #[test]

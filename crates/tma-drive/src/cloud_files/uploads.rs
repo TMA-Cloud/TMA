@@ -66,22 +66,21 @@ impl Shared {
             // A new file over a same-named server one replaces it as asked; a rewrite keeps its version check.
             let target = match &step {
                 Upload::File { replace, .. } => {
-                    let deleted = self.take_delete(&path).map(|(id, v)| (id, sync_plan::base(v)));
+                    let deleted = self.take_delete(&path).map(|(id, v)| (id, Ok(sync_plan::base(v))));
                     // Over a server file of the same name: checked if it replaced that file's synced copy.
                     deleted
                         .or_else(|| {
-                            replace.clone().map(|id| {
-                                let base = self.synced_version(&path, &id).and_then(sync_plan::base);
-                                (id, base)
-                            })
+                            let there = replace.as_ref().and_then(|id| server.iter().find(|e| e.id == *id))?;
+                            let base = sync_plan::rewrite_base(there, self.synced_version(&path, &there.id));
+                            Some((there.id.clone(), base))
                         })
                         // A save under the name the server renamed away is still that file, not a new one.
-                        .or_else(|| self.renamed_away(&path, &folder.items, &server))
+                        .or_else(|| self.renamed_away(&path, &folder.items, &server).map(|(id, base)| (id, Ok(base))))
                 }
                 // An earlier upload of this file that could not restamp it moved the version on.
                 Upload::Changed { id, base, .. } => {
                     let synced = self.synced_version(&path, id).unwrap_or(*base);
-                    Some((id.clone(), sync_plan::base(synced.max(*base))))
+                    Some((id.clone(), Ok(sync_plan::base(synced.max(*base)))))
                 }
                 Upload::Folder { .. } => None,
             };

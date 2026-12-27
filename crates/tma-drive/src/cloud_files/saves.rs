@@ -2,10 +2,11 @@
 //! files sent but not yet marked synced, and refused saves kept as conflicted copies.
 
 use std::path::Path;
+use std::sync::atomic::Ordering;
 
 use super::local;
 use super::worker::{Shared, lock};
-use crate::backend::{CONFLICT, Entry};
+use crate::backend::{BackendResult, CONFLICT, Entry};
 use crate::core::Node;
 use crate::paths;
 use crate::sync_plan::{self, Local, Stamp};
@@ -19,7 +20,11 @@ pub(super) enum Saved {
 
 impl Shared {
     pub(super) fn note_synced(&self, path: &Path, stamp: &Stamp) {
-        lock(&self.synced).insert(paths::key(&path.to_string_lossy()), (stamp.id.clone(), stamp.version));
+        let now = (stamp.id.clone(), stamp.version);
+        let before = lock(&self.synced).insert(paths::key(&path.to_string_lossy()), now.clone());
+        if before != Some(now) {
+            self.synced_changed.store(true, Ordering::Relaxed);
+        }
     }
 
     /// The version a file written over the synced copy of `id` at `path` started from.
@@ -71,22 +76,47 @@ impl Shared {
         id: &str,
         server_name: &str,
         path: &Path,
-        base: Option<i64>,
+        base: BackendResult<Option<i64>>,
     ) -> Result<Saved, String> {
-        let backend = self.core.backend();
-        match backend.replace(id, server_name, path, base) {
+        match base.and_then(|base| self.core.backend().replace(id, server_name, path, base)) {
             Ok(_) => Ok(Saved::Replaced),
             Err(err) if err == CONFLICT => {
-                let when = jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H%M").to_string();
-                let copy = tma_core::names::conflict_name(server_name, &when);
-                backend.upload(folder.id.as_deref(), &copy, path)?;
-                log::warn!(
-                    "[drive] {} changed on the server since it was opened; kept this edit as {copy}",
-                    path.display()
-                );
+                self.core.save_beside(folder.id.as_deref(), server_name, path)?;
                 Ok(Saved::Conflicted)
             }
             Err(err) => Err(err),
+        }
+    }
+
+    /// Where the synced versions are kept between runs: what was saved here while the app
+    /// was closed is then still checked against the version it started from.
+    fn synced_file(&self) -> std::path::PathBuf {
+        // In a folder of its own: loose files there are cleared out when the drive starts.
+        self.core.staging().join("synced").join("versions.txt")
+    }
+
+    pub(super) fn load_synced(&self) {
+        if let Ok(text) = std::fs::read_to_string(self.synced_file()) {
+            let mut synced = sync_plan::read_synced(&text);
+            synced.retain(|path, _| Path::new(path).exists());
+            *lock(&self.synced) = synced;
+        }
+    }
+
+    /// Write the synced versions down if they changed since last time.
+    pub(super) fn store_synced(&self) {
+        if !self.synced_changed.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        let text = sync_plan::write_synced(&lock(&self.synced));
+        // Through a second file, so one cut off halfway never replaces a whole one.
+        let (file, fresh) = (self.synced_file(), self.synced_file().with_extension("new"));
+        let stored = std::fs::create_dir_all(file.with_file_name(""))
+            .and_then(|()| std::fs::write(&fresh, &text))
+            .and_then(|()| std::fs::rename(&fresh, &file));
+        if let Err(err) = stored {
+            log::warn!("[drive] could not keep the synced versions: {err}");
+            self.synced_changed.store(true, Ordering::Relaxed);
         }
     }
 }

@@ -49,6 +49,8 @@ pub struct Shared {
     /// save by writing a new file over the placeholder, which loses its stamp; the
     /// new file still saves against the version it replaced.
     pub(super) synced: Mutex<HashMap<String, (String, i64)>>,
+    /// Whether `synced` changed since it was last written down.
+    pub(super) synced_changed: AtomicBool,
     /// Files already kept as a conflicted copy, by path key, as they were then:
     /// not sent again until they change, so a failed revert cannot repeat the copy.
     pub(super) kept: Mutex<HashMap<String, local::Snapshot>>,
@@ -74,6 +76,7 @@ impl Shared {
             retries: Mutex::new(HashMap::new()),
             waiting: Mutex::new(HashMap::new()),
             synced: Mutex::new(HashMap::new()),
+            synced_changed: AtomicBool::new(false),
             kept: Mutex::new(HashMap::new()),
             sent: Mutex::new(HashMap::new()),
             deletes: Mutex::new(HashMap::new()),
@@ -281,6 +284,7 @@ impl Shared {
             if self.stop.load(Ordering::Relaxed) {
                 break;
             }
+            self.store_synced();
             self.run_deletes();
             for dir in self.take_quiet() {
                 if self.still_held(&dir) {
@@ -326,5 +330,6 @@ impl Shared {
                 }
             }
         }
+        self.store_synced();
     }
 }

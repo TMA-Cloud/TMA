@@ -413,6 +413,11 @@ impl Core {
         lock(&self.dirs).retain(|k, _| !paths::is_at_or_under(k, root));
     }
 
+    #[cfg_attr(not(windows), expect(dead_code, reason = "only Cloud Files keeps more there"))]
+    pub(crate) fn staging(&self) -> &std::path::Path {
+        &self.staging
+    }
+
     pub(crate) fn new_staging_file(&self) -> PathBuf {
         self.staging.join(format!("{}.tmp", uuid::Uuid::new_v4().simple()))
     }
