@@ -1,0 +1,34 @@
+//! `/office/`: the document pages are tma-office's own, passed on by the server.
+
+use reqwest::Method;
+use serde_json::Value;
+
+use crate::harness::Server;
+
+const PAGE: &str = "/office/word/edit/?file=a%20b";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_document_pages_are_passed_on() {
+    let Some((server, admin)) = Server::with_storage("office").await else { return };
+    let page = server.web(Some(&admin), Method::GET, PAGE).header("accept-encoding", "br").header("range", "bytes=0-9");
+    let page = page.send().await.unwrap();
+    assert_eq!(page.status().as_u16(), 206);
+    assert_eq!(page.headers()["content-security-policy"], "script-src 'office'", "it knows its own scripts");
+    assert_eq!(page.headers()["x-frame-options"], "DENY");
+    assert!(!page.headers().contains_key("set-cookie"));
+    let heard: Value = page.json().await.unwrap();
+    assert_eq!(heard["asked"], PAGE);
+    assert_eq!((&heard["accept-encoding"], &heard["range"]), (&"br".into(), &"bytes=0-9".into()));
+    assert_eq!((&heard["cookie"], &heard["authorization"]), (&Value::Null, &Value::Null), "a session stays here");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_document_editor_is_explained() {
+    let Some((server, admin)) = Server::with_storage("office_away").await else { return };
+    server.stop_office().await;
+    let page = server.web(Some(&admin), Method::GET, PAGE).header("accept", "text/html,*/*").send().await.unwrap();
+    assert_eq!(page.status().as_u16(), 503);
+    assert!(page.text().await.unwrap().contains("docker compose up -d"));
+    let (status, answer) = server.call(Some(&admin), "GET", "/office/fonts/Arimo.ttf", Value::Null).await;
+    assert_eq!((status, answer["message"].as_str().unwrap()), (503, "tma-office is not running"));
+}

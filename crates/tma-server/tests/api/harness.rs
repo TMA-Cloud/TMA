@@ -104,6 +104,7 @@ pub struct Server {
     pub state: AppState,
     pub keys: String,
     _worker: tokio::sync::watch::Sender<bool>,
+    office: tokio::task::JoinHandle<()>,
     _running: Running,
 }
 
@@ -128,6 +129,7 @@ async fn fresh_database(url: &str, name: &str) -> String {
 async fn serve(services: Services, keys: String, running: Running, reject_unauthorized: bool) -> Server {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let office = office_stub().await;
     let config = Config {
         production: false,
         port: addr.port(),
@@ -142,6 +144,7 @@ async fn serve(services: Services, keys: String, running: Running, reject_unauth
             + "/versions.json",
         worker_concurrency: 4,
         web_dist_dir: None,
+        office_url: office.0,
         onlyoffice_reject_unauthorized: reject_unauthorized,
     };
     let state = build_state_with_keyring(config, Keyring::from_text(&keys, true).unwrap(), Role::Both).await.unwrap();
@@ -154,7 +157,7 @@ async fn serve(services: Services, keys: String, running: Running, reject_unauth
     tokio::spawn(async move {
         let _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await;
     });
-    Server { base: format!("http://{addr}"), services, state, keys, _worker: stop, _running: running }
+    Server { base: format!("http://{addr}"), services, state, keys, _worker: stop, office: office.1, _running: running }
 }
 
 impl Server {
@@ -273,6 +276,11 @@ impl Server {
         admin.save_storage_config(&self.storage_input()).await.unwrap();
     }
 
+    pub async fn stop_office(&self) {
+        self.office.abort();
+        eventually("tma-office is gone", || async { self.office.is_finished() }).await;
+    }
+
     /// A request as the web app sends it, without the desktop app's header.
     pub fn web(&self, client: Option<&Client>, method: Method, path: &str) -> RequestBuilder {
         let request =
@@ -324,6 +332,22 @@ pub async fn stub(pages: Vec<(&'static str, String)>) -> String {
         let _ = axum::serve(listener, app).await;
     });
     format!("http://{addr}")
+}
+
+/// Stands in for tma-office: answers with what it was asked, and a policy of its own.
+async fn office_stub() -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = axum::Router::new().fallback(async |request: Request| {
+        let mut heard = serde_json::Map::from_iter([("asked".into(), request.uri().to_string().into())]);
+        heard.extend(request.headers().iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap().into())));
+        let headers = [("content-security-policy", "script-src 'office'"), ("set-cookie", "theirs=1")];
+        (axum::http::StatusCode::PARTIAL_CONTENT, headers, axum::Json(heard))
+    });
+    let serving = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), serving)
 }
 
 struct Tls(tokio::net::TcpListener, tokio_rustls::TlsAcceptor);

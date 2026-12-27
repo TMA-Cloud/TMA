@@ -24,6 +24,8 @@ pub struct Config {
     pub versions_url: String,
     pub worker_concurrency: usize,
     pub web_dist_dir: Option<PathBuf>,
+    /// Where tma-office answers: the compose files start it beside the server. Not a setting; tests put a stub here.
+    pub office_url: String,
     pub onlyoffice_reject_unauthorized: bool,
 }
 
@@ -131,6 +133,7 @@ impl Config {
                 .unwrap_or_else(|| DEFAULT_VERSIONS_URL.into()),
             worker_concurrency,
             web_dist_dir: locate_web_dist(),
+            office_url: if production { "http://tma-office:3200" } else { "http://127.0.0.1:3200" }.into(),
             onlyoffice_reject_unauthorized: std::env::var("ONLYOFFICE_REJECT_UNAUTHORIZED")
                 .map(|v| v != "false")
                 .unwrap_or(true),

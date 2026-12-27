@@ -16,6 +16,7 @@ mod housekeeping;
 mod limits;
 mod mfa;
 mod misuse;
+mod office;
 mod settings;
 mod shares;
 mod workflow;

@@ -6,6 +6,7 @@ mod auth;
 mod files;
 mod meta;
 mod mfa;
+mod office;
 mod onlyoffice;
 mod public_share;
 mod sessions;
@@ -55,6 +56,7 @@ pub fn router(state: AppState) -> Router {
         .merge(ticketed)
         .nest("/api", api)
         .nest("/s", public_share::routes(state.clone()))
+        .route("/office/{*path}", get(office::serve))
         .fallback(spa::serve)
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .layer(from_fn_with_state(state.clone(), mw::security_headers))
