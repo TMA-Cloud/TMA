@@ -1,8 +1,27 @@
+<div align="center">
+
 # TMA Cloud
 
-Self-hosted cloud storage written in Rust: a web app, a desktop app for Windows, macOS and Linux, and your files encrypted in your own S3-compatible bucket.
+**Self-hosted cloud storage: your files, encrypted in your own bucket, written in Rust.**
 
-**[Website](https://tmacloud.dev)** · **[Documentation](https://tma-cloud.github.io/Wiki)** · **[Changelog](https://tma-cloud.github.io/Wiki/docs/changelog/overview)**
+_By [Zinadin Zidan](https://github.com/ZIDAN44) and the TMA Cloud contributors._
+
+[![CI](https://github.com/TMA-Cloud/TMA/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/TMA-Cloud/TMA/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+[tmacloud.dev](https://tmacloud.dev) · [Download](https://github.com/TMA-Cloud/TMA/releases/latest) · [Documentation](https://tma-cloud.github.io/Wiki) · [Changelog](https://tma-cloud.github.io/Wiki/docs/changelog/overview)
+
+<img src="https://tma-cloud.github.io/Wiki/img/file-manager-light.png" alt="A project folder in the grid view, light theme" width="100%">
+
+<table>
+  <tr>
+    <td width="50%"><img src="https://tma-cloud.github.io/Wiki/img/dashboard.png" alt="The dashboard with recent files, dark theme"></td>
+    <td width="50%"><img src="https://tma-cloud.github.io/Wiki/img/admin-light.png" alt="The Administration settings, light theme"></td>
+  </tr>
+</table>
+
+</div>
+
+TMA Cloud keeps your files on a server you run. You use them from the browser, from the desktop app for Windows, macOS and Linux, or as a folder on your computer with Cloud Drive. The files are encrypted before they reach your S3-compatible bucket. More screens are in the [gallery](https://tma-cloud.github.io/Wiki/docs/gallery).
 
 ## Features
 
@@ -37,17 +56,6 @@ cargo xtask demo                                 # a seeded demo instance on :31
 ```
 
 The server reads its settings from `.env` (see `.env.example`).
-
-## UI Preview
-
-A quick preview of the TMA Cloud interface.  
-Full gallery available in the [Documentation Wiki](https://tma-cloud.github.io/Wiki/docs/gallery).
-
-### Dashboard & File Manager
-
-| Dashboard                                                        | File Manager                                                           |
-| ---------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| ![Dashboard](https://tma-cloud.github.io/Wiki/img/dashboard.png) | ![File Manager](https://tma-cloud.github.io/Wiki/img/file-manager.png) |
 
 ## Documentation
 
