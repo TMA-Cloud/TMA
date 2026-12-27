@@ -143,6 +143,49 @@ async fn trash_takes_trees_and_frees_space() {
     .await;
 }
 
+/// What someone takes out of the trash while it is being emptied keeps its row and its bytes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_wins_over_a_deletion_under_way() {
+    let Some((server, admin)) = Server::with_storage("trash_race").await else { return };
+    let file = put(&admin, "saved.txt", "saved", None).await.id;
+    let me = admin.profile().await.unwrap().id;
+    let lock = format!("SELECT 1 FROM users WHERE id = '{me}' FOR NO KEY UPDATE");
+    let pause = || tokio::time::sleep(std::time::Duration::from_secs(1));
+    admin.trash(std::slice::from_ref(&file)).await.unwrap();
+
+    let mut restoring = server.state.pool.begin().await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(lock.clone())).execute(&mut *restoring).await.unwrap();
+    sqlx::query("UPDATE files SET deleted_at = NULL").execute(&mut *restoring).await.unwrap();
+    let job = admin.delete_forever(std::slice::from_ref(&file)).await.unwrap().job_id.unwrap();
+    pause().await;
+    restoring.commit().await.unwrap();
+    admin.wait_for_job(&job).await.unwrap();
+    pause().await;
+    assert_eq!(read(&admin, &file).await, "saved");
+
+    // A cleanup queued by a save that did commit leaves what the file now holds alone.
+    let keys: Vec<String> = server.objects().await.into_iter().collect();
+    let id = server.state.jobs.send("object-cleanup", json!({ "keys": keys }), None, 0).await.unwrap();
+    let done = format!("SELECT COUNT(*) FROM job_queue WHERE id = '{id}' AND state = 'completed'");
+    eventually("the cleanup ran", || async { server.count(&done).await == 1 }).await;
+    assert_eq!(read(&admin, &file).await, "saved");
+
+    // Something added to a folder as it is trashed goes along, rather than live in a trashed folder.
+    let folder = admin.create_folder("Going", None).await.unwrap().id;
+    let mut adding = server.state.pool.begin().await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(lock)).execute(&mut *adding).await.unwrap();
+    let insert =
+        "INSERT INTO files(id, name, type, parent_id, user_id) VALUES('addedaddedadded1', 'late', 'folder', $1, $2)";
+    sqlx::query(insert).bind(&folder).bind(&me).execute(&mut *adding).await.unwrap();
+    let trash = async { admin.trash(std::slice::from_ref(&folder)).await.unwrap() };
+    let commit = async {
+        pause().await;
+        adding.commit().await.unwrap();
+    };
+    tokio::join!(trash, commit);
+    assert_eq!(server.count("SELECT COUNT(*) FROM files WHERE type = 'folder' AND deleted_at IS NULL").await, 0);
+}
+
 /// The apps draw a progress bar from these lines while many items are moved to the trash.
 #[tokio::test(flavor = "multi_thread")]
 async fn bulk_changes_report_progress() {

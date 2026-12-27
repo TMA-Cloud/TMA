@@ -4,6 +4,7 @@
 use serde_json::json;
 
 use crate::jobs::queues;
+use crate::models::files::orphans;
 use crate::models::shares;
 use crate::state::AppState;
 
@@ -24,11 +25,17 @@ pub async fn enqueue_object_cleanup(state: &AppState, keys: Vec<String>, reason:
     }
 }
 
-/// Run one cleanup job in bounded batches; fails (and retries) on any error.
+/// Run one cleanup job in bounded batches; fails (and retries) on any error. A key
+/// a row still points at stays: a save cut off after its commit queues its own object.
 pub async fn delete_objects(state: &AppState, keys: &[String]) -> anyhow::Result<usize> {
     let mut deleted = 0;
     for chunk in keys.chunks(1000) {
-        let errors = state.storage.delete_many(chunk).await?;
+        let used = orphans::referenced(&state.pool, chunk).await?;
+        let chunk: Vec<String> = chunk.iter().filter(|key| !used.contains(*key)).cloned().collect();
+        if chunk.is_empty() {
+            continue;
+        }
+        let errors = state.storage.delete_many(&chunk).await?;
         if !errors.is_empty() {
             anyhow::bail!("{} object cleanup deletion(s) failed", errors.len());
         }

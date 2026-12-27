@@ -3,6 +3,8 @@
 use serde_json::{Value, json};
 use tma_client::View;
 use tma_server::jobs::queues;
+use tma_server::models::files::trash;
+use tma_server::models::shares;
 
 use crate::harness::{ADMIN, Server, eventually, names, put, read};
 
@@ -52,7 +54,7 @@ async fn scheduled_tasks_remove_only_what_is_old() {
     server.sql(&format!("UPDATE files SET deleted_at = NOW() - INTERVAL '14 days' WHERE id = '{recent}'")).await;
     assert_eq!(run_task(&server, "cleanup-expired-trash").await["files"], 1);
     assert_eq!(names(&admin, View::Trash).await, ["recent.txt"]);
-    assert_eq!(server.objects().await.len(), 3);
+    eventually("its bytes leave the bucket", || async { server.objects().await.len() == 3 }).await;
 
     admin.share(&[expired.clone(), shared.clone()], true, None).await.unwrap();
     let past = "UPDATE share_links SET expires_at = NOW() - INTERVAL '1 hour' WHERE file_id";
@@ -181,4 +183,62 @@ async fn work_that_cannot_be_queued_may_be_sent_again() {
     }
     server.sql("ALTER TABLE job_queue DROP CONSTRAINT queue_down").await;
     admin.copy_items(std::slice::from_ref(&kept), None).await.unwrap();
+}
+
+/// Every write waits for its account before it holds anything else, or two could wait for each other.
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_lock_the_account_first() {
+    let Some((server, admin)) = Server::with_storage("lock_order").await else { return };
+    let me = admin.profile().await.unwrap().id;
+    let folder = admin.create_folder("Shared", None).await.unwrap().id;
+    let old = put(&admin, "old.txt", "old", None).await.id;
+    admin.share(std::slice::from_ref(&folder), true, Some("7d")).await.unwrap();
+    admin.trash(std::slice::from_ref(&old)).await.unwrap();
+    let past = "NOW() - INTERVAL '20 days'";
+    server.sql(&format!("UPDATE files SET deleted_at = {past} WHERE id = '{old}'")).await;
+    server.sql(&format!("UPDATE share_links SET expires_at = {past}")).await;
+
+    let pool = &server.state.pool;
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM users FOR NO KEY UPDATE").execute(&mut *held).await.unwrap();
+    let roots = [folder];
+    let writes = async {
+        tokio::join!(
+            async { shares::unshare_roots(pool, &roots, &me).await.map(drop) },
+            async { trash::cleanup_expired(pool).await.map(drop) },
+            async { shares::cleanup_expired(pool, &server.state.cache).await.map(drop) },
+        )
+    };
+    let check = async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let mut free = Vec::new();
+        for table in ["files", "share_links", "share_link_files"] {
+            let mut tx = pool.begin().await.unwrap();
+            let locked = sqlx::query(sqlx::AssertSqlSafe(format!("SELECT 1 FROM {table} FOR UPDATE NOWAIT")));
+            free.push((table, locked.execute(&mut *tx).await.is_ok()));
+        }
+        held.rollback().await.unwrap();
+        free
+    };
+    let (done, free) = tokio::join!(writes, check);
+    assert!(done.0.is_ok() && done.1.is_ok() && done.2.is_ok(), "{done:?}");
+    assert_eq!(free, [("files", true), ("share_links", true), ("share_link_files", true)]);
+    assert_eq!(server.count("SELECT COUNT(*) FROM share_links").await, 0);
+    assert_eq!(server.count(&format!("SELECT COUNT(*) FROM files WHERE id = '{old}'")).await, 0);
+}
+
+/// An item that is not in the trash keeps every folder above it, and nothing else.
+#[tokio::test(flavor = "multi_thread")]
+async fn emptying_the_trash_goes_around_a_live_item() {
+    let Some((server, admin)) = Server::with_storage("live_in_trash").await else { return };
+    let outer = admin.create_folder("Outer", None).await.unwrap().id;
+    let inner = admin.create_folder("Inner", Some(&outer)).await.unwrap().id;
+    put(&admin, "old.txt", "old", Some(&outer)).await;
+    let live = put(&admin, "live.txt", "live", Some(&inner)).await.id;
+    admin.trash(std::slice::from_ref(&outer)).await.unwrap();
+    server.sql(&format!("UPDATE files SET deleted_at = NULL WHERE id = '{live}'")).await;
+    let me = admin.profile().await.unwrap().id;
+    assert_eq!(trash::delete_forever(&server.state.pool, &[], &me, true).await.unwrap(), 1, "only old.txt goes");
+    assert_eq!(server.count("SELECT COUNT(*) FROM files").await, 3);
+    assert_eq!(read(&admin, &live).await, "live");
 }

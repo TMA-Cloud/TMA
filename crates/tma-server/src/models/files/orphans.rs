@@ -160,6 +160,12 @@ fn skipped(key: Option<String>, id: Option<String>, reason: &str) -> OrphanItemR
     OrphanItemResult { key, id, deleted: false, reason: Some(reason.into()) }
 }
 
+/// Which of these objects a row still points at.
+pub async fn referenced(pool: &PgPool, keys: &[String]) -> anyhow::Result<HashSet<String>> {
+    let used = sqlx::query_scalar("SELECT path FROM files WHERE path = ANY($1::text[])").bind(keys);
+    Ok(used.fetch_all(pool).await?.into_iter().collect())
+}
+
 /// Delete the orphans the admin picked, re-verifying each first.
 pub async fn delete(
     pool: &PgPool,
@@ -174,12 +180,7 @@ pub async fn delete(
     let ids: Vec<String> = ids.iter().cloned().collect::<HashSet<_>>().into_iter().take(MAX_DELETE_BATCH).collect();
 
     let mut storage_results: HashMap<String, OrphanItemResult> = HashMap::new();
-    let referenced: HashSet<String> = sqlx::query_scalar("SELECT path FROM files WHERE path = ANY($1::text[])")
-        .bind(&keys)
-        .fetch_all(pool)
-        .await?
-        .into_iter()
-        .collect();
+    let referenced = referenced(pool, &keys).await?;
     let mut deletable = Vec::new();
     for key in &keys {
         if !is_storage_key(key) {
@@ -203,12 +204,7 @@ pub async fn delete(
         }
     }
     if !deletable.is_empty() {
-        let now_referenced: HashSet<String> = sqlx::query_scalar("SELECT path FROM files WHERE path = ANY($1::text[])")
-            .bind(&deletable)
-            .fetch_all(pool)
-            .await?
-            .into_iter()
-            .collect();
+        let now_referenced = self::referenced(pool, &deletable).await?;
         let safe: Vec<String> = deletable
             .into_iter()
             .filter(|k| {

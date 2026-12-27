@@ -87,6 +87,16 @@ pub fn policy(queue: &str) -> Policy {
             keep_seconds: 3600,
             concurrency: 4,
         },
+        // What its keys name is in no table any more, so it tries for two weeks before it gives up.
+        queues::OBJECT_CLEANUP => Policy {
+            retry_limit: 340,
+            retry_delay: 30,
+            backoff: true,
+            retry_delay_max: 3600,
+            expire_seconds: 1800,
+            keep_seconds: 30 * DAY,
+            concurrency: 4,
+        },
         _ => Policy {
             retry_limit: 5,
             retry_delay: 30,
@@ -147,6 +157,17 @@ impl JobQueue {
         singleton_key: Option<&str>,
         delay_secs: i64,
     ) -> anyhow::Result<Uuid> {
+        Self::send_with(&self.pool, queue, data, singleton_key, delay_secs).await
+    }
+
+    /// Queue a job in the caller's transaction, so it exists only if that commits.
+    pub async fn send_with<'e, E: sqlx::PgExecutor<'e>>(
+        db: E,
+        queue: &str,
+        data: Value,
+        singleton_key: Option<&str>,
+        delay_secs: i64,
+    ) -> anyhow::Result<Uuid> {
         let p = policy(queue);
         let id = Uuid::new_v4();
         sqlx::query(
@@ -169,7 +190,7 @@ impl JobQueue {
         .bind(p.keep_seconds)
         .bind(delay_secs as f64)
         .bind(NOTIFY_CHANNEL)
-        .execute(&self.pool)
+        .execute(db)
         .await?;
         Ok(id)
     }

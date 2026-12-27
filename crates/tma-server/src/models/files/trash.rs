@@ -1,13 +1,17 @@
 //! The trash: soft delete of whole trees, restore (with clash renames),
 //! permanent deletion in bounded batches, and expiry after 15 days.
 
-use sqlx::PgPool;
+use serde_json::json;
+use sqlx::{PgPool, Postgres, Transaction};
 
-use crate::storage::Storage;
+use crate::jobs::{JobQueue, queues};
 
 /// Move items and their subtrees to the trash; returns every trashed id.
 pub async fn trash(pool: &PgPool, ids: &[String], owner: &str) -> anyhow::Result<Vec<String>> {
-    Ok(sqlx::query_scalar(
+    let mut tx = pool.begin().await?;
+    // First, so something being added to one of these folders is seen and goes along.
+    super::crud::lock_account(&mut tx, owner).await?;
+    let trashed = sqlx::query_scalar(
         "WITH RECURSIVE sub(id, visited) AS (
            SELECT id, ARRAY[id] FROM files WHERE id = ANY($1::text[]) AND user_id = $2 AND deleted_at IS NULL
            UNION ALL
@@ -18,8 +22,10 @@ pub async fn trash(pool: &PgPool, ids: &[String], owner: &str) -> anyhow::Result
     )
     .bind(ids)
     .bind(owner)
-    .fetch_all(pool)
-    .await?)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(trashed)
 }
 
 /// Share tokens of every share that includes any of these items.
@@ -128,30 +134,35 @@ pub async fn restore(pool: &PgPool, ids: &[String], owner: &str) -> anyhow::Resu
     Ok(staged)
 }
 
-/// Permanently delete trashed trees (or the whole trash), deepest rows first,
-/// deleting each batch's objects before its rows so nothing is orphaned.
-pub async fn delete_forever(
-    pool: &PgPool,
-    storage: &Storage,
-    ids: &[String],
-    owner: &str,
-    all_trash: bool,
-) -> anyhow::Result<i64> {
+/// Queue the objects of deleted rows for deletion, in the transaction that deletes the
+/// rows: whichever way it ends, no row is left without its bytes and no bytes are forgotten.
+async fn queue_objects(tx: &mut Transaction<'_, Postgres>, paths: Vec<Option<String>>) -> anyhow::Result<()> {
+    let keys: Vec<String> = paths.into_iter().flatten().collect();
+    if !keys.is_empty() {
+        let job = json!({ "keys": keys, "reason": "deleted-files" });
+        JobQueue::send_with(&mut **tx, queues::OBJECT_CLEANUP, job, None, 0).await?;
+    }
+    Ok(())
+}
+
+/// Permanently delete trashed trees (or the whole trash), deepest rows first. Only what
+/// is still in the trash goes: it may be restored while this waits or works.
+pub async fn delete_forever(pool: &PgPool, ids: &[String], owner: &str, all_trash: bool) -> anyhow::Result<i64> {
     let mut conn = pool.acquire().await?;
     sqlx::query("DROP TABLE IF EXISTS delete_stage").execute(&mut *conn).await?;
     sqlx::query(
         "CREATE TEMP TABLE delete_stage ON COMMIT PRESERVE ROWS AS
-         WITH RECURSIVE sub(id, path, type, depth, visited) AS (
-           SELECT f.id, f.path, f.type, 0, ARRAY[f.id] FROM files f
+         WITH RECURSIVE sub(id, depth, visited) AS (
+           SELECT f.id, 0, ARRAY[f.id] FROM files f
             WHERE f.user_id = $2 AND f.deleted_at IS NOT NULL
               AND (($3 AND NOT EXISTS (SELECT 1 FROM files parent WHERE parent.id = f.parent_id AND parent.user_id = $2 AND parent.deleted_at IS NOT NULL))
                    OR (NOT $3 AND f.id = ANY($1::text[])))
            UNION ALL
-           SELECT child.id, child.path, child.type, sub.depth + 1, sub.visited || child.id
+           SELECT child.id, sub.depth + 1, sub.visited || child.id
              FROM files child JOIN sub ON child.parent_id = sub.id
             WHERE child.user_id = $2 AND child.deleted_at IS NOT NULL AND NOT child.id = ANY(sub.visited)
          )
-         SELECT DISTINCT ON (id) id, path, type, depth FROM sub ORDER BY id, depth DESC",
+         SELECT DISTINCT ON (id) id, depth FROM sub ORDER BY id, depth DESC",
     )
     .bind(ids)
     .bind(owner)
@@ -162,31 +173,35 @@ pub async fn delete_forever(
         sqlx::query("CREATE INDEX delete_stage_depth_idx ON delete_stage(depth DESC, id)").execute(&mut *conn).await?;
         let mut total = 0i64;
         loop {
-            let batch: Vec<(String, Option<String>, String)> =
-                sqlx::query_as("SELECT id, path, type FROM delete_stage ORDER BY depth DESC, id LIMIT 4000")
+            let batch: Vec<String> =
+                sqlx::query_scalar("SELECT id FROM delete_stage ORDER BY depth DESC, id LIMIT 4000")
                     .fetch_all(&mut *conn)
                     .await?;
             if batch.is_empty() {
                 break;
             }
-            let keys: Vec<String> = batch.iter().filter(|r| r.2 == "file").filter_map(|r| r.1.clone()).collect();
-            if !keys.is_empty() {
-                let errors = storage.delete_many(&keys).await?;
-                if !errors.is_empty() {
-                    anyhow::bail!("{} object deletion(s) failed", errors.len());
-                }
-            }
-            let batch_ids: Vec<&str> = batch.iter().map(|r| r.0.as_str()).collect();
-            sqlx::query("DELETE FROM files WHERE id = ANY($1::text[]) AND user_id = $2")
-                .bind(&batch_ids)
-                .bind(owner)
-                .execute(&mut *conn)
-                .await?;
-            sqlx::query("DELETE FROM delete_stage WHERE id = ANY($1::text[])")
-                .bind(&batch_ids)
-                .execute(&mut *conn)
-                .await?;
-            total += batch_ids.len() as i64;
+            let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+            super::crud::lock_account(&mut tx, owner).await?;
+            // A folder that still holds something stays, and so does every folder above it.
+            let paths: Vec<Option<String>> = sqlx::query_scalar(
+                "WITH RECURSIVE held(id) AS (
+                   SELECT child.parent_id FROM files child WHERE child.parent_id = ANY($1::text[])
+                      AND (child.deleted_at IS NULL OR NOT child.id = ANY($1::text[]))
+                   UNION
+                   SELECT f.parent_id FROM files f JOIN held ON f.id = held.id WHERE f.parent_id = ANY($1::text[])
+                 )
+                 DELETE FROM files f WHERE f.id = ANY($1::text[]) AND f.user_id = $2 AND f.deleted_at IS NOT NULL
+                    AND NOT EXISTS (SELECT 1 FROM held WHERE held.id = f.id)
+                 RETURNING f.path",
+            )
+            .bind(&batch)
+            .bind(owner)
+            .fetch_all(&mut *tx)
+            .await?;
+            total += paths.len() as i64;
+            queue_objects(&mut tx, paths).await?;
+            sqlx::query("DELETE FROM delete_stage WHERE id = ANY($1::text[])").bind(&batch).execute(&mut *tx).await?;
+            tx.commit().await?;
         }
         anyhow::Ok(total)
     }
@@ -195,53 +210,59 @@ pub async fn delete_forever(
     result
 }
 
+/// Up to 500 files, or empty folders, past their time in the trash, with their accounts locked.
+async fn expired_items(tx: &mut Transaction<'_, Postgres>, kind: &str) -> anyhow::Result<Vec<String>> {
+    let expired: Vec<(String, String)> = sqlx::query_as(
+        "SELECT f.id, f.user_id FROM files f WHERE f.type = $1 AND f.deleted_at < NOW() - INTERVAL '15 days'
+            AND (f.type = 'file' OR NOT EXISTS (SELECT 1 FROM files child WHERE child.parent_id = f.id))
+          ORDER BY f.deleted_at, f.id LIMIT 500",
+    )
+    .bind(kind)
+    .fetch_all(&mut **tx)
+    .await?;
+    let (ids, owners): (Vec<String>, Vec<String>) = expired.into_iter().unzip();
+    super::crud::lock_accounts(tx, &owners).await?;
+    Ok(ids)
+}
+
 /// One slice of expired-trash cleanup (15 days); `has_more` asks for another slice.
-pub async fn cleanup_expired(pool: &PgPool, storage: &Storage) -> anyhow::Result<(i64, i64, bool)> {
+pub async fn cleanup_expired(pool: &PgPool) -> anyhow::Result<(i64, i64, bool)> {
     let started = std::time::Instant::now();
     let max_runtime = std::time::Duration::from_secs(45 * 60);
     let (mut files, mut folders, mut batches) = (0i64, 0i64, 0);
     while batches < 100 && started.elapsed() < max_runtime {
-        let expired: Vec<(String, Option<String>)> = sqlx::query_as(
-            "SELECT id, path FROM files WHERE type = 'file' AND deleted_at IS NOT NULL AND deleted_at < NOW() - INTERVAL '15 days'
-              ORDER BY deleted_at, id LIMIT 500",
+        let mut tx = pool.begin().await?;
+        let expired = expired_items(&mut tx, "file").await?;
+        let paths: Vec<Option<String>> = sqlx::query_scalar(
+            "DELETE FROM files WHERE id = ANY($1::text[]) AND deleted_at < NOW() - INTERVAL '15 days' RETURNING path",
         )
-        .fetch_all(pool)
+        .bind(&expired)
+        .fetch_all(&mut *tx)
         .await?;
-        if expired.is_empty() {
-            break;
-        }
-        let keys: Vec<String> = expired.iter().filter_map(|r| r.1.clone()).collect();
-        let errors = storage.delete_many(&keys).await?;
-        if !errors.is_empty() {
-            // Object deletion is idempotent: keep the rows so the next run retries the whole batch.
-            anyhow::bail!("{} object deletion(s) failed", errors.len());
-        }
-        let ids: Vec<&str> = expired.iter().map(|r| r.0.as_str()).collect();
-        sqlx::query("DELETE FROM files WHERE id = ANY($1::text[]) AND type = 'file' AND deleted_at < NOW() - INTERVAL '15 days'")
-            .bind(&ids)
-            .execute(pool)
-            .await?;
-        files += ids.len() as i64;
+        files += paths.len() as i64;
+        queue_objects(&mut tx, paths).await?;
+        tx.commit().await?;
         batches += 1;
-        if ids.len() < 500 {
+        if expired.len() < 500 {
             break;
         }
     }
     // Folders go only once empty, so a cascade can never take a row whose object was not deleted.
     while batches < 100 && started.elapsed() < max_runtime {
+        let mut tx = pool.begin().await?;
+        let expired = expired_items(&mut tx, "folder").await?;
         let deleted = sqlx::query(
-            "WITH doomed AS (
-               SELECT f.id FROM files f WHERE f.type = 'folder' AND f.deleted_at IS NOT NULL AND f.deleted_at < NOW() - INTERVAL '15 days'
-                  AND NOT EXISTS (SELECT 1 FROM files child WHERE child.parent_id = f.id)
-                ORDER BY f.deleted_at, f.id LIMIT 500
-             ) DELETE FROM files f USING doomed d WHERE f.id = d.id",
+            "DELETE FROM files f WHERE f.id = ANY($1::text[]) AND f.deleted_at < NOW() - INTERVAL '15 days'
+                AND NOT EXISTS (SELECT 1 FROM files child WHERE child.parent_id = f.id)",
         )
-        .execute(pool)
+        .bind(&expired)
+        .execute(&mut *tx)
         .await?
         .rows_affected() as i64;
+        tx.commit().await?;
         folders += deleted;
         batches += 1;
-        if deleted < 500 {
+        if expired.len() < 500 {
             break;
         }
     }

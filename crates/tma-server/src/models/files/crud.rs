@@ -183,6 +183,15 @@ pub async fn lock_account(tx: &mut Transaction<'_, Postgres>, owner: &str) -> an
     Ok(())
 }
 
+/// `lock_account` for work that spans accounts: always in the same order.
+pub async fn lock_accounts(tx: &mut Transaction<'_, Postgres>, owners: &[String]) -> anyhow::Result<()> {
+    sqlx::query("SELECT 1 FROM users WHERE id = ANY($1::text[]) ORDER BY id FOR NO KEY UPDATE")
+        .bind(owners)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 /// Lock the account row and refuse when `added` bytes would cross its limit.
 pub async fn check_quota(tx: &mut Transaction<'_, Postgres>, owner: &str, added: i64) -> anyhow::Result<()> {
     let row: Option<(i64, i64, Option<i64>)> = sqlx::query_as(

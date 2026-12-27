@@ -70,14 +70,10 @@ async fn file_operation(state: &AppState, job: &Job) -> anyhow::Result<Value> {
             (trashed.len() as i64, types::FILE_DELETED)
         }
         "restore" => (trash::restore(&state.pool, &ids, owner).await?, types::FILE_RESTORED),
-        "delete-permanently" => (
-            trash::delete_forever(&state.pool, &state.storage, &ids, owner, false).await?,
-            types::FILE_PERMANENTLY_DELETED,
-        ),
-        "empty-trash" => (
-            trash::delete_forever(&state.pool, &state.storage, &[], owner, true).await?,
-            types::FILE_PERMANENTLY_DELETED,
-        ),
+        "delete-permanently" => {
+            (trash::delete_forever(&state.pool, &ids, owner, false).await?, types::FILE_PERMANENTLY_DELETED)
+        }
+        "empty-trash" => (trash::delete_forever(&state.pool, &[], owner, true).await?, types::FILE_PERMANENTLY_DELETED),
         other => anyhow::bail!("Unknown file operation: {other}"),
     };
     state.events.publish_batch(owner, vec![(event, json!({ "userId": owner, "action": task, "count": count }))]).await;
@@ -86,7 +82,7 @@ async fn file_operation(state: &AppState, job: &Job) -> anyhow::Result<Value> {
 
 /// One bounded pass of expired-trash cleanup; a backlog continues in a minute.
 async fn trash_cleanup(state: &AppState) -> anyhow::Result<Value> {
-    let (files, folders, has_more) = trash::cleanup_expired(&state.pool, &state.storage).await?;
+    let (files, folders, has_more) = trash::cleanup_expired(&state.pool).await?;
     if has_more {
         state.jobs.send(queues::FILE_OPERATIONS, json!({ "task": "continue-trash-cleanup" }), None, 60).await?;
     }

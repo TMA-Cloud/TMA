@@ -88,6 +88,7 @@ pub async fn links_for(pool: &PgPool, ids: &[String], owner: &str) -> anyhow::Re
 /// Remove the roots' trees from every share; returns the tokens affected.
 pub async fn unshare_roots(pool: &PgPool, roots: &[String], owner: &str) -> anyhow::Result<Vec<String>> {
     let mut tx = pool.begin().await?;
+    crate::models::files::crud::lock_account(&mut tx, owner).await?;
     sqlx::query(
         "CREATE TEMP TABLE unshare_stage ON COMMIT DROP AS
          WITH RECURSIVE tree(id, visited) AS (
@@ -394,16 +395,20 @@ pub async fn cleanup_expired(pool: &PgPool, cache: &Cache) -> anyhow::Result<u64
     let mut total = 0;
     for _ in 0..100 {
         let mut tx = pool.begin().await?;
-        let expired: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT id, file_id, user_id FROM share_links WHERE expires_at IS NOT NULL AND expires_at < NOW()
-              ORDER BY expires_at, id LIMIT 500 FOR UPDATE SKIP LOCKED",
+        let found: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id, user_id FROM share_links WHERE expires_at < NOW() ORDER BY expires_at, id LIMIT 500",
         )
         .fetch_all(&mut *tx)
         .await?;
-        if expired.is_empty() {
-            tx.commit().await?;
-            break;
-        }
+        let (found, owners): (Vec<String>, Vec<String>) = found.into_iter().unzip();
+        crate::models::files::crud::lock_accounts(&mut tx, &owners).await?;
+        // Its owner may have given a link more time meanwhile.
+        let expired: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id, file_id FROM share_links WHERE id = ANY($1::text[]) AND expires_at < NOW() ORDER BY id FOR UPDATE",
+        )
+        .bind(&found)
+        .fetch_all(&mut *tx)
+        .await?;
         let ids: Vec<&str> = expired.iter().map(|r| r.0.as_str()).collect();
         // Every member, not just the roots: descendants carry the shared flag too.
         let members: Vec<String> =
@@ -424,7 +429,7 @@ pub async fn cleanup_expired(pool: &PgPool, cache: &Cache) -> anyhow::Result<u64
         tx.commit().await?;
         total += ids.len() as u64;
         forget_tokens(cache, &ids).await;
-        if ids.len() < 500 {
+        if found.len() < 500 {
             break;
         }
     }
