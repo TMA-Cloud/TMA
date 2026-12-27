@@ -15,7 +15,7 @@ const MOUNTED: [(&str, &str); 10] = [
     ("files/mod.rs", "/api/files"),
     ("meta.rs", "/api"),
     ("mfa.rs", "/api"),
-    ("onlyoffice.rs", "/api/onlyoffice"),
+    ("onlyoffice/mod.rs", "/api/onlyoffice"),
     ("public_share.rs", "/s"),
     ("sessions.rs", "/api"),
     ("subusers.rs", "/api/user"),
