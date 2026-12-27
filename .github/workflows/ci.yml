@@ -201,9 +201,9 @@ jobs:
         with:
           persist-credentials: false
 
-      # Known vulnerabilities, yanked releases, licenses and crate sources, as deny.toml sets
-      # them. It reads the advisory database fresh each run, so a new advisory fails main too.
+      # Licenses, banned crates and crate sources, as deny.toml sets them. Only a change of ours
+      # can fail these; known vulnerabilities, which can appear any day, are in advisories.yml.
       - name: cargo deny
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
-          command: check
+          command: check bans licenses sources
