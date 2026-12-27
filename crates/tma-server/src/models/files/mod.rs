@@ -261,11 +261,22 @@ pub async fn assert_live_folders<'e, E: sqlx::PgExecutor<'e>>(
     Ok(())
 }
 
+const MAX_CLASHES: u32 = 10_000;
+
 /// `LIKE` pattern for "name (n).ext" clashes, with wildcards escaped.
 pub fn clash_pattern(name: &str, is_file: bool) -> String {
     let escape = |v: &str| v.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
-    let (stem, ext) = if is_file { tma_core::names::split_ext(name) } else { (name, "") };
-    format!("{} (%){}", escape(stem), escape(ext))
+    // A long name is cut more the longer its number is. So: what the names with a number of
+    // each length start and end with, their digits chosen to have neither in common.
+    let names = [1, 22, 333, 4444, MAX_CLASHES].map(|n| tma_core::names::numbered_name(name, n, is_file));
+    let common = |a: &str, b: &str| a.chars().zip(b.chars()).take_while(|(a, b)| a == b).count();
+    let start = names.iter().map(|n| common(&names[0], n)).min().unwrap_or(0);
+    let rests =
+        names.each_ref().map(|n| n.chars().skip(start).collect::<Vec<_>>().into_iter().rev().collect::<String>());
+    let end = rests.iter().map(|r| common(&rests[0], r)).min().unwrap_or(0);
+    let before: String = names[0].chars().take(start).collect();
+    let after: String = rests[0].chars().take(end).collect::<Vec<_>>().into_iter().rev().collect();
+    format!("{}%{}", escape(&before), escape(&after))
 }
 
 /// The first free name for `desired` given the lowercase names already taken.
@@ -277,7 +288,7 @@ pub fn allocate_name(
     if !taken.contains(&desired.to_lowercase()) {
         return Ok(desired.to_string());
     }
-    for n in 1..=10_000u32 {
+    for n in 1..=MAX_CLASHES {
         let candidate = tma_core::names::numbered_name(desired, n, is_file);
         if !taken.contains(&candidate.to_lowercase()) {
             return Ok(candidate);
@@ -294,6 +305,18 @@ mod tests {
     fn clash_patterns() {
         assert_eq!(clash_pattern("50%_off.pdf", true), "50\\%\\_off (%).pdf");
         assert_eq!(clash_pattern("Docs", false), "Docs (%)");
+        // The numbered names of a long one are shorter than it, and still found.
+        let long = format!("{}.pdf", "x".repeat(251));
+        assert_eq!(clash_pattern(&long, true), format!("{}%).pdf", "x".repeat(243)));
+        // The number may move behind a long ending, or the ending look like a number itself.
+        assert_eq!(clash_pattern("a.x (10000)", true), "a (%).x (10000)");
+        for name in [format!("a.{}", "b".repeat(248)), format!("{}.{}", "a".repeat(180), "b".repeat(68)), long] {
+            let pattern = clash_pattern(&name, true);
+            let (start, end) = pattern.split_once('%').unwrap();
+            for made in (1..=MAX_CLASHES).map(|n| tma_core::names::numbered_name(&name, n, true)) {
+                assert!(made.strip_prefix(start).is_some_and(|rest| rest.ends_with(end)), "{pattern}: {made}");
+            }
+        }
         let taken: std::collections::HashSet<String> = ["a.txt".into(), "a (1).txt".into()].into();
         assert_eq!(allocate_name("A.txt", &taken, true).unwrap(), "A (2).txt");
     }

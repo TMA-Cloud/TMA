@@ -73,14 +73,35 @@ pub fn split_ext(name: &str) -> (&str, &str) {
     (&name[..name.len() - ext.len()], ext)
 }
 
+/// An ending longer than this is no file type, and may be cut with the rest of a long name.
+const MAX_EXT: usize = 64;
+
+fn utf16_len(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+/// `stem`, `suffix` and `ext` in one name, with the stem cut where that would be too long to store.
+fn suffixed(stem: &str, suffix: &str, ext: &str) -> String {
+    if utf16_len(stem) + utf16_len(suffix) + utf16_len(ext) <= MAX_ITEM_NAME_LENGTH {
+        return format!("{stem}{suffix}{ext}");
+    }
+    if utf16_len(ext) > MAX_EXT {
+        return suffixed(&format!("{stem}{ext}"), suffix, "");
+    }
+    let mut room = MAX_ITEM_NAME_LENGTH.saturating_sub(utf16_len(suffix) + utf16_len(ext));
+    let fits = |c: &char| {
+        let left = room.checked_sub(c.len_utf16());
+        room = left.unwrap_or(0);
+        left.is_some()
+    };
+    let cut: String = stem.chars().take_while(fits).collect();
+    format!("{}{suffix}{ext}", cut.trim_end())
+}
+
 /// "Report (2).pdf" for a clash, keeping the extension of files.
 pub fn numbered_name(name: &str, counter: u32, is_file: bool) -> String {
-    if is_file {
-        let (stem, ext) = split_ext(name);
-        format!("{stem} ({counter}){ext}")
-    } else {
-        format!("{name} ({counter})")
-    }
+    let (stem, ext) = if is_file { split_ext(name) } else { (name, "") };
+    suffixed(stem, &format!(" ({counter})"), ext)
 }
 
 /// The name a refused save is kept under, beside the file: "Report (conflicted copy
@@ -90,7 +111,7 @@ pub fn conflict_name(name: &str, when: &str) -> String {
         Some(dot) if dot > 0 => (&name[..dot], &name[dot..]),
         _ => (name, ""),
     };
-    format!("{stem} (conflicted copy {when}){ext}")
+    suffixed(stem, &format!(" (conflicted copy {when})"), ext)
 }
 
 /// Whether `name` is already taken among `names`, ignoring case as Windows and macOS do.
@@ -224,6 +245,19 @@ mod tests {
         assert_eq!(extname(".index.md"), ".md");
         assert_eq!(numbered_name("photo.jpg", 2, true), "photo (2).jpg");
         assert_eq!(numbered_name("Docs", 1, false), "Docs (1)");
+        let long = |c: &str, n: usize, ext: &str| format!("{}{ext}", c.repeat(n));
+        assert_eq!(numbered_name(&long("x", 251, ".txt"), 1, true), long("x", 247, " (1).txt"));
+        assert_eq!(numbered_name(&long("x", 251, ""), 1, false), long("x", 251, " (1)"), "it just fits");
+        for name in [long("😀", 125, ".docx"), format!("a.{}", "b".repeat(253)), format!("x {}", "y".repeat(253))] {
+            assert!(is_valid_item_name(&name));
+            for made in [numbered_name(&name, 10_000, true), conflict_name(&name, "2026-10-15 1946")] {
+                assert!(is_valid_item_name(&made) && made.contains(" ("), "{made}");
+            }
+        }
+        assert!(
+            conflict_name(&long("😀", 125, ".docx"), "2026-10-15 1946")
+                .ends_with(" (conflicted copy 2026-10-15 1946).docx")
+        );
     }
 
     /// Whether a name is safe as one Windows path component.
