@@ -47,13 +47,12 @@ fn expires_at(expiry: Option<&str>) -> Option<jiff::Timestamp> {
 
 /// `ids` may be one string or an array; `shared` may be a boolean or its string form.
 fn parse_share_body(body: &Value) -> Result<(Vec<String>, bool, Option<String>), ApiError> {
-    let ids: Vec<String> = match body.get("ids") {
-        Some(Value::String(s)) if !s.trim().is_empty() => vec![s.clone()],
-        Some(Value::Array(items)) if !items.is_empty() && items.len() <= 500 => {
-            items.iter().map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).collect()
-        }
-        _ => return Err(ApiError::validation("ids", "File IDs must contain between 1 and 500 entries")),
+    let ids: Option<Vec<String>> = match body.get("ids") {
+        Some(Value::String(s)) => Some(vec![s.trim().to_string()]),
+        Some(Value::Array(items)) => Some(items.iter().map(|v| v.as_str().unwrap_or_default().to_string()).collect()),
+        _ => None,
     };
+    let ids = require_ids(&ids)?;
     let shared = match body.get("shared") {
         None | Some(Value::Null) => true,
         Some(Value::Bool(b)) => *b,
@@ -91,8 +90,7 @@ pub async fn share(
         return Ok(message("Files unshared successfully."));
     }
     // Only the caller's own items: another account's ID must never get a live link.
-    let unique: std::collections::HashSet<&String> = ids.iter().collect();
-    if items.len() != unique.len() {
+    if items.len() != ids.len() {
         return Err(ApiError::not_found("File not found"));
     }
     let expiry_label = expiry.clone().unwrap_or_else(|| "7d".into());

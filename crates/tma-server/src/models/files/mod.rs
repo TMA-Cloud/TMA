@@ -4,6 +4,7 @@
 pub mod archive;
 pub mod changes;
 pub mod crud;
+pub mod depth;
 pub mod import;
 pub mod listing;
 pub mod locks;

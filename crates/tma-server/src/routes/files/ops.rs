@@ -106,8 +106,7 @@ async fn paste_context(
     let requested = parent_id(body.parent_id.as_deref())?;
     let target = listing::resolve_target_folder(&state.pool, requested.as_deref(), &auth.owner_id).await?;
     let items = listing::briefs(&state.pool, &ids, &auth.owner_id, false).await?;
-    let unique: std::collections::HashSet<&String> = ids.iter().collect();
-    if items.len() != unique.len() {
+    if items.len() != ids.len() {
         return Err(ApiError::not_found("Some items no longer exist or are in the trash"));
     }
     let folder_name = listing::folder_name(&state.pool, target.as_deref(), &auth.owner_id).await?;

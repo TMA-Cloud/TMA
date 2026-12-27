@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use axum::Json;
-use axum::extract::{Multipart, Path, State};
+use axum::extract::{Path, State};
 use serde_json::json;
 use tma_core::Permission;
 use tma_core::api::{BulkUploadResponse, FileItem, UploadFailure};
@@ -20,6 +20,7 @@ use crate::services::audit::Event;
 use crate::services::events::types;
 use crate::services::{cleanup, limits};
 use crate::state::AppState;
+use crate::transfer::form::Form;
 use crate::transfer::upload::{self, folder_segments};
 use crate::util::client_mtime;
 
@@ -29,13 +30,7 @@ fn upload_key(auth: &AuthUser) -> String {
 
 /// An upload's permission and rate checks; a refusal reads the body first, so
 /// the client hears why (see `upload::refuse`).
-async fn admit(
-    state: &AppState,
-    auth: &AuthUser,
-    ctx: &ReqCtx,
-    need: Permission,
-    form: Multipart,
-) -> ApiResult<Multipart> {
+async fn admit(state: &AppState, auth: &AuthUser, ctx: &ReqCtx, need: Permission, form: Form) -> ApiResult<Form> {
     let checks = async {
         auth::require(state, auth, ctx, need).await?;
         state.limits.check(limits::UPLOAD, &upload_key(auth)).map_err(ApiError::from)
@@ -61,7 +56,7 @@ pub async fn check(
     };
     let used = users::storage_used(&state.pool, &auth.owner_id).await?;
     if let Some(limit) = users::storage_limit(&state.pool, &auth.owner_id).await?
-        && used + size > limit
+        && used.saturating_add(size) > limit
     {
         return Err(ApiError::storage_limit(format!(
             "Storage limit exceeded. You have used {} of {}. {} available.",
@@ -107,17 +102,24 @@ fn first_upload(outcome: &upload::UploadOutcome) -> ApiResult<crud::StreamedUplo
 }
 
 async fn owned_file(state: &AppState, id: &str, owner: &str) -> ApiResult<crud::StoredFile> {
-    crud::get(&state.pool, id, owner).await?.ok_or_else(|| ApiError::not_found("File not found"))
+    let item = crud::get(&state.pool, id, owner).await?.filter(|item| !item.is_folder());
+    item.ok_or_else(|| ApiError::not_found("File not found"))
+}
+
+/// Bytes the account can still take, those of the file it is `replacing` too; `None` without a limit.
+async fn space_left(state: &AppState, auth: &AuthUser, replacing: Option<&str>) -> ApiResult<Option<u64>> {
+    let left = users::storage_left(&state.pool, &auth.owner_id, replacing).await?;
+    Ok(left.map(|left| left.max(0) as u64))
 }
 
 pub async fn single(
     State(state): State<AppState>,
     ctx: ReqCtx,
     auth: AuthUser,
-    form: Multipart,
+    form: Form,
 ) -> ApiResult<Json<FileItem>> {
     let form = admit(&state, &auth, &ctx, Permission::Upload, form).await?;
-    let mut outcome = upload::receive(&state, form, true).await?;
+    let mut outcome = upload::receive(&state, form, true, space_left(&state, &auth, None).await?).await?;
     let file = first_upload(&outcome)?;
     validate_name(&file.name).map_err(|_| ApiError::bad_request("Invalid file name"))?;
     let parent = parent_id(outcome.field("parentId"))?;
@@ -170,10 +172,10 @@ pub async fn bulk(
     State(state): State<AppState>,
     ctx: ReqCtx,
     auth: AuthUser,
-    form: Multipart,
+    form: Form,
 ) -> ApiResult<Json<BulkUploadResponse>> {
     let form = admit(&state, &auth, &ctx, Permission::Upload, form).await?;
-    let mut outcome = upload::receive(&state, form, false).await?;
+    let mut outcome = upload::receive(&state, form, false, space_left(&state, &auth, None).await?).await?;
     let relative = outcome.field_list("relativePaths").to_vec();
     let client_ids = outcome.field_list("clientIds").to_vec();
     let mtimes = outcome.field_list("lastModifiedTimes").to_vec();
@@ -271,12 +273,16 @@ pub async fn replace(
     ctx: ReqCtx,
     auth: AuthUser,
     Path(id): Path<String>,
-    form: Multipart,
+    form: Form,
 ) -> ApiResult<Json<FileItem>> {
     let form = admit(&state, &auth, &ctx, Permission::Edit, form).await?;
-    let mut outcome = upload::receive(&state, form, true).await?;
+    let existing = match owned_file(&state, &id, &auth.owner_id).await {
+        Ok(file) => file,
+        Err(err) => return Err(upload::refuse(form, err).await),
+    };
+    let space = space_left(&state, &auth, Some(&id)).await?;
+    let mut outcome = upload::receive(&state, form, true, space).await?;
     let upload = first_upload(&outcome)?;
-    let existing = owned_file(&state, &id, &auth.owner_id).await?;
     validate_name(&existing.name).map_err(|_| ApiError::bad_request("Invalid file name"))?;
     let modified = client_mtime(outcome.field("lastModifiedTimes"));
     // The content version the client's copy came from; omitted, the save always lands.

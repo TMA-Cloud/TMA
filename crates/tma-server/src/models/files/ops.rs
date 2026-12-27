@@ -109,6 +109,8 @@ pub async fn move_items(pool: &PgPool, ids: &[String], parent: Option<&str>, own
     let moving: Vec<&(String, Option<String>, String, String)> =
         rows.iter().filter(|r| r.1.as_deref() != parent).collect();
     if !moving.is_empty() {
+        let levels = super::depth::levels(&mut tx, ids, owner).await?;
+        super::depth::check(&mut tx, parent, levels).await?;
         let items: Vec<(Option<String>, String, String)> =
             moving.iter().map(|r| (Some(r.0.clone()), r.3.clone(), r.2.clone())).collect();
         let names = allocate_target_names(&mut tx, owner, parent, &items).await?;
@@ -160,6 +162,10 @@ struct StageFile {
     size: Option<i64>,
 }
 
+/// Items one copy may make. The bytes count against the quota, but empty files and
+/// folders do not, and picking a folder with what is inside it copies that twice.
+const MAX_COPY: i64 = 100_000;
+
 /// Copy items under `parent`. With `operation_id` the copy is idempotent: a
 /// retried job returns the IDs the first attempt committed.
 pub async fn copy_items(
@@ -188,6 +194,8 @@ pub async fn copy_items(
     assert_live_folders(pool, &[parent.map(String::from)], owner).await?;
     let mut conn = pool.acquire().await?;
     let seed = operation_id.map(|o| o.to_string());
+    // One left behind when a copy was cut off mid-query, by a timeout or a shutdown.
+    sqlx::query("DROP TABLE IF EXISTS copy_stage").execute(&mut *conn).await?;
     sqlx::query(
         r"CREATE TEMP TABLE copy_stage ON COMMIT PRESERVE ROWS AS
           WITH RECURSIVE tree AS (
@@ -205,11 +213,12 @@ pub async fn copy_items(
                  path AS source_path,
                  CASE WHEN type = 'file' THEN new_id || COALESCE(SUBSTRING(name FROM '^.+?(\.[^.]*)$'), '') ELSE NULL END AS new_path,
                  NULL::text AS new_parent_id, starred, modified, dek_wrapped, dek_kek_version
-            FROM planned",
+            FROM planned LIMIT $4",
     )
     .bind(ids)
     .bind(owner)
     .bind(seed)
+    .bind(MAX_COPY + 1)
     .execute(&mut *conn)
     .await?;
     let result = copy_staged(pool, storage, &mut conn, parent, owner, operation_id).await;
@@ -229,6 +238,9 @@ async fn copy_staged(
     if count == 0 {
         return Ok(Vec::new());
     }
+    if count > MAX_COPY {
+        return Err(DomainError::BadRequest(format!("A copy can hold at most {MAX_COPY} items")).into());
+    }
     sqlx::query("CREATE INDEX copy_stage_parent_idx ON copy_stage(root_order, source_parent_id)")
         .execute(&mut *conn)
         .await?;
@@ -243,7 +255,12 @@ async fn copy_staged(
         sqlx::query_as("SELECT root_order, new_id, new_name, type FROM copy_stage WHERE depth = 0 ORDER BY root_order")
             .fetch_all(&mut *conn)
             .await?;
+    let levels: i64 =
+        sqlx::query_scalar("SELECT COALESCE(MAX(depth) + 1, 0)::bigint FROM copy_stage WHERE type = 'folder'")
+            .fetch_one(&mut *conn)
+            .await?;
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    super::depth::check(&mut tx, parent, levels).await?;
     let items: Vec<(Option<String>, String, String)> = roots.iter().map(|r| (None, r.2.clone(), r.3.clone())).collect();
     let names = allocate_target_names(&mut tx, owner, parent, &items).await?;
     tx.commit().await?;

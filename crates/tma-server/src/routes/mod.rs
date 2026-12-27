@@ -81,12 +81,7 @@ async fn api_limit(State(state): State<AppState>, req: Request, next: Next) -> R
     if let Err(limited) = state.limits.check(spec, &key) {
         // Read the body first (an upload's, mostly), so the client gets this answer
         // rather than a connection dropped while it was still sending.
-        let body = req.into_body();
-        let _ = tokio::time::timeout(
-            crate::transfer::upload::DRAIN_TIME,
-            axum::body::to_bytes(body, crate::transfer::upload::DRAIN_LIMIT),
-        )
-        .await;
+        crate::transfer::upload::discard(req.into_body()).await;
         return axum::response::IntoResponse::into_response(limited);
     }
     next.run(req).await
@@ -116,13 +111,18 @@ where
     }
 }
 
-/// `ids` from a body: 1-500 stored-item IDs.
+/// `ids` from a body: 1-500 stored-item IDs, each once. A repeated one would be copied as often.
 pub fn require_ids(ids: &Option<Vec<String>>) -> Result<Vec<String>, ApiError> {
     const MAX: usize = 500;
-    match ids {
-        Some(ids) if !ids.is_empty() && ids.len() <= MAX => Ok(ids.clone()),
-        _ => Err(ApiError::validation("ids", format!("File IDs must contain between 1 and {MAX} entries"))),
+    let ids = ids.as_deref().unwrap_or_default();
+    if ids.is_empty() || ids.len() > MAX {
+        return Err(ApiError::validation("ids", format!("File IDs must contain between 1 and {MAX} entries")));
     }
+    if !ids.iter().all(|id| crate::util::is_valid_id(id)) {
+        return Err(ApiError::validation("ids", "Invalid file ID"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    Ok(ids.iter().filter(|id| seen.insert(id.as_str())).cloned().collect())
 }
 
 /// An optional parent ID: absent or empty means the root, anything else must be an ID.

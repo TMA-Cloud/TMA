@@ -182,6 +182,18 @@ impl ZipWriter {
     }
 }
 
+/// An entry's name in the archive, with characters Windows cannot extract (":", "?")
+/// replaced. A path too long for the format's 16-bit length goes under its id instead.
+fn entry_name(path: &str, id: &str) -> String {
+    let parts: Vec<String> = path.split('/').map(tma_core::names::portable_name).collect();
+    let name = parts.join("/");
+    // One less, for the "/" a folder's name ends with.
+    if name.len() < usize::from(u16::MAX) {
+        return name;
+    }
+    format!("{id}/{}", parts.last().map(String::as_str).unwrap_or_default())
+}
+
 /// Stream a ZIP of `entries`, calling `on_file` for each stored file added.
 pub fn response<S, F>(state: &AppState, archive_name: &str, entries: S, on_file: F) -> Result<Response, ApiError>
 where
@@ -194,9 +206,7 @@ where
         let mut entries = Box::pin(entries);
         while let Some(entry) = entries.next().await {
             let entry = entry?;
-            // Stored names may hold ":" or "?", which Windows cannot extract.
-            let path: Vec<String> = entry.archive_path.split('/').map(tma_core::names::portable_name).collect();
-            let name = path.join("/");
+            let name = entry_name(&entry.archive_path, &entry.id);
             let modified = entry.modified;
             if entry.item_type == "folder" {
                 yield zip.begin(&format!("{name}/"), 0, modified);
@@ -271,6 +281,13 @@ mod tests {
         let zip = ZipWriter::default().finish();
         assert_eq!(zip.len(), 22);
         assert_eq!(&zip[..4], &[0x50, 0x4b, 0x05, 0x06]);
+    }
+
+    #[test]
+    fn a_path_too_long_for_the_format_is_shortened() {
+        assert_eq!(entry_name("a/b?.txt", "id"), "a/b_.txt");
+        let deep = format!("{}/leaf.txt", vec!["\u{1F600}".repeat(255); 100].join("/"));
+        assert_eq!(entry_name(&deep, "id"), "id/leaf.txt");
     }
 
     #[test]

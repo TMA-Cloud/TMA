@@ -182,6 +182,21 @@ pub async fn storage_limit(pool: &PgPool, user_id: &str) -> anyhow::Result<Optio
     Ok(row.flatten())
 }
 
+/// Bytes the account may still add, reservations included; `None` without a limit. The file
+/// `replacing` makes room for its new contents; both are read at once, so they fit together.
+pub async fn storage_left(pool: &PgPool, owner: &str, replacing: Option<&str>) -> anyhow::Result<Option<i64>> {
+    let left: Option<Option<i64>> = sqlx::query_scalar(
+        "SELECT storage_limit - storage_used - storage_reserved
+                + COALESCE((SELECT size FROM files WHERE id = $2 AND user_id = $1 AND deleted_at IS NULL), 0)
+           FROM users WHERE id = $1",
+    )
+    .bind(owner)
+    .bind(replacing)
+    .fetch_optional(pool)
+    .await?;
+    Ok(left.flatten())
+}
+
 /// After the very first account is created: record it as the first user and close signup.
 pub async fn handle_first_user_setup(state: &AppState, user_id: &str) -> anyhow::Result<()> {
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users").fetch_one(&state.pool).await?;

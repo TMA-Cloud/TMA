@@ -5,7 +5,6 @@
 
 use std::collections::HashMap;
 
-use axum::extract::Multipart;
 use bytes::Bytes;
 
 use crate::crypto::{Encryptor, plaintext_size_to_ciphertext_size};
@@ -13,6 +12,7 @@ use crate::error::ApiError;
 use crate::models::files::crud::StreamedUpload;
 use crate::services::cleanup;
 use crate::state::AppState;
+use crate::transfer::form::{Form, Pace, Text};
 use crate::util::generate_id;
 
 /// How much of a refused upload is read before answering, and for how long.
@@ -23,11 +23,11 @@ pub const DRAIN_TIME: std::time::Duration = std::time::Duration::from_secs(30);
 /// A client sends the whole body before it reads the reply, so answering
 /// mid-body drops the connection and it reports the server unreachable instead
 /// of the reason. Past the limit the connection is cut as before.
-pub async fn refuse(mut form: Multipart, err: ApiError) -> ApiError {
+pub async fn refuse(mut form: Form, err: ApiError) -> ApiError {
     let drain = async move {
         let mut read = 0usize;
-        while let Ok(Some(mut field)) = form.next_field().await {
-            while let Ok(Some(chunk)) = field.chunk().await {
+        while let Ok(Some((mut field, mut pace))) = form.next().await {
+            while let Ok(Some(chunk)) = pace.next(&mut field).await {
                 read += chunk.len();
                 if read > DRAIN_LIMIT {
                     return;
@@ -39,6 +39,26 @@ pub async fn refuse(mut form: Multipart, err: ApiError) -> ApiError {
     err
 }
 
+/// `refuse` for a body no handler has parsed yet: read as much, and keep none of it.
+pub async fn discard(body: axum::body::Body) {
+    use futures::StreamExt;
+    let mut chunks = body.into_data_stream();
+    let drain = async move {
+        let mut read = 0usize;
+        while let Some(Ok(chunk)) = chunks.next().await {
+            read += chunk.len();
+            if read > DRAIN_LIMIT {
+                return;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(DRAIN_TIME, drain).await;
+}
+
+/// Files one request may carry; the apps send one, scripts send folders.
+const MAX_FILES: usize = 5000;
+const TOO_LARGE: &str = "File too large";
+const OVER_LIMIT: &str = "Storage limit exceeded";
 const SNIFF_BYTES: usize = 4100;
 
 /// A file the server refused, with the ordinal of its part.
@@ -102,20 +122,30 @@ impl UploadOutcome {
     }
 }
 
-fn failure_status(reason: &str) -> axum::http::StatusCode {
+fn failure(reason: String) -> ApiError {
     use axum::http::StatusCode;
-    if reason.contains("File too large") {
+    if reason == OVER_LIMIT {
+        return ApiError::storage_limit(reason);
+    }
+    let status = if reason == TOO_LARGE {
         StatusCode::PAYLOAD_TOO_LARGE
     } else if reason.starts_with("Storage is temporarily unavailable") {
         StatusCode::SERVICE_UNAVAILABLE
     } else {
         StatusCode::BAD_REQUEST
-    }
+    };
+    ApiError::new(status, reason)
 }
 
 /// Read the whole form, storing every `file`/`files` part. `single` stops at the
 /// first refused file (one-file endpoints); bulk keeps going and reports each.
-pub async fn receive(state: &AppState, mut form: Multipart, single: bool) -> Result<UploadOutcome, ApiError> {
+/// `space` is what the account has left; the insert checks it again under a lock.
+pub async fn receive(
+    state: &AppState,
+    mut form: Form,
+    single: bool,
+    mut space: Option<u64>,
+) -> Result<UploadOutcome, ApiError> {
     let settings = state.settings.get().await;
     let max_bytes = settings.max_upload_bytes() as u64;
     // Refuse before storing anything when no bucket is connected.
@@ -128,34 +158,53 @@ pub async fn receive(state: &AppState, mut form: Multipart, single: bool) -> Res
         failures: Vec::new(),
         keys: UploadedKeys::new(state.clone()),
     };
+    let mut text = Text::default();
     let mut index = 0usize;
-    loop {
-        let field = match form.next_field().await {
-            Ok(Some(f)) => f,
-            Ok(None) => break,
-            Err(err) => return Err(ApiError::bad_request(format!("Upload failed: {err}"))),
-        };
+    while let Some((mut field, mut pace)) = form.next().await.map_err(ApiError::bad_request)? {
+        if let Err(err) = text.count_names(&field) {
+            drop(field);
+            return Err(refuse(form, err).await);
+        }
         let name = field.name().unwrap_or_default().to_string();
         let Some(file_name) = field.file_name().map(String::from).filter(|n| !n.is_empty()) else {
-            let value = field.text().await.map_err(|e| ApiError::bad_request(format!("Upload failed: {e}")))?;
-            out.fields.entry(name).or_default().push(value);
+            match text.read(&mut field, &mut pace).await {
+                Ok(value) => out.fields.entry(name).or_default().push(value),
+                Err(err) => {
+                    drop(field);
+                    return Err(refuse(form, err).await);
+                }
+            }
             continue;
         };
         if name != "file" && name != "files" {
+            pace.skip(&mut field).await.map_err(ApiError::bad_request)?;
             continue;
+        }
+        if index == MAX_FILES {
+            drop(field);
+            let err = ApiError::new(axum::http::StatusCode::PAYLOAD_TOO_LARGE, "Too many files in one upload");
+            return Err(refuse(form, err).await);
         }
         let declared = field.content_type().map(String::from);
         let this_index = index;
         index += 1;
-        match store_part(state, field, &file_name, declared, max_bytes, this_index).await {
+        let allowed = space.map_or(max_bytes, |left| left.min(max_bytes));
+        match store_stream(state, &mut field, &mut pace, &file_name, declared, allowed, this_index).await {
             Ok(upload) => {
+                space = space.map(|left| left.saturating_sub(upload.size.max(0) as u64));
                 out.keys.keys.push(upload.storage_name.clone());
                 out.uploads.push(upload);
             }
             Err(reason) => {
+                let reason = if reason == TOO_LARGE && allowed < max_bytes { OVER_LIMIT.into() } else { reason };
                 tracing::warn!(file = %file_name, %reason, "[StreamUpload] File refused");
+                // Neither app asks before it sends, so one over its limit is heard out whatever the size.
+                if !single || reason == OVER_LIMIT {
+                    pace.skip(&mut field).await.map_err(ApiError::bad_request)?;
+                }
                 if single {
-                    return Err(refuse(form, ApiError::new(failure_status(&reason), reason)).await);
+                    drop(field);
+                    return Err(refuse(form, failure(reason)).await);
                 }
                 out.failures.push(PartFailure { index: this_index, file_name, error: reason });
             }
@@ -164,32 +213,20 @@ pub async fn receive(state: &AppState, mut form: Multipart, single: bool) -> Res
     Ok(out)
 }
 
-async fn store_part(
-    state: &AppState,
-    field: axum::extract::multipart::Field<'_>,
-    file_name: &str,
-    declared: Option<String>,
-    max_bytes: u64,
-    index: usize,
-) -> Result<StreamedUpload, String> {
-    use futures::TryStreamExt;
-    let chunks = field.map_err(|e| format!("Upload failed: {e}"));
-    store_stream(state, chunks, file_name, declared, max_bytes, index).await
-}
-
 /// Stream `chunks` into a new encrypted object; the shared core of every upload.
-pub async fn store_stream<S>(
+pub async fn store_stream<S, E>(
     state: &AppState,
-    mut chunks: S,
+    chunks: &mut S,
+    pace: &mut Pace,
     file_name: &str,
     declared: Option<String>,
     max_bytes: u64,
     index: usize,
 ) -> Result<StreamedUpload, String>
 where
-    S: futures::Stream<Item = Result<Bytes, String>> + Unpin,
+    S: futures::Stream<Item = Result<Bytes, E>> + Unpin,
+    E: std::fmt::Display,
 {
-    use futures::StreamExt;
     let id = generate_id();
     let storage_name = format!("{id}{}", tma_core::names::extname(file_name));
     let dek = state.keyring.new_dek().map_err(|e| e.to_string())?;
@@ -207,11 +244,10 @@ where
     let mut detected: Option<String> = None;
     let mut total = 0u64;
     let result: Result<(), String> = async {
-        while let Some(chunk) = chunks.next().await {
-            let chunk = chunk?;
+        while let Some(chunk) = pace.next(chunks).await? {
             total += chunk.len() as u64;
             if total > max_bytes {
-                return Err("File too large".into());
+                return Err(TOO_LARGE.into());
             }
             if detected.is_none() && sniff.len() < SNIFF_BYTES {
                 sniff.extend_from_slice(&chunk[..chunk.len().min(SNIFF_BYTES - sniff.len())]);

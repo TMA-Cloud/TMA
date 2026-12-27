@@ -57,6 +57,7 @@ async fn insert_folder(
     parent: Option<&str>,
     owner: &str,
 ) -> anyhow::Result<ListRow> {
+    super::depth::check(tx, parent, 1).await?;
     let sql =
         format!("INSERT INTO files(id, name, type, parent_id, user_id) VALUES($1, $2, 'folder', $3, $4) {RETURNING}");
     Ok(sqlx::query_as::<_, ListRow>(sqlx::AssertSqlSafe(sql))
@@ -343,7 +344,8 @@ pub async fn replace_data(
     let mut tx = pool.begin().await?;
     lock_account(&mut tx, owner).await?;
     let row: Option<Current> = sqlx::query_as(
-        "SELECT path, parent_id, size, content_version FROM files WHERE id = $1 AND user_id = $2 FOR NO KEY UPDATE",
+        "SELECT path, parent_id, size, content_version FROM files
+          WHERE id = $1 AND user_id = $2 AND type = 'file' AND deleted_at IS NULL FOR NO KEY UPDATE",
     )
     .bind(id)
     .bind(owner)
