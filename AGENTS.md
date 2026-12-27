@@ -136,7 +136,7 @@ Layers: `routes → services / models → storage / crypto / util / config`.
 - **Routes** parse the request, call a model or service, and shape the response.
   No SQL in routes. One file per area (`routes/files/*`, `routes/admin/*`).
 - **Models** own SQL and caching. **Services** own cross-cutting work (audit
-  batching, events, access times, rate limits, OnlyOffice).
+  batching, events, access times, rate limits).
 - **Jobs** (`jobs/`) are the durable Postgres queue (migration 055): requests
   enqueue, the worker claims with `FOR UPDATE SKIP LOCKED`, woken by `NOTIFY`.
   Slow or retryable work (copies, permanent deletes, orphan scans) belongs there.
@@ -267,6 +267,10 @@ bucket in Docker (`docker-compose.demo.yml`), the server from this checkout at
 `admin@demo.test` (first user), `jordan@demo.test` (member, 1 GB limit),
 `editor@demo.test` and `viewer@demo.test` (sub-users of the admin with different
 permissions); the password is `demo-password`.
+
+Word files open in the browser with [tma-office](https://github.com/TMA-Cloud/tma-office), a repo and
+image of its own. The demo starts its released image, or uses the checkout you run on port 3200
+(`cargo run -p tma-office` there, after `cargo xtask pages`).
 
 The demo is throwaway and yours to manage; no person should have to start or clean
 it up. Every run starts from empty data. Run it as a background task, test, then

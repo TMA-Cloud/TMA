@@ -35,6 +35,11 @@ services:
     ports: ['127.0.0.1:59000:9000']
     volumes: [rustfs:/data]
 
+  # Word documents in the browser. Left out when a tma-office checkout already runs on its port.
+  tma-office:
+    image: ghcr.io/tma-cloud/tma-office:latest
+    ports: ['127.0.0.1:3200:3200']
+
   # The server expects its bucket to exist; this makes it once and exits.
   bucket:
     image: amazon/aws-cli:2.44.5

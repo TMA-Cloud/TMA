@@ -1,6 +1,8 @@
 //! The sample files the demo accounts start with: documents, data, code and
 //! small generated pictures, so every preview and file kind has something to show.
 
+use super::word::docx;
+
 /// One file to upload, in a folder path relative to the account's root.
 pub struct Sample {
     pub dir: &'static str,
@@ -22,6 +24,7 @@ pub fn admin_files() -> Vec<Sample> {
         text("", "Welcome.md", WELCOME),
         text("", "Old draft.txt", "An early draft, moved to the trash by the demo seed.\n"),
         text("Documents", "Quarterly report.md", REPORT),
+        Sample { dir: "Documents", name: "Letter.docx", bytes: docx("A letter from the demo", LETTER) },
         text("Documents", "Meeting notes.txt", NOTES),
         text("Documents", "Budget 2026.csv", BUDGET),
         text("Documents/Archive", "2025 summary.txt", "Revenue grew 18% and the team doubled.\n"),
@@ -54,6 +57,13 @@ server with a real database and bucket, and it can be wiped and seeded again.\n"
 const REPORT: &str = "# Quarterly report\n\n## Highlights\n\n\
 - 1,240 active users (+12%)\n- Storage used: 3.1 TB\n- Uptime: 99.98%\n\n\
 ## Next quarter\n\nShip Cloud Drive on Linux and macOS.\n";
+
+/// In several languages, each with one misspelled word for the editor to underline.
+const LETTER: &[(&str, &str)] = &[
+    ("en-US", "Open this file in the browser: it is a Word document, and one word in it is mispelled."),
+    ("es-ES", "Muchas gracias por su carta; la respuesta llegar\u{e1} ma\u{f1}anna."),
+    ("fr-FR", "Nous vous remercions de votre lettre et vous r\u{e9}pondrons demmain."),
+];
 
 const NOTES: &str = "Weekly sync, Monday\n\n\
 - Sam: finish the share dialog\n- Jordan: storage limits for teams\n- Alex: release 4.2\n";
@@ -112,7 +122,7 @@ fn zlib_stored(data: &[u8]) -> Vec<u8> {
     out
 }
 
-fn crc32(data: &[u8]) -> u32 {
+pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
     for byte in data {
         crc ^= u32::from(*byte);

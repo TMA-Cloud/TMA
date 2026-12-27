@@ -9,6 +9,7 @@
 mod content;
 mod seed;
 mod ui;
+mod word;
 
 use std::path::Path;
 use std::process::{Child, Command};
@@ -18,6 +19,8 @@ const COMPOSE: &str = "docker-compose.demo.yml";
 /// The processes a run started, so `demo down` can stop them after the run itself was killed.
 const PIDS: &str = "target/demo.pids";
 const DEFAULT_PORT: u16 = 3100;
+/// Where a development server looks for tma-office (`office_url` in the server's config.rs).
+const OFFICE_PORT: u16 = 3200;
 /// A fixed, full-strength key: demo data is throwaway, and `--keep` reads it on the next run.
 const DEMO_KEY: &str = "7d3c1f0e9b8a76543210fedcba9876543210fedcba9876543210fedcba987654";
 
@@ -173,7 +176,16 @@ fn compose(args: &[&str]) -> bool {
 }
 
 fn services_up() -> bool {
-    compose(&["up", "-d", "--wait", "postgres", "redis", "rustfs"]) && compose(&["run", "--rm", "bucket"])
+    if !compose(&["up", "-d", "--wait", "postgres", "redis", "rustfs"]) || !compose(&["run", "--rm", "bucket"]) {
+        return false;
+    }
+    // Everything but documents works without it, as in an install.
+    if std::net::TcpStream::connect(("127.0.0.1", OFFICE_PORT)).is_ok() {
+        println!("Documents open with the tma-office that already runs on port {OFFICE_PORT}.");
+    } else if !compose(&["up", "-d", "--wait", "tma-office"]) {
+        println!("WARNING: tma-office did not start, so Word files do not open in the browser.");
+    }
+    true
 }
 
 /// The server serves the web app from apps/tma-cloud-web/dist. Built on every run (Cargo
@@ -308,8 +320,8 @@ mod tests {
 
     #[test]
     fn parses_flags() {
-        let options = parse(&args(&["--keep", "--port", "3200", "--desktop"])).map(|o| (o.keep, o.desktop, o.port));
-        assert_eq!(options, Some((true, true, 3200)));
+        let options = parse(&args(&["--keep", "--port", "3150", "--desktop"])).map(|o| (o.keep, o.desktop, o.port));
+        assert_eq!(options, Some((true, true, 3150)));
         assert!(parse(&args(&["--port"])).is_none());
         assert!(parse(&args(&["--bogus"])).is_none());
     }
