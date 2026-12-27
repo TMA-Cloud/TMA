@@ -1,5 +1,6 @@
 # cargo deny check: known vulnerabilities, licenses and where crates come from.
-# CI runs it on every push; run it locally with `cargo deny check`.
+# CI checks the licenses and sources on every push, advisories.yml the vulnerabilities daily and
+# when a dependency changes. Run it all locally with `cargo deny check`.
 
 [advisories]
 # Every vulnerability and yanked release fails. Unmaintained crates fail only when we
