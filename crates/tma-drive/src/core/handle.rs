@@ -378,20 +378,25 @@ impl Core {
                 .map(|e| e.id)
                 .filter(|cid| *cid != id),
         };
-        if let Some(conflict) = conflict {
-            if let Err(err) = self.backend.delete(&conflict) {
+        let moves = paths::key(&old_parent) != paths::key(&new_parent);
+        if moves && !dest_parent.as_ref().is_some_and(|p| p.is_folder) {
+            return Err(FsError::PathNotFound);
+        }
+        if let Some(conflict) = &conflict {
+            if let Err(err) = self.backend.delete(conflict) {
                 log::warn!("rename: could not replace the existing item: {err}");
             }
             lock(&self.created).remove(&paths::key(&to));
         }
         let fail = |err: String| {
             log::warn!("rename failed: {err}");
+            // Nothing took its place, so it comes back.
+            if let Some(Err(err)) = conflict.as_ref().map(|id| self.backend.restore(id)) {
+                log::warn!("rename: the item it would have replaced stays in the trash: {err}");
+            }
             FsError::AccessDenied
         };
-        if paths::key(&old_parent) != paths::key(&new_parent) {
-            if !dest_parent.as_ref().is_some_and(|p| p.is_folder) {
-                return Err(FsError::PathNotFound);
-            }
+        if moves {
             self.backend.move_to(&id, dest_parent_id.as_deref()).map_err(fail)?;
             self.invalidate(&new_parent);
         }

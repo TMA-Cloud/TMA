@@ -22,9 +22,21 @@ struct Mock {
     hide_once: Mutex<Option<String>>,
     /// Edit locks by id: who holds each ("me" for this drive).
     locks: Mutex<HashMap<String, String>>,
+    /// What was deleted, for `restore`.
+    trash: Mutex<HashMap<String, Item>>,
+    /// Refuses whatever changes a file while set, as a server out of reach or out of space does.
+    failing: std::sync::atomic::AtomicBool,
 }
 
 impl Mock {
+    fn fail(&self, on: bool) {
+        self.failing.store(on, Ordering::Relaxed);
+    }
+
+    fn up(&self) -> BackendResult<()> {
+        if self.failing.load(Ordering::Relaxed) { Err("no answer".into()) } else { Ok(()) }
+    }
+
     fn id(&self) -> String {
         let mut n = self.next.lock().unwrap();
         *n += 1;
@@ -72,6 +84,7 @@ impl Backend for Mock {
         sink(&self.bytes(id))
     }
     fn upload(&self, parent: Option<&str>, name: &str, src: &Path) -> BackendResult<String> {
+        self.up()?;
         *self.uploads.lock().unwrap() += 1;
         let id = self.id();
         let data = std::fs::read(src).map_err(|e| e.to_string())?;
@@ -79,6 +92,7 @@ impl Backend for Mock {
         Ok(id)
     }
     fn replace(&self, id: &str, _name: &str, src: &Path, base: Option<i64>) -> BackendResult<i64> {
+        self.up()?;
         if base.is_some_and(|b| b != self.version(id)) {
             return Err(CONFLICT.into());
         }
@@ -104,6 +118,7 @@ impl Backend for Mock {
         Ok(id)
     }
     fn rename(&self, id: &str, name: &str) -> BackendResult<()> {
+        self.up()?;
         self.items.lock().unwrap().get_mut(id).ok_or("missing")?.1 = name.into();
         Ok(())
     }
@@ -112,8 +127,18 @@ impl Backend for Mock {
         Ok(())
     }
     fn delete(&self, id: &str) -> BackendResult<()> {
-        self.items.lock().unwrap().remove(id);
+        if let Some(item) = self.items.lock().unwrap().remove(id) {
+            self.trash.lock().unwrap().insert(id.to_string(), item);
+        }
         Ok(())
+    }
+    fn restore(&self, id: &str) -> BackendResult<()> {
+        let item = self.trash.lock().unwrap().remove(id).ok_or("missing")?;
+        self.items.lock().unwrap().insert(id.to_string(), item);
+        Ok(())
+    }
+    fn account(&self) -> BackendResult<String> {
+        Ok("ada".into())
     }
     fn space(&self) -> BackendResult<Space> {
         Ok(Space { used: 10, total: None })
@@ -221,6 +246,18 @@ fn temp_then_rename_over_existing() {
     assert_eq!(entries[0].name, "report.docx");
     assert_eq!(entries[0].id, id, "the document keeps its id");
     assert_eq!(mock.bytes(&entries[0].id), b"v2");
+}
+
+/// The app hears that a save failed, and what it wrote is kept and goes up later.
+/// close() on a copied descriptor flushes too, so one open file may be saved several times.
+#[test]
+fn a_failed_rename_leaves_what_it_would_have_replaced() {
+    let (mock, core, _d) = setup();
+    save(&core, "\\new.txt", b"new");
+    save(&core, "\\old.txt", b"old");
+    mock.fail(true);
+    assert!(core.rename("\\new.txt", "\\old.txt").is_err());
+    assert_eq!(names(&mock), ["new.txt", "old.txt"]);
 }
 
 fn delete(core: &Core, path: &str) {

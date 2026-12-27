@@ -65,6 +65,8 @@ pub trait Backend: Send + Sync {
     fn move_to(&self, id: &str, parent: Option<&str>) -> BackendResult<()>;
     /// Move to the trash, as deleting in the app does.
     fn delete(&self, id: &str) -> BackendResult<()>;
+    /// Take back out of the trash.
+    fn restore(&self, id: &str) -> BackendResult<()>;
     fn space(&self) -> BackendResult<Space>;
     /// Whether the instance only allows saving into the drive.
     fn save_only(&self) -> BackendResult<bool>;
@@ -204,6 +206,10 @@ impl Backend for ClientBackend {
 
     fn delete(&self, id: &str) -> BackendResult<()> {
         tma_client::rt::block_on(self.client.trash(&[id.to_string()])).map(|_| ()).map_err(|e| e.message)
+    }
+
+    fn restore(&self, id: &str) -> BackendResult<()> {
+        tma_client::rt::block_on(self.client.restore(&[id.to_string()])).map(|_| ()).map_err(|e| e.message)
     }
 
     fn space(&self) -> BackendResult<Space> {
