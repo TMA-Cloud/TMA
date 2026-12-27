@@ -15,6 +15,7 @@ BODY_HARD_LINES=40
 
 cd "$(git rev-parse --show-toplevel)"
 . .githooks/lib.sh
+. .githooks/changelog.sh
 
 msg_file=$1
 comment_char=$(git config core.commentChar 2>/dev/null || echo '#')
@@ -62,6 +63,16 @@ fi
 body_lines=$(printf '%s\n' "$prose" | sed '/^$/d' | wc -l | tr -d ' ')
 [ "$body_lines" -le "$BODY_HARD_LINES" ] ||
   add "body is $body_lines lines (limit $BODY_HARD_LINES); say why, not how, or split the commit"
+
+# An amended commit is judged as a whole: git gives it the author date of the one it replaces.
+parent=HEAD
+if [ -n "${GIT_AUTHOR_DATE:-}" ] && git rev-parse -q --verify 'HEAD^' >/dev/null &&
+  [ "$GIT_AUTHOR_DATE" = "$(git log -1 --format='@%at %ad' --date=format:%z)" ]; then
+  parent='HEAD^'
+fi
+problem=$(changelog_problem "$(git show :Cargo.toml | cargo_version)" "$parent" "$msg" \
+  "$(git diff --cached --name-only "$parent")")
+[ -z "$problem" ] || add "$problem"
 
 if [ -n "$errors" ]; then
   fail "commit message:$errors"

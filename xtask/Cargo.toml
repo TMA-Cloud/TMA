@@ -9,8 +9,10 @@ publish = false
 [lints]
 workspace = true
 
-# For `cargo xtask demo`, which seeds a local server through its API.
 [dependencies]
+# For `cargo xtask house`, which checks the list of released versions.
+serde_json = { workspace = true }
+# For `cargo xtask demo`, which seeds a local server through its API.
 tma-client = { workspace = true }
 tma-core = { workspace = true }
 tokio = { workspace = true }
