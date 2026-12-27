@@ -115,14 +115,17 @@ async fn open(
     };
     let mut session = oo::build_session(state, &url, &secret, &request).map_err(internal)?;
     let mut key = session.config["document"]["key"].as_str().unwrap_or_default().to_string();
-    let editing = session.config["editorConfig"]["mode"] == "edit";
+    let mut editing = session.config["editorConfig"]["mode"] == "edit";
     if editing && !oo::editing::hold(state, &key, &file.id, &opener.owner_id, &opener.user_id).await {
         // Someone took it a moment ago.
-        request.can_write = false;
+        (request.can_write, editing) = (false, false);
         session = oo::build_session(state, &url, &secret, &request).map_err(internal)?;
         key = session.config["document"]["key"].as_str().unwrap_or_default().to_string();
     }
-    oo::register_open_document(state, &key, &file.id, &opener.owner_id).await;
+    // A session that only views has nothing to save every five minutes.
+    if editing {
+        oo::register_open_document(state, &key, &file.id, &opener.owner_id).await;
+    }
     // Opening is the read; the document server's own fetches are not counted again.
     state.access.record_one(&file.id, &opener.owner_id, Some(&opener.user_id));
     Ok((file, session))
@@ -343,8 +346,8 @@ fn verified_payload(body: &Value, headers: &HeaderMap, secret: &str) -> Option<V
 }
 
 /// Status 2 (closed with changes) and 6 (force-save) carry a URL to the new
-/// version. OnlyOffice retries anything but `{"error":0}`, so failures that a
-/// retry cannot fix still answer 0.
+/// version. On `{"error":0}` the document server drops its copy of the edits, so
+/// a save that failed must answer 1; only one with nowhere to go answers 0.
 pub async fn callback(
     State(state): State<AppState>,
     ctx: ReqCtx,
@@ -366,10 +369,7 @@ pub async fn callback(
     let status = payload.get("status").and_then(Value::as_i64).unwrap_or(-1);
     let key = payload.get("key").and_then(Value::as_str).unwrap_or_default().to_string();
     match status {
-        2 | 4 => {
-            oo::unregister_open_document(&state, &key).await;
-            oo::editing::end(&state, &key).await;
-        }
+        2 | 4 => oo::unregister_open_document(&state, &key).await,
         // Someone joined or left: the session is still open.
         1 => oo::editing::renew(&state, &key).await,
         _ => {}
@@ -377,20 +377,35 @@ pub async fn callback(
     if status == 3 {
         tracing::error!(key, "[ONLYOFFICE] Document saving error");
     }
-    let url = payload.get("url").and_then(Value::as_str);
-    let (true, Some(url)) = (matches!(status, 2 | 6), url) else { return reply(StatusCode::OK, 0) };
-    let Some((owner, file_id)) = oo::parse_document_key(&key).filter(|(o, f)| is_valid_id(o) && is_valid_id(f)) else {
-        tracing::error!(key, "[ONLYOFFICE] Could not parse document key");
-        return reply(StatusCode::OK, 0);
+    let error = match payload.get("url").and_then(Value::as_str) {
+        Some(url) if matches!(status, 2 | 6) => save(&state, ctx, &key, url, &oo_url).await,
+        _ => 0,
     };
-    if !oo::is_allowed_download_url(url, &oo_url) {
-        tracing::error!(url, "[ONLYOFFICE] Blocked save URL outside the document server");
-        return reply(StatusCode::OK, 0);
+    // Freed only once saved, or the next person could open the version from before.
+    if matches!(status, 2 | 4) {
+        oo::editing::end(&state, &key).await;
     }
-    match oo::save_document(&state, &owner, &file_id, url, &oo_url).await {
+    reply(StatusCode::OK, error)
+}
+
+/// Save the document at `url` over the file `key` names; the `error` to answer.
+async fn save(state: &AppState, ctx: ReqCtx, key: &str, url: &str, oo_url: &str) -> i32 {
+    let Some((owner, file_id)) = oo::parse_document_key(key).filter(|(o, f)| is_valid_id(o) && is_valid_id(f)) else {
+        tracing::error!(key, "[ONLYOFFICE] Could not parse document key");
+        return 0;
+    };
+    let ctx = ReqCtx { user_id: Some(owner.clone()), owner_id: Some(owner.clone()), role: Some("owner"), ..ctx };
+    let failed = |reason: &str| {
+        let event = Event::new("document.save").failure().resource("file", Some(&file_id));
+        state.audit.log(&ctx, event.meta(json!({ "reason": reason, "savedVia": "onlyoffice" })));
+    };
+    if !oo::is_allowed_download_url(url, oo_url) {
+        tracing::error!(url, "[ONLYOFFICE] Blocked save URL outside the document server");
+        failed("blocked_url");
+        return 1;
+    }
+    match oo::save_document(state, &owner, &file_id, url, oo_url).await {
         Ok(SaveOutcome::Saved { name, new_size, old_size }) => {
-            let ctx =
-                ReqCtx { user_id: Some(owner.clone()), owner_id: Some(owner.clone()), role: Some("owner"), ..ctx };
             state.audit.log(
                 &ctx,
                 Event::new("document.save").resource("file", Some(&file_id)).meta(
@@ -398,19 +413,21 @@ pub async fn callback(
                 ),
             );
             tracing::info!(file_id, new_size, old_size, "Document saved via ONLYOFFICE");
-            reply(StatusCode::OK, 0)
+            0
         }
         Ok(SaveOutcome::NotFound) => {
             tracing::error!(file_id, "[ONLYOFFICE] File not found or key account does not own it");
-            reply(StatusCode::OK, 0)
+            0
         }
         Ok(SaveOutcome::QuotaExceeded) => {
             tracing::warn!(file_id, "[ONLYOFFICE] Save rejected because storage quota would be exceeded");
-            reply(StatusCode::OK, 1)
+            failed("storage_limit");
+            1
         }
         Err(err) => {
             tracing::error!(error = %format!("{err:#}"), "[ONLYOFFICE] Callback error");
-            reply(StatusCode::OK, 0)
+            failed("save_failed");
+            1
         }
     }
 }

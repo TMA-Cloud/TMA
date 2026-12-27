@@ -7,7 +7,7 @@ use tma_client::{Client, Progress};
 use tma_server::auth::jwt;
 use tma_server::services::onlyoffice::{ForceSave, force_save};
 
-use crate::harness::{Server, plain_http, put, read, self_signed_stub, stub, text_file};
+use crate::harness::{Server, eventually, plain_http, put, read, self_signed_stub, stub, text_file};
 
 const SECRET: &str = "document-server-secret";
 
@@ -60,6 +60,8 @@ async fn editing_a_document_and_saving_it() {
     // One editor at a time: a second session, and a save from a desktop app, wait.
     let second = admin.document_editor(&file, "light").await.unwrap();
     assert_eq!(second["config"]["editorConfig"]["mode"], "view");
+    let saving = server.count("SELECT COUNT(*) FROM job_schedules WHERE name LIKE 'onlyoffice:%'").await;
+    assert_eq!(saving, 1, "only the editing session is saved every few minutes");
     let over = admin.replace(&file, &text_file("letter.csv", "over it", None), Progress::new(0)).await;
     assert!(over.unwrap_err().is_conflict());
 
@@ -73,12 +75,18 @@ async fn editing_a_document_and_saving_it() {
     assert_eq!(read(&admin, &file).await, "the first text", "only the document server can save");
     // A save may not be used to fetch something else from inside the network.
     let inside = server.services.endpoint.replace("127.0.0.1", "localhost");
-    callback(&server, SECRET, saved(6, inside)).await;
+    assert_eq!(callback(&server, SECRET, saved(6, inside)).await.1, json!({ "error": 1 }));
     assert_eq!(read(&admin, &file).await, "the first text");
 
     assert_eq!(callback(&server, SECRET, saved(6, edited.clone())).await, (200, json!({ "error": 0 })));
     assert_eq!(read(&admin, &file).await, "the edited text");
     assert!(!admin.lock(&file).await.unwrap().acquired, "a forced save leaves the session open");
+    // The document server keeps its copy when told the save failed, and drops it otherwise.
+    let missing = format!("{documents}/missing");
+    assert_eq!(callback(&server, SECRET, saved(2, missing)).await, (200, json!({ "error": 1 })));
+    assert_eq!(read(&admin, &file).await, "the edited text");
+    let failures = "SELECT COUNT(*) FROM audit_log WHERE action = 'document.save' AND status = 'failure'";
+    eventually("failed saves are audited", || async { server.count(failures).await == 2 }).await;
     assert_eq!(callback(&server, SECRET, saved(2, edited)).await, (200, json!({ "error": 0 })));
     assert!(admin.lock(&file).await.unwrap().acquired, "closing frees the file");
     admin.unlock(&file).await.unwrap();
@@ -150,7 +158,7 @@ async fn a_self_signed_document_server_needs_the_setting() {
     let saved = json!({ "status": 6, "key": key, "url": format!("{documents}/edited") });
 
     assert!(force_save(&strict.state, &key).await.is_err());
-    callback(&strict, SECRET, saved.clone()).await;
+    assert_eq!(callback(&strict, SECRET, saved.clone()).await.1, json!({ "error": 1 }));
     assert_eq!(read(&admin, &file).await, "the first text");
 
     let lenient = strict.accepting_self_signed().await;
