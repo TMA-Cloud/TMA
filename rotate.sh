@@ -99,14 +99,29 @@ main() {
     url="${url%$'\r'}"
     [[ "$url" == *://* ]] || die "${key} in .env is not a URL"
     rest="${url#*://}"
-    authority="${rest%%/*}"
+    authority="${rest%%[/?]*}"
     if [[ "$authority" == *@* ]]; then
       user="${authority%@*}"
       user="${user%%:*}"
-      rest="${rest#*@}"
+      # The last @ ends the password, which may hold others.
+      rest="${authority##*@}${rest#"$authority"}"
     fi
     set_env "$key" "${url%%://*}://${user}:${password}@${rest}" "$file"
   }
+
+  # For commands in the postgres container: DATABASE_URL without its password, which goes
+  # into the environment. Every account on the host can read a command's arguments.
+  local pg_env
+  # Read, not $(cat): macOS's bash 3.2 takes the ) of a case for the end of the $( ).
+  IFS= read -r -d '' pg_env <<'EOF' || true
+u="${DATABASE_URL#*://}"; PGURL="$DATABASE_URL"; h="${u%%[/?]*}"
+case "$h" in *:*@*)
+  a="${h%@*}"; PGURL="postgresql://${a%%:*}@${h##*@}${u#"$h"}"
+  # The dot keeps a newline at the end, which $( ) drops.
+  PGPASSWORD="$(printf '%b.' "$(printf %s "${a#*:}" | sed 's/\\/\\\\/g; s/%\(..\)/\\x\1/g')")"
+  export PGPASSWORD="${PGPASSWORD%.}" ;;
+esac
+EOF
 
   # Compose bind-mounts the key file with its host owner and mode, as setup.sh sets them.
   secure_key_file() {
@@ -161,7 +176,7 @@ main() {
     # attempt, would never match a new key, so the next number must pass it.
     docker compose up -d --wait --wait-timeout 180 postgres redis </dev/null || die "PostgreSQL or Redis did not start"
     # shellcheck disable=SC2016 # expanded by the container's shell, from its DATABASE_URL
-    recorded="$(docker compose exec -T postgres sh -c 'exec psql "$DATABASE_URL" "$@"' sh \
+    recorded="$(docker compose exec -T postgres sh -c "$pg_env"'exec psql "$PGURL" "$@"' sh \
       -tAc 'SELECT COALESCE(MAX(version), 0) FROM kek_checks' </dev/null 2>/dev/null || true)"
     [[ "$recorded" =~ ^[0-9]+$ ]] || recorded=0
     ((recorded > newest)) && newest=$recorded

@@ -229,10 +229,24 @@ main() {
 
   local start=1
   [[ "${TMA_NO_START:-0}" == "1" ]] && start=0
+  # For commands in the postgres container: DATABASE_URL without its password, which goes
+  # into the environment. Every account on the host can read a command's arguments.
+  local pg_env
+  # Read, not $(cat): macOS's bash 3.2 takes the ) of a case for the end of the $( ).
+  IFS= read -r -d '' pg_env <<'EOF' || true
+u="${DATABASE_URL#*://}"; PGURL="$DATABASE_URL"; h="${u%%[/?]*}"
+case "$h" in *:*@*)
+  a="${h%@*}"; PGURL="postgresql://${a%%:*}@${h##*@}${u#"$h"}"
+  # The dot keeps a newline at the end, which $( ) drops.
+  PGPASSWORD="$(printf '%b.' "$(printf %s "${a#*:}" | sed 's/\\/\\\\/g; s/%\(..\)/\\x\1/g')")"
+  export PGPASSWORD="${PGPASSWORD%.}" ;;
+esac
+EOF
+
   # A server that answers, not a container that is up: a refused one restarts in a loop.
   local running=0
   # shellcheck disable=SC2016 # expanded by the container's shell
-  docker compose exec -T postgres sh -c 'pg_isready -q -d "$DATABASE_URL"' </dev/null >/dev/null 2>&1 && running=1
+  docker compose exec -T postgres sh -c "$pg_env"'pg_isready -q -d "$PGURL"' </dev/null >/dev/null 2>&1 && running=1
 
   # The postgres service, or the move's one-off server while pg_ctr names it.
   local pg_ctr=""
@@ -255,7 +269,7 @@ export DATABASE_URL="postgresql://${u%@*}@127.0.0.1/${r#*/}"; exec "$@"' sh "$@"
     mkdir -p backups
     chmod 700 backups
     # shellcheck disable=SC2016 # expanded by the container's shell, from its DATABASE_URL
-    if pg_exec sh -c 'exec pg_dump -d "$DATABASE_URL" "$@"' sh \
+    if pg_exec sh -c "$pg_env"'exec pg_dump -d "$PGURL" "$@"' sh \
       --format=custom --compress=6 --lock-wait-timeout=15000 --no-owner --no-privileges --serializable-deferrable \
       </dev/null >"${1}.part" && [[ -s "${1}.part" ]] &&
       pg_exec pg_restore --list <"${1}.part" >/dev/null; then
@@ -284,7 +298,7 @@ export DATABASE_URL="postgresql://${u%@*}@127.0.0.1/${r#*/}"; exec "$@"' sh "$@"
   }
   pg_sql() {
     # shellcheck disable=SC2016 # expanded by the container's shell
-    pg_exec sh -c 'exec psql -d "$DATABASE_URL" -XAtq -v ON_ERROR_STOP=1 -c "$1"' sh "$1" </dev/null
+    pg_exec sh -c "$pg_env"'exec psql -d "$PGURL" -XAtq -v ON_ERROR_STOP=1 -c "$1"' sh "$1" </dev/null
   }
   # Exact rows in every table, to compare the restored database with the old one.
   local count_sql="SELECT format('%I.%I', n.nspname, c.relname) || ' ' ||
@@ -391,7 +405,7 @@ rm -rf "$PG_MAJOR" && rm -f ".tma-upgrade-to-$PG_MAJOR"'
     local _
     for _ in $(seq 1 150); do
       # shellcheck disable=SC2016 # expanded by the container's shell
-      pg_exec sh -c 'pg_isready -q -d "$DATABASE_URL"' </dev/null >/dev/null 2>&1 && return 0
+      pg_exec sh -c "$pg_env"'pg_isready -q -d "$PGURL"' </dev/null >/dev/null 2>&1 && return 0
       [[ "$(docker inspect -f '{{.State.Running}}' "$pg_ctr" 2>/dev/null)" == true ]] || break
       sleep 2
     done
@@ -438,7 +452,7 @@ rm -rf "$PG_MAJOR" && rm -f ".tma-upgrade-to-$PG_MAJOR"'
     pg_exec sh -c "$pg_back_sh" </dev/null || return 1
     info "Restoring the database into PostgreSQL ${new}"
     # shellcheck disable=SC2016 # expanded by the container's shell
-    pg_exec sh -c 'exec pg_restore -d "$DATABASE_URL" "$@"' sh \
+    pg_exec sh -c "$pg_env"'exec pg_restore -d "$PGURL" "$@"' sh \
       --single-transaction --no-owner --no-privileges --exit-on-error <"$dump" || return 1
     after="$(pg_sql "$count_sql")" || return 1
     if [[ "$before" != "$after" ]]; then

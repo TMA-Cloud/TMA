@@ -82,7 +82,12 @@ services:
       -c max_connections=100
       -c wal_compression=zstd
     healthcheck:
-      test: ['CMD-SHELL', 'pg_isready -q -d "$$DATABASE_URL"']
+      # Without the password: every account on the host can read a command's arguments.
+      test:
+        [
+          'CMD-SHELL',
+          'u="$${DATABASE_URL#*://}"; h="$${u%%[/?]*}"; case "$$h" in *:*@*) u="$${h%%:*}@$${h##*@}$${u#"$$h"}" ;; esac; pg_isready -q -d "postgresql://$$u"',
+        ]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -109,7 +114,11 @@ services:
       - tma-cloud-network
     healthcheck:
       test:
-        ['CMD-SHELL', 'redis-cli -u "$$REDIS_URL" -h 127.0.0.1 -p 6379 --no-auth-warning ping | grep -q PONG || exit 1']
+        - CMD-SHELL
+        - |
+          a="$${REDIS_URL#*://}"; a="$${a%%/*}"
+          case "$$a" in *:*@*) a="$${a%@*}"; export REDISCLI_AUTH="$${a#*:}" ;; esac
+          redis-cli ping | grep -q PONG
       interval: 10s
       timeout: 3s
       retries: 3
