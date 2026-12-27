@@ -2,6 +2,8 @@
 
 Self-hosted cloud storage written in Rust: a web app, a desktop app for Windows, macOS and Linux, and your files encrypted in your own S3-compatible bucket.
 
+**[Website](https://tmacloud.dev)** · **[Documentation](https://tma-cloud.github.io/Wiki)** · **[Changelog](https://tma-cloud.github.io/Wiki/docs/changelog/overview)**
+
 ## Features
 
 - **[Encrypted storage](https://tma-cloud.github.io/Wiki/docs/concepts/file-system#storage)** --- Encrypt files with AES-256-GCM in any S3-compatible bucket
