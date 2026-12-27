@@ -115,7 +115,6 @@ const SENSITIVE: &[&str] = &[
     "connectionstring",
     "db_password",
     "jwt_secret",
-    "onlyoffice_jwt_secret",
 ];
 
 /// Remove credentials and partially mask emails before anything reaches the log.

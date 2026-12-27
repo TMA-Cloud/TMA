@@ -4,31 +4,6 @@ use std::net::IpAddr;
 
 use tma_core::api::ActivitySettings;
 
-/// An OnlyOffice base URL as an absolute http(s) URL with no trailing slash.
-/// A bare host ("192.168.1.10" or "ds:8080") is taken as http://, the shape an
-/// admin types for a document server on a LAN.
-pub fn normalize_onlyoffice_url(raw: &str) -> Result<String, String> {
-    let mut value = raw.trim().to_string();
-    if value.is_empty() {
-        return Err("OnlyOffice URL must not be empty".into());
-    }
-    let has_scheme = value.find("://").is_some_and(|i| {
-        let scheme = &value[..i];
-        !scheme.is_empty()
-            && scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-            && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
-    });
-    if !has_scheme {
-        value = format!("http://{value}");
-    }
-    let mut url = url::Url::parse(&value).map_err(|_| "Invalid OnlyOffice URL".to_string())?;
-    if url.scheme() != "http" && url.scheme() != "https" {
-        return Err("OnlyOffice URL must use http or https".into());
-    }
-    url.set_fragment(None);
-    Ok(url.to_string().trim_end_matches('/').to_string())
-}
-
 const MAX_KNOWN_PROXIES: usize = 100;
 
 fn is_valid_cidr(value: &str) -> bool {
@@ -128,17 +103,6 @@ pub fn normalize_access_time(enabled: bool, window: i64, flush: i64) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn onlyoffice_urls() {
-        assert_eq!(normalize_onlyoffice_url("192.168.1.1").as_deref(), Ok("http://192.168.1.1"));
-        assert_eq!(normalize_onlyoffice_url("ds:8080/").as_deref(), Ok("http://ds:8080"));
-        assert_eq!(
-            normalize_onlyoffice_url("https://docs.example.com/sub/").as_deref(),
-            Ok("https://docs.example.com/sub")
-        );
-        assert!(normalize_onlyoffice_url("ftp://x").is_err());
-    }
 
     #[test]
     fn proxies() {

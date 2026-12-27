@@ -31,14 +31,6 @@ pub struct SignupStatus {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct OnlyOfficeSettings {
-    pub jwt_secret_set: bool,
-    #[serde(default)]
-    pub url: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UrlSetting {
     #[serde(default)]
     pub url: Option<String>,

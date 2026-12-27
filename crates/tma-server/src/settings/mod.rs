@@ -24,13 +24,11 @@ pub const DEFAULT_MAX_UPLOAD_BYTES: i64 = 10 * 1024 * 1024 * 1024;
 pub const MIN_MAX_UPLOAD_BYTES: i64 = 1024 * 1024;
 pub const MAX_MAX_UPLOAD_BYTES: i64 = 100 * 1024 * 1024 * 1024;
 
-/// The non-secret columns of `app_settings`.
+/// The columns of `app_settings`.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct AppSettings {
     pub signup_enabled: Option<bool>,
     pub first_user_id: Option<String>,
-    pub onlyoffice_jwt_secret: Option<String>,
-    pub onlyoffice_url: Option<String>,
     pub share_base_url: Option<String>,
     pub max_upload_size_bytes: Option<i64>,
     pub hide_file_extensions: Option<bool>,
@@ -51,8 +49,6 @@ impl Default for AppSettings {
         Self {
             signup_enabled: Some(true),
             first_user_id: None,
-            onlyoffice_jwt_secret: None,
-            onlyoffice_url: None,
             share_base_url: None,
             max_upload_size_bytes: Some(DEFAULT_MAX_UPLOAD_BYTES),
             hide_file_extensions: Some(false),
@@ -110,23 +106,9 @@ impl AppSettings {
         let url = url::Url::parse(self.share_base_url.as_deref()?.trim()).ok()?;
         Some(url.origin().ascii_serialization()).filter(|o| o != "null")
     }
-
-    /// The OnlyOffice server, normalised, when both URL and secret are set.
-    pub fn onlyoffice(&self) -> Option<(String, String)> {
-        let url = normalize_onlyoffice_url(self.onlyoffice_url.as_deref()?).ok()?;
-        let secret = self.onlyoffice_jwt_secret.clone().filter(|s| !s.is_empty())?;
-        Some((url, secret))
-    }
-
-    /// Origin of the OnlyOffice server, allowed by the CSP.
-    pub fn onlyoffice_origin(&self) -> Option<String> {
-        let url = normalize_onlyoffice_url(self.onlyoffice_url.as_deref()?).ok()?;
-        url::Url::parse(&url).ok().map(|u| u.origin().ascii_serialization())
-    }
 }
 
-const SELECT_SETTINGS: &str =
-    "SELECT signup_enabled, first_user_id, onlyoffice_jwt_secret, onlyoffice_url, share_base_url,
+const SELECT_SETTINGS: &str = "SELECT signup_enabled, first_user_id, share_base_url,
         max_upload_size_bytes, hide_file_extensions, desktop_only, allow_password_change,
         COALESCE(known_proxies, ARRAY[]::text[]) AS known_proxies, session_idle_days, access_time_tracking,
         access_time_window_minutes, access_time_flush_seconds, cloud_drive_save_only, storage_config_version

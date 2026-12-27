@@ -78,37 +78,6 @@ pub async fn set_flag(pool: &PgPool, user_id: &str, setting: FlagSetting, value:
     Ok(())
 }
 
-pub async fn set_onlyoffice(
-    pool: &PgPool,
-    user_id: &str,
-    secret: Option<String>,
-    url: Option<String>,
-) -> anyhow::Result<()> {
-    if secret.is_some() != url.is_some() {
-        return Err(DomainError::BadRequest(
-            "Both URL and JWT Secret must be provided together, or both must be empty".into(),
-        )
-        .into());
-    }
-    if secret.as_deref().is_some_and(|s| s.trim().is_empty()) {
-        return Err(DomainError::BadRequest("JWT secret must be a non-empty string or null".into()).into());
-    }
-    let url = match url {
-        Some(u) => Some(super::normalize_onlyoffice_url(&u).map_err(DomainError::BadRequest)?),
-        None => None,
-    };
-    let mut tx = pool.begin().await?;
-    verify_first_user(&mut tx, user_id, "configure OnlyOffice").await?;
-    sqlx::query("UPDATE app_settings SET onlyoffice_jwt_secret = $1, onlyoffice_url = $2, updated_at = NOW() WHERE id = 'app_settings'")
-        .bind(secret)
-        .bind(url)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    tracing::info!(user_id, "[SECURITY] OnlyOffice settings updated by first user");
-    Ok(())
-}
-
 pub async fn set_share_base_url(pool: &PgPool, user_id: &str, url: Option<String>) -> anyhow::Result<()> {
     let url = match url.map(|u| u.trim().to_string()) {
         Some(u) if u.is_empty() => {
