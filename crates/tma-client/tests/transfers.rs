@@ -37,6 +37,12 @@ async fn serve(answer: impl IntoResponse + Clone + Send + Sync + 'static) -> (Cl
 async fn download(Path(id): Path<String>) -> Response {
     match id.as_str() {
         "whole" => "all of it".into_response(),
+        // Never ends, and does not say so.
+        "endless" => {
+            let part = Bytes::from(vec![0u8; 4 * 1024 * 1024]);
+            let parts = futures::stream::repeat_with(move || Ok::<_, std::io::Error>(part.clone()));
+            Body::from_stream(parts).into_response()
+        }
         // Promises more than it sends, as when the connection is lost half way.
         "cut" => {
             let parts = futures::stream::iter([Ok("half"), Err(std::io::Error::other("lost"))]);
@@ -150,4 +156,13 @@ async fn a_restored_session_is_sent_and_read_back() {
     let file = UploadFile { name: "a.txt".into(), size: 1, source, modified_ms: None, relative_dir: None };
     client.reconnected().upload(&file, &UploadOptions::default(), Progress::new(1)).await.unwrap();
     assert_eq!(seen.lock().unwrap()[0].0[header::COOKIE], "token=abc");
+}
+
+/// The viewer holds a picture in memory, so a server cannot make it read without end.
+#[tokio::test]
+async fn reading_into_memory_stops_at_a_limit() {
+    let (client, _) = serve("").await;
+    assert_eq!(client.file_bytes("whole").await.unwrap(), "all of it");
+    let refused = client.file_bytes("endless").await.unwrap_err();
+    assert!(refused.message.contains("too large"), "{}", refused.message);
 }

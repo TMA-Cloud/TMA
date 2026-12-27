@@ -42,6 +42,9 @@ fn queued_or_done(value: Value) -> QueuedResponse {
     serde_json::from_value(value).unwrap_or_default()
 }
 
+/// The largest file read whole into memory; bigger pictures would not decode either.
+const MAX_IN_MEMORY: usize = 200 * 1024 * 1024;
+
 impl Client {
     pub async fn list(&self, view: &View, query: &ListQuery) -> ApiResult<Listing> {
         let (path, mut params) = match view {
@@ -207,10 +210,30 @@ impl Client {
         self.url(&format!("/api/files/{}/download", enc(id)))
     }
 
-    /// An image's bytes for previews and the viewer.
+    /// An image's bytes for previews and the viewer, held in memory, so never more than `MAX_IN_MEMORY`.
     pub async fn file_bytes(&self, id: &str) -> ApiResult<bytes::Bytes> {
         let response =
             self.send(self.request(reqwest::Method::GET, &format!("/api/files/{}/download?inline=1", enc(id)))).await?;
+        let too_large = || crate::ApiError::local("This file is too large to show here. Download it to open it.");
+        if response.content_length().is_some_and(|len| len > MAX_IN_MEMORY as u64) {
+            return Err(too_large());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use futures::StreamExt;
+            let mut body = response.bytes_stream();
+            let mut bytes = Vec::new();
+            while let Some(chunk) = body.next().await {
+                let chunk = chunk.map_err(crate::ApiError::network)?;
+                if bytes.len() + chunk.len() > MAX_IN_MEMORY {
+                    return Err(too_large());
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(bytes.into())
+        }
+        // The browser holds the page to its own limit.
+        #[cfg(target_arch = "wasm32")]
         response.bytes().await.map_err(crate::ApiError::network)
     }
 }

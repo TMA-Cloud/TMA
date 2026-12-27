@@ -32,6 +32,33 @@ impl Drop for Subscription {
     }
 }
 
+/// The most one event may take; the server's are a few hundred bytes.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_EVENT: usize = 1024 * 1024;
+
+/// Cuts a stream into events, whose bytes arrive in pieces of any size.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct Blocks(Vec<u8>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Blocks {
+    /// The events complete with `chunk`; `None` once one grows past any real event.
+    fn push(&mut self, chunk: &[u8]) -> Option<Vec<FileEvent>> {
+        self.0.extend_from_slice(chunk);
+        let mut events = Vec::new();
+        let mut start = 0;
+        while let Some(end) = self.0[start..].windows(2).position(|w| w == b"\n\n") {
+            let block = String::from_utf8_lossy(&self.0[start..start + end]);
+            let data: Vec<&str> = block.lines().filter_map(|l| l.strip_prefix("data:")).map(str::trim_start).collect();
+            events.extend(parse_data(&data.join("\n")));
+            start += end + 2;
+        }
+        self.0.drain(..start);
+        (self.0.len() <= MAX_EVENT).then_some(events)
+    }
+}
+
 /// Parse one SSE `data:` payload; the keepalive comment and junk are ignored.
 pub fn parse_data(payload: &str) -> Option<FileEvent> {
     serde_json::from_str::<FileEvent>(payload).ok()
@@ -51,21 +78,14 @@ pub fn subscribe(client: &Client, sink: Sink) -> Subscription {
                 Ok(response) => {
                     backoff = 1;
                     let mut stream = response.bytes_stream();
-                    let mut buffer = String::new();
+                    let mut blocks = Blocks::default();
                     while let Some(chunk) = stream.next().await {
                         if flag.load(Ordering::Relaxed) {
                             return;
                         }
                         let Ok(chunk) = chunk else { break };
-                        buffer.push_str(&String::from_utf8_lossy(&chunk));
-                        while let Some(end) = buffer.find("\n\n") {
-                            let block: String = buffer.drain(..end + 2).collect();
-                            let data: Vec<&str> =
-                                block.lines().filter_map(|l| l.strip_prefix("data:")).map(str::trim_start).collect();
-                            if let Some(event) = parse_data(&data.join("\n")) {
-                                sink(event);
-                            }
-                        }
+                        let Some(events) = blocks.push(&chunk) else { break };
+                        events.into_iter().for_each(&*sink);
                     }
                 }
                 // Signed out: stop rather than hammer the server.
@@ -108,5 +128,16 @@ mod tests {
         let e = parse_data(r#"{"type":"file.uploaded","data":{"id":"x"}}"#);
         assert_eq!(e.map(|e| e.event_type), Some("file.uploaded".to_string()));
         assert!(parse_data("keepalive").is_none());
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn events_arrive_in_any_pieces_but_never_without_end() {
+        let stream = ": keepalive\n\ndata: {\"type\":\"é\",\"data\":{}}\n\ndata: {\"type\":\"b\"";
+        let mut blocks = Blocks::default();
+        let events: Vec<FileEvent> = stream.as_bytes().iter().flat_map(|b| blocks.push(&[*b])).flatten().collect();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, "é");
+        assert!(blocks.push(&vec![b'x'; MAX_EVENT]).is_none());
     }
 }
