@@ -174,6 +174,9 @@ pub struct FileInfo {
     pub shared_at: Option<Timestamp>,
     #[serde(default, with = "crate::time::wire::option")]
     pub expires_at: Option<Timestamp>,
+    /// What a replacement names as `baseVersion`.
+    #[serde(default)]
+    pub content_version: i64,
     #[serde(default)]
     pub location_path: Vec<String>,
     /// The ids of the `location_path` folders, so the app can open the item's folder with its crumbs.

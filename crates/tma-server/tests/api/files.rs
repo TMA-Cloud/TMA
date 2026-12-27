@@ -177,7 +177,9 @@ async fn trash_takes_trees_and_frees_space() {
     // Replacing contents drops the old object as well.
     let kept = admin.search("kept", 10).await.unwrap().remove(0).id;
     let before = server.objects().await;
+    let started_from = admin.info(&kept).await.unwrap().content_version;
     admin.replace(&kept, &text_file("kept.txt", "newer", None), Progress::new(0)).await.unwrap();
+    assert_eq!(admin.info(&kept).await.unwrap().content_version, started_from + 1, "what the next save starts from");
     eventually("the replaced bytes leave the bucket", || async {
         let now = server.objects().await;
         now.len() == 1 && now != before

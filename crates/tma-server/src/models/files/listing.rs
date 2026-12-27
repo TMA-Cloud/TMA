@@ -185,6 +185,7 @@ struct InfoRow {
     #[sqlx(try_from = "crate::db::OptTs")]
     expires_at: Option<Timestamp>,
     aggregate_size: i64,
+    content_version: i64,
     aggregate_file_count: i32,
     aggregate_folder_count: i32,
 }
@@ -193,7 +194,7 @@ struct InfoRow {
 pub async fn info(pool: &PgPool, id: &str, owner: &str) -> anyhow::Result<FileInfo> {
     let sql = format!(
         "SELECT f.id, f.name, f.type, f.parent_id, f.size, f.modified, f.accessed_at, f.starred, f.shared, f.shared_at,
-                {EXPIRY_COLUMN}, f.aggregate_size, f.aggregate_file_count, f.aggregate_folder_count
+                f.content_version, {EXPIRY_COLUMN}, f.aggregate_size, f.aggregate_file_count, f.aggregate_folder_count
            FROM files f {} WHERE f.id = $1 AND f.user_id = $2 AND f.deleted_at IS NULL",
         expiry_join("$2")
     );
@@ -221,6 +222,7 @@ pub async fn info(pool: &PgPool, id: &str, owner: &str) -> anyhow::Result<FileIn
         shared: row.shared.unwrap_or(false),
         shared_at: row.shared_at,
         expires_at: row.expires_at,
+        content_version: row.content_version,
         location_path,
         location_ids,
         folder_info: is_folder.then_some(FolderInfo {
