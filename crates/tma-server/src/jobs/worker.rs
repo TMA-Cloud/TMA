@@ -9,7 +9,7 @@ use std::time::Duration;
 use sqlx::postgres::PgListener;
 use tokio::sync::{Notify, Semaphore, watch};
 
-use super::{JobQueue, NOTIFY_CHANNEL, handlers, policy, queues, schedule};
+use super::{Job, JobQueue, NOTIFY_CHANNEL, handlers, policy, queues, schedule};
 use crate::error::DomainError;
 use crate::state::AppState;
 
@@ -19,6 +19,9 @@ const POLL: Duration = Duration::from_secs(2);
 const IDLE_POLL: Duration = Duration::from_secs(30);
 const HOUSEKEEPING: Duration = Duration::from_secs(20);
 const PURGE_EVERY: u32 = 30;
+const BEAT: Duration = Duration::from_secs(20);
+/// Unable to say so for this long, a worker drops its job: well before another may take it over.
+const UNHEARD: Duration = Duration::from_secs(60);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 type Wakers = Arc<HashMap<&'static str, Arc<Notify>>>;
@@ -52,7 +55,7 @@ pub async fn run(state: AppState, mut shutdown: watch::Receiver<bool>) -> anyhow
         }
     };
     if tokio::time::timeout(DRAIN_TIMEOUT, drain).await.is_err() {
-        tracing::warn!("Some jobs were still running at shutdown; they will be retried after expiry");
+        tracing::warn!("Some jobs were still running at shutdown; they are retried in a few minutes");
     }
     Ok(())
 }
@@ -80,17 +83,23 @@ async fn claim_loop(
             let Ok(permit) = semaphore.clone().acquire_owned().await else { return };
             let (state, waker) = (state.clone(), waker.clone());
             tokio::spawn(async move {
-                let outcome = tokio::time::timeout(expire, handlers::run(&state, &job)).await;
+                let outcome = tokio::select! {
+                    outcome = tokio::time::timeout(expire, handlers::run(&state, &job)) => outcome,
+                    () = no_longer_ours(&state.jobs, &job) => {
+                        tracing::warn!(queue = %job.queue, job_id = %job.id, "Stopped a job that another attempt takes over");
+                        return;
+                    }
+                };
                 let result = match outcome {
-                    Ok(Ok(output)) => state.jobs.complete(job.id, Some(output)).await,
+                    Ok(Ok(output)) => state.jobs.complete(&job, Some(output)).await,
                     Ok(Err(err)) => {
                         tracing::error!(queue = %job.queue, job_id = %job.id, attempt = job.retry_count + 1, error = %format!("{err:#}"), "Job failed");
                         let refusal = err.downcast_ref::<DomainError>().filter(|e| e.is_permanent());
-                        state.jobs.fail(job.id, &format!("{err:#}"), refusal).await
+                        state.jobs.fail(&job, &format!("{err:#}"), refusal).await
                     }
                     Err(_) => {
                         tracing::error!(queue = %job.queue, job_id = %job.id, "Job timed out");
-                        state.jobs.fail(job.id, "job expired", None).await
+                        state.jobs.fail(&job, "job expired", None).await
                     }
                 };
                 if let Err(err) = result {
@@ -110,6 +119,21 @@ async fn claim_loop(
             _ = waker.notified() => {}
             _ = tokio::time::sleep(wait) => {}
             _ = shutdown.changed() => {}
+        }
+    }
+}
+
+/// Keep the job marked as being worked on; ends once it is, or may soon be, someone else's.
+async fn no_longer_ours(jobs: &JobQueue, job: &Job) {
+    let mut heard = tokio::time::Instant::now();
+    while heard.elapsed() < UNHEARD {
+        tokio::time::sleep(BEAT).await;
+        let asked = tokio::time::Instant::now();
+        match tokio::time::timeout(BEAT / 2, jobs.beat(job)).await {
+            Ok(Ok(true)) => heard = asked,
+            Ok(Ok(false)) => return,
+            Ok(Err(err)) => tracing::warn!(job_id = %job.id, error = %err, "Could not mark a job as running"),
+            Err(_) => tracing::warn!(job_id = %job.id, "The database did not answer in time"),
         }
     }
 }

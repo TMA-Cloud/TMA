@@ -53,7 +53,8 @@ async fn file_operation(state: &AppState, job: &Job) -> anyhow::Result<Value> {
     if task == "copy" {
         let parent = text(data, "parentId");
         let folder_name = text(data, "targetFolderName").unwrap_or("Root");
-        let new_ids = ops::copy_items(&state.pool, &state.storage, &ids, parent, owner, Some(job.id)).await?;
+        let new_ids =
+            ops::copy_items(&state.pool, &state.storage, &ids, parent, owner, Some((job.id, job.retry_count))).await?;
         let copied = listing::briefs(&state.pool, &new_ids, owner, false).await?;
         cleanup::link_new_items(state, owner, parent, new_ids.clone()).await;
         let events = copied

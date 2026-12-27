@@ -2,8 +2,8 @@
 
 use serde_json::{Value, json};
 use tma_client::View;
-use tma_server::jobs::queues;
-use tma_server::models::files::trash;
+use tma_server::jobs::{Job, queues};
+use tma_server::models::files::{ops, trash};
 use tma_server::models::shares;
 
 use crate::harness::{ADMIN, Server, eventually, names, put, read};
@@ -39,6 +39,49 @@ async fn a_lost_wake_up_does_not_delay_jobs() {
     let listening = "FROM pg_stat_activity WHERE datname = current_database() AND query LIKE 'LISTEN%'";
     assert_eq!(server.sql(&format!("SELECT pg_terminate_backend(pid) {listening}")).await, 1);
     eventually("the job runs", || async { server.count(done).await == 1 }).await;
+}
+
+/// A worker that was killed says nothing more: its job runs again within minutes, and the
+/// space it had set aside is not counted twice. A job still being worked on is left alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dead_workers_copy_runs_again() {
+    let Some((server, admin)) = Server::with_storage("dead_worker").await else { return };
+    let bob = server.another_owner(&admin).await;
+    let me = bob.profile().await.unwrap().id;
+    let file = put(&bob, "big.txt", &"x".repeat(400), None).await.id;
+    admin.set_storage_limit(&me, Some(1000)).await.unwrap();
+    let job = |id: &str, seen: &str| {
+        let data = json!({ "task": "copy", "userId": me, "ids": [file], "parentId": null });
+        format!(
+            "INSERT INTO job_queue(id, queue, data, state, singleton_key, expire_seconds, started_at, heartbeat_at) VALUES
+               ('{id}', 'account-file-operations', '{data}', 'active', '{id}', 21600, NOW() - INTERVAL '1 hour', NOW() - INTERVAL '{seen}')"
+        )
+    };
+    let (dead, alive) = ("00000000-0000-0000-0000-00000000dead", "00000000-0000-0000-0000-0000000a11fe");
+    server.sql(&job(dead, "3 minutes")).await;
+    server.sql(&job(alive, "30 seconds")).await;
+    let hold = "INSERT INTO storage_reservations(id, user_id, bytes, purpose, expires_at) VALUES";
+    server.sql(&format!("{hold} ('{dead}', '{me}', 400, 'file-copy', NOW() + INTERVAL '23 hours')")).await;
+
+    let job = |id: &str| Job {
+        id: id.parse().unwrap(),
+        queue: queues::FILE_OPERATIONS.into(),
+        data: Value::Null,
+        retry_count: 0,
+    };
+    server.state.jobs.expire_stale().await.unwrap();
+    assert!(server.state.jobs.beat(&job(alive)).await.unwrap());
+    assert!(!server.state.jobs.beat(&job(dead)).await.unwrap(), "a worker that wakes up finds it is no longer its own");
+    let active = "SELECT COUNT(*) FROM job_queue WHERE state = 'active' AND id =";
+    assert_eq!(server.count(&format!("{active} '{alive}'")).await, 1);
+    assert_eq!(server.count(&format!("{active} '{dead}'")).await, 0);
+    // Not waiting out the pause before a retry.
+    server.sql(&format!("UPDATE job_queue SET start_after = NOW() WHERE id = '{dead}'")).await;
+    server.sql("SELECT pg_notify('tma_jobs', 'account-file-operations')").await;
+    let ended = format!("SELECT COUNT(*) FROM job_queue WHERE id = '{dead}' AND completed_at IS NOT NULL");
+    eventually("the copy ends", || async { server.count(&ended).await == 1 }).await;
+    assert_eq!(names(&bob, View::Folder(None)).await.len(), 2, "copied, not refused for its own reservation");
+    assert_eq!(server.count("SELECT SUM(storage_reserved)::bigint FROM users").await, 0);
 }
 
 /// Each task removes what is past its time and nothing younger.
@@ -185,6 +228,36 @@ async fn work_that_cannot_be_queued_may_be_sent_again() {
     admin.copy_items(std::slice::from_ref(&kept), None).await.unwrap();
 }
 
+/// A frozen worker wakes up after another has taken its copy over and finished it. What it
+/// does then must not touch the finished copy, nor the job.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_taken_over_twice_keeps_its_bytes() {
+    let Some((server, admin)) = Server::with_storage("two_attempts").await else { return };
+    let me = admin.profile().await.unwrap().id;
+    let file = put(&admin, "note.txt", "a note", None).await.id;
+    let state = &server.state;
+    let id = uuid::Uuid::new_v4();
+    let attempt =
+        |n: i32| ops::copy_items(&state.pool, &state.storage, std::slice::from_ref(&file), None, &me, Some((id, n)));
+    let copy = attempt(1).await.unwrap().remove(0);
+    // Both looked for a finished copy before there was one.
+    server.sql("DELETE FROM file_operation_results").await;
+    assert!(attempt(0).await.is_err());
+    assert_eq!(read(&admin, &copy).await, "a note");
+
+    server
+        .sql(&format!(
+            "INSERT INTO job_queue(id, queue, data, state, started_at, heartbeat_at, retry_count)
+               VALUES ('{id}', 'account-file-operations', '{{}}', 'active', NOW(), NOW(), 1)"
+        ))
+        .await;
+    let job = |retry_count| Job { id, queue: queues::FILE_OPERATIONS.into(), data: Value::Null, retry_count };
+    state.jobs.fail(&job(0), "woke up late", None).await.unwrap();
+    state.jobs.complete(&job(0), None).await.unwrap();
+    let active = format!("SELECT COUNT(*) FROM job_queue WHERE id = '{id}' AND state = 'active' AND retry_count = 1");
+    assert_eq!(server.count(&active).await, 1);
+}
+
 /// Every write waits for its account before it holds anything else, or two could wait for each other.
 #[tokio::test(flavor = "multi_thread")]
 async fn writes_lock_the_account_first() {
@@ -241,4 +314,28 @@ async fn emptying_the_trash_goes_around_a_live_item() {
     assert_eq!(trash::delete_forever(&server.state.pool, &[], &me, true).await.unwrap(), 1, "only old.txt goes");
     assert_eq!(server.count("SELECT COUNT(*) FROM files").await, 3);
     assert_eq!(read(&admin, &live).await, "live");
+}
+
+/// The worker says it is alive just as its job is about to be taken from it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_heard_of_in_time_keeps_its_job() {
+    let Some(server) = Server::start("late_beat").await else { return };
+    // Two minutes of silence are up a moment after its row is held.
+    server
+        .sql(
+            "INSERT INTO job_queue(id, queue, data, state, started_at, heartbeat_at) VALUES
+               ('00000000-0000-0000-0000-00000000beef', 'nobody-works-this', '{}', 'active',
+                NOW(), NOW() - INTERVAL '118 seconds')",
+        )
+        .await;
+    let mut beat = server.state.pool.begin().await.unwrap();
+    sqlx::query("UPDATE job_queue SET heartbeat_at = NOW() WHERE state = 'active'").execute(&mut *beat).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    let heard = async {
+        server.blocked(1).await;
+        beat.commit().await.unwrap();
+    };
+    let (expired, ()) = tokio::join!(server.state.jobs.expire_stale(), heard);
+    assert_eq!(expired.unwrap(), 0);
+    assert_eq!(server.count("SELECT COUNT(*) FROM job_queue WHERE state = 'active' AND retry_count = 0").await, 1);
 }

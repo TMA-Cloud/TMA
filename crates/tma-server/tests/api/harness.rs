@@ -295,6 +295,13 @@ impl Server {
         (status, response.json().await.unwrap_or(Value::Null))
     }
 
+    /// Wait until at least `n` statements of this server stand behind a lock someone holds.
+    pub async fn blocked(&self, n: i64) {
+        let waiting =
+            "SELECT COUNT(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'";
+        eventually("the lock is waited for", || async { self.count(waiting).await >= n }).await;
+    }
+
     pub async fn sql(&self, sql: &str) -> u64 {
         sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_string())).execute(&self.state.pool).await.unwrap().rows_affected()
     }

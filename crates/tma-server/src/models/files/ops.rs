@@ -8,6 +8,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 
 use super::{allocate_name, assert_live_folders, clash_pattern};
 use crate::error::DomainError;
+use crate::jobs::{JobQueue, queues};
 use crate::storage::Storage;
 
 /// A free name in the target folder for each incoming item, in order; files and
@@ -132,14 +133,23 @@ pub async fn move_items(pool: &PgPool, ids: &[String], parent: Option<&str>, own
     Ok(())
 }
 
-/// Reserve quota for a long object copy without holding the account row lock during I/O.
-async fn reserve(pool: &PgPool, owner: &str, bytes: i64, purpose: &str) -> anyhow::Result<Option<String>> {
+/// Reserve quota for a long object copy without holding the account row lock during I/O. An
+/// `operation` tried again replaces the reservation a killed attempt left.
+async fn reserve(
+    pool: &PgPool,
+    owner: &str,
+    bytes: i64,
+    purpose: &str,
+    operation: Option<uuid::Uuid>,
+) -> anyhow::Result<Option<String>> {
     if bytes <= 0 {
         return Ok(None);
     }
+    let id = operation.map_or_else(crate::util::generate_id, |op| op.to_string());
     let mut tx = pool.begin().await?;
+    super::crud::lock_account(&mut tx, owner).await?;
+    release(&mut *tx, Some(&id)).await;
     super::crud::check_quota(&mut tx, owner, bytes).await?;
-    let id = crate::util::generate_id();
     sqlx::query("INSERT INTO storage_reservations(id, user_id, bytes, purpose, expires_at) VALUES($1, $2, $3, $4, NOW() + INTERVAL '24 hours')")
         .bind(&id)
         .bind(owner)
@@ -168,20 +178,21 @@ struct StageFile {
 /// folders do not, and picking a folder with what is inside it copies that twice.
 const MAX_COPY: i64 = 100_000;
 
-/// Copy items under `parent`. With `operation_id` the copy is idempotent: a
-/// retried job returns the IDs the first attempt committed.
+/// Copy items under `parent`. With an `operation` (a job and which attempt at it) the
+/// copy is idempotent: a later attempt returns the IDs an earlier one committed. Each
+/// attempt has object keys of its own, so one that fails deletes nothing of another's.
 pub async fn copy_items(
     pool: &PgPool,
     storage: &Storage,
     ids: &[String],
     parent: Option<&str>,
     owner: &str,
-    operation_id: Option<uuid::Uuid>,
+    operation: Option<(uuid::Uuid, i32)>,
 ) -> anyhow::Result<Vec<String>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    if let Some(op) = operation_id {
+    if let Some((op, _)) = operation {
         let done: Option<serde_json::Value> = sqlx::query_scalar(
             "SELECT output FROM file_operation_results WHERE job_id = $1 AND user_id = $2 AND task = 'copy'",
         )
@@ -195,7 +206,7 @@ pub async fn copy_items(
     }
     assert_live_folders(pool, &[parent.map(String::from)], owner).await?;
     let mut conn = pool.acquire().await?;
-    let seed = operation_id.map(|o| o.to_string());
+    let seed = operation.map(|(op, _)| op.to_string());
     // One left behind when a copy was cut off mid-query, by a timeout or a shutdown.
     sqlx::query("DROP TABLE IF EXISTS copy_stage").execute(&mut *conn).await?;
     sqlx::query(
@@ -209,11 +220,13 @@ pub async fn copy_items(
               FROM files child JOIN tree ON child.parent_id = tree.id
              WHERE child.user_id = $2 AND child.deleted_at IS NULL AND NOT child.id = ANY(tree.ancestors)
           ), planned AS (
-            SELECT tree.*, SUBSTRING(MD5(COALESCE($3::text, RANDOM()::text) || ':' || id || ':' || root_order::text), 1, 16) AS new_id FROM tree
+            SELECT tree.*, SUBSTRING(MD5(COALESCE($3::text, RANDOM()::text) || ':' || id || ':' || root_order::text), 1, 16) AS new_id,
+                   SUBSTRING(MD5(COALESCE($3::text || ':' || $5::int::text, RANDOM()::text) || ':' || id || ':' || root_order::text), 1, 16) AS new_key
+              FROM tree
           )
           SELECT id AS source_id, parent_id AS source_parent_id, root_order, depth, new_id, name AS new_name, type, size, mime_type,
                  path AS source_path,
-                 CASE WHEN type = 'file' THEN new_id || COALESCE(SUBSTRING(name FROM '^.+?(\.[^.]*)$'), '') ELSE NULL END AS new_path,
+                 CASE WHEN type = 'file' THEN new_key || COALESCE(SUBSTRING(name FROM '^.+?(\.[^.]*)$'), '') ELSE NULL END AS new_path,
                  NULL::text AS new_parent_id, starred, modified, dek_wrapped, dek_kek_version
             FROM planned LIMIT $4",
     )
@@ -221,9 +234,10 @@ pub async fn copy_items(
     .bind(owner)
     .bind(seed)
     .bind(MAX_COPY + 1)
+    .bind(operation.map(|(_, attempt)| attempt))
     .execute(&mut *conn)
     .await?;
-    let result = copy_staged(pool, storage, &mut conn, parent, owner, operation_id).await;
+    let result = copy_staged(pool, storage, &mut conn, parent, owner, operation).await;
     let _ = sqlx::query("DROP TABLE IF EXISTS copy_stage").execute(&mut *conn).await;
     result
 }
@@ -234,7 +248,7 @@ async fn copy_staged(
     conn: &mut sqlx::PgConnection,
     parent: Option<&str>,
     owner: &str,
-    operation_id: Option<uuid::Uuid>,
+    operation: Option<(uuid::Uuid, i32)>,
 ) -> anyhow::Result<Vec<String>> {
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM copy_stage").fetch_one(&mut *conn).await?;
     if count == 0 {
@@ -278,7 +292,7 @@ async fn copy_staged(
     let bytes: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(size), 0)::bigint FROM copy_stage WHERE type = 'file'")
         .fetch_one(&mut *conn)
         .await?;
-    let reservation = reserve(pool, owner, bytes, "file-copy").await?;
+    let reservation = reserve(pool, owner, bytes, "file-copy", operation.map(|(op, _)| op)).await?;
 
     let files = sqlx::query_as::<_, StageFile>(
         "SELECT source_path, new_path, size FROM copy_stage WHERE type = 'file' ORDER BY new_path",
@@ -309,7 +323,8 @@ async fn copy_staged(
         .await?;
         release(&mut *tx, reservation.as_deref()).await;
         let new_ids: Vec<String> = roots.iter().map(|r| r.1.clone()).collect();
-        if let Some(op) = operation_id {
+        if let Some((op, attempt)) = operation {
+            queue_earlier_attempts(&mut tx, op, attempt).await?;
             sqlx::query(
                 "INSERT INTO file_operation_results(job_id, user_id, task, output) VALUES($1, $2, 'copy', $3) ON CONFLICT (job_id) DO NOTHING",
             )
@@ -335,6 +350,31 @@ async fn copy_staged(
             Err(err)
         }
     }
+}
+
+/// Queue what killed attempts at this copy stored; none of them can commit after this one.
+async fn queue_earlier_attempts(
+    tx: &mut Transaction<'_, Postgres>,
+    operation: uuid::Uuid,
+    attempt: i32,
+) -> anyhow::Result<()> {
+    if attempt < 1 {
+        return Ok(());
+    }
+    let keys: Vec<String> = sqlx::query_scalar(
+        "SELECT SUBSTRING(MD5($1::text || ':' || earlier::text || ':' || source_id || ':' || root_order::text), 1, 16)
+                || SUBSTRING(new_path FROM 17)
+           FROM copy_stage, generate_series(0, $2::int - 1) earlier WHERE type = 'file'",
+    )
+    .bind(operation.to_string())
+    .bind(attempt)
+    .fetch_all(&mut **tx)
+    .await?;
+    for keys in keys.chunks(4000) {
+        let job = serde_json::json!({ "keys": keys, "reason": "copy-tried-again" });
+        JobQueue::send_with(&mut **tx, queues::OBJECT_CLEANUP, job, None, 0).await?;
+    }
+    Ok(())
 }
 
 async fn copy_object(storage: &Storage, f: &StageFile) -> anyhow::Result<()> {
