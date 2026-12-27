@@ -1,6 +1,7 @@
 //! The home screen: counts, quick actions and recently opened files.
 
-use egui::{Align2, CornerRadius, FontId, RichText, Sense, Stroke, Ui, Vec2};
+use egui::text::{LayoutJob, TextWrapping};
+use egui::{Align2, Color32, CornerRadius, FontId, RichText, Sense, Stroke, Ui, Vec2};
 use tma_client::Client;
 use tma_core::Permission;
 use tma_core::api::{FileItem, FileStats};
@@ -191,24 +192,10 @@ fn recent(main: &crate::app::Main, ui: &mut Ui, t: &crate::theme::Tokens, action
                 crate::files::opening::paint(ui.painter(), rect, theme::RADIUS_MD, icon, opening, t);
                 let icon = crate::files::opening::icon_rect(icon, opening);
                 icons::file(ui.painter(), icon, t, &item.name, item.mime_type.as_deref());
-                // A long name stops at the card's edge, as in the file list.
-                let text = ui.painter().with_clip_rect(rect.with_max_x(rect.max.x - 12.0));
-                text.text(
-                    rect.left_center() + Vec2::new(44.0, -10.0),
-                    Align2::LEFT_CENTER,
-                    &item.name,
-                    FontId::new(14.0, theme::semibold()),
-                    t.label,
-                );
+                line(ui, rect, -10.0, item.name.clone(), FontId::new(14.0, theme::semibold()), t.label);
                 let opened = opened_line(item, now, &main.user.id);
                 let meta = format!("{}  ·  {opened}", item.size.map(tma_core::format::file_size).unwrap_or_default());
-                text.text(
-                    rect.left_center() + Vec2::new(44.0, 11.0),
-                    Align2::LEFT_CENTER,
-                    meta,
-                    FontId::proportional(13.0),
-                    t.label_tertiary,
-                );
+                line(ui, rect, 11.0, meta, FontId::proportional(13.0), t.label_tertiary);
                 if response.double_clicked() || response.clicked() {
                     actions.push(Action::Open(item.clone()));
                 }
@@ -227,6 +214,15 @@ fn recent(main: &crate::app::Main, ui: &mut Ui, t: &crate::theme::Tokens, action
                 });
             }
         });
+}
+
+/// One line of a recent file, `y` from the middle of its row; "…" ends one too long for it.
+fn line(ui: &Ui, row: egui::Rect, y: f32, text: String, font: FontId, color: Color32) {
+    let at = row.left_center() + Vec2::new(44.0, y);
+    let mut job = LayoutJob::simple_singleline(text, font, color);
+    job.wrap = TextWrapping::truncate_at_width(row.max.x - 12.0 - at.x);
+    let galley = ui.painter().layout_job(job);
+    ui.painter().galley(at - Vec2::new(0.0, galley.size().y / 2.0), galley, color);
 }
 
 /// "Opened 2:18 AM by Sam Rivera": when, and which of the account's people

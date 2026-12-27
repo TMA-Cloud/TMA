@@ -276,3 +276,31 @@ fn each_app_opens_files_its_own_way() {
     web.double_click("Budget.xlsx");
     web.see("No preview for .xlsx files. Use Download.");
 }
+
+/// On a phone neither a long name nor who opened the file is cut in the middle of a letter.
+#[test]
+fn recent_files_fit_a_phone() {
+    let server = Server::start();
+    for file in &mut server.state().files {
+        file.accessed_at = Some(file.modified);
+        file.opened_by = Some(tma_core::api::Opener { id: "sam".into(), name: "Samantha Rivera-Castellanos".into() });
+        if file.id == "photo" {
+            file.name = "Holiday by the lake, the whole family on the last evening.png".into();
+        }
+    }
+    let mut window = Window::signed_in(HostKind::Web, &server);
+    window.resize(390.0, 1400.0);
+    window.click("Home");
+    window.see("Rivera-Castellanos");
+    let cut: Vec<String> = window
+        .shapes()
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.visual_bounding_rect().right() > clipped.clip_rect.right() => {
+                Some(text.galley.text().to_string())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(cut.is_empty(), "cut off: {cut:?}");
+}
