@@ -12,7 +12,7 @@ use crate::backend::{Backend, BackendResult, CONFLICT, Entry, GONE, Lock, Space}
 type Item = (Option<String>, String, bool, Vec<u8>);
 
 #[derive(Default)]
-struct Mock {
+pub(crate) struct Mock {
     items: Mutex<HashMap<String, Item>>,
     next: Mutex<u32>,
     uploads: Mutex<u32>,
@@ -47,7 +47,7 @@ impl Mock {
         format!("id{n}")
     }
 
-    fn find(&self, parent: Option<&str>, name: &str) -> Option<String> {
+    pub(crate) fn find(&self, parent: Option<&str>, name: &str) -> Option<String> {
         self.items.lock().unwrap().iter().find(|(_, v)| v.0.as_deref() == parent && v.1 == name).map(|(k, _)| k.clone())
     }
 
@@ -55,7 +55,7 @@ impl Mock {
         self.versions.lock().unwrap().get(id).copied().unwrap_or(1)
     }
 
-    fn bytes(&self, id: &str) -> Vec<u8> {
+    pub(crate) fn bytes(&self, id: &str) -> Vec<u8> {
         self.items.lock().unwrap().get(id).map(|v| v.3.clone()).unwrap_or_default()
     }
 }
@@ -180,14 +180,14 @@ impl Backend for Mock {
     }
 }
 
-fn setup() -> (Arc<Mock>, Core, tempdir::Dir) {
+pub(crate) fn setup() -> (Arc<Mock>, Core, tempdir::Dir) {
     let mock = Arc::new(Mock::default());
     let dir = tempdir::Dir::new();
     let core = Core::new(mock.clone(), dir.0.clone(), true).unwrap();
     (mock, core, dir)
 }
 
-mod tempdir {
+pub(crate) mod tempdir {
     pub struct Dir(pub std::path::PathBuf);
     impl Dir {
         pub fn new() -> Self {

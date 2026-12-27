@@ -3,22 +3,28 @@
 //! close, so files keep a staged handle while in use and upload once idle.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use nfsserve::nfs::{fattr3, fileid3, filename3, ftype3, nfspath3, nfsstat3, nfstime3, sattr3, set_size3, specdata3};
+use nfsserve::nfs::{
+    fattr3, fileid3, filename3, ftype3, nfs_fh3, nfspath3, nfsstat3, nfstime3, sattr3, set_size3, specdata3,
+};
 use nfsserve::vfs::{DirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
 
 use crate::core::{Core, FsError, Handle, Node};
 use crate::ids::{IdTable, ROOT_ID};
 use crate::paths;
 
-/// A written file uploads once no write has arrived for this long.
+mod gate;
 mod mount;
+#[cfg(test)]
+mod tests;
 
 pub use mount::{Mounted, default_mount_point, is_available, mount};
 
+/// A written file uploads once no write has arrived for this long.
 const WRITE_IDLE: Duration = Duration::from_secs(2);
 /// A file only read keeps its downloaded copy this long after the last read.
 const READ_IDLE: Duration = Duration::from_secs(30);
@@ -50,6 +56,17 @@ struct Inner {
     open: Mutex<HashMap<u64, Open>>,
     uid: u32,
     gid: u32,
+    /// Part of every file handle. Any account on this computer can reach the server's port and
+    /// say it is another one: only the system's own mount learns this.
+    secret: [u8; 32],
+    /// The name the drive is mounted by, which nobody can guess.
+    export: String,
+    /// Set once the root handle was given out. While mounting, other accounts can read the name
+    /// in the mount command: if one is first, our own mount fails and the server stops.
+    taken: AtomicBool,
+    /// Set while our own mount is in place: until then the root handle opens nothing, as a
+    /// connection made by someone else outlives the server.
+    mounted: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -61,17 +78,36 @@ fn time(at: jiff::Timestamp) -> nfstime3 {
 }
 
 impl Inner {
+    fn new(core: Arc<Core>, uid: u32, gid: u32) -> Self {
+        let mut secret = [0; 32];
+        for half in secret.as_chunks_mut::<16>().0 {
+            *half = uuid::Uuid::new_v4().into_bytes();
+        }
+        Self {
+            core,
+            ids: Mutex::new(IdTable::default()),
+            open: Mutex::new(HashMap::new()),
+            uid,
+            gid,
+            secret,
+            export: format!("/tma-cloud-{}", uuid::Uuid::new_v4().simple()),
+            taken: AtomicBool::new(false),
+            mounted: AtomicBool::new(false),
+        }
+    }
+
     fn attr(&self, id: u64, node: &Node, size: u64) -> fattr3 {
         let modified = time(node.modified);
         let size = if node.is_folder { 0 } else { size };
         fattr3 {
             ftype: if node.is_folder { ftype3::NF3DIR } else { ftype3::NF3REG },
+            // For their owner alone: the folder itself can be opened by other accounts too.
             mode: if node.is_folder {
-                0o755
+                0o700
             } else if node.editor.is_some() {
-                0o444
+                0o400
             } else {
-                0o644
+                0o600
             },
             nlink: 1,
             uid: self.uid,
@@ -325,6 +361,14 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, nfsstat3> + S
 #[derive(Clone)]
 struct CloudNfs(Arc<Inner>);
 
+impl CloudNfs {
+    /// The drive, for anything but the attributes a mount asks for. Before it is mounted the
+    /// answer is "later", which the system's client waits for.
+    fn drive(&self) -> Result<Arc<Inner>, nfsstat3> {
+        if self.0.mounted.load(Ordering::Acquire) { Ok(self.0.clone()) } else { Err(nfsstat3::NFS3ERR_JUKEBOX) }
+    }
+}
+
 #[async_trait]
 impl NFSFileSystem for CloudNfs {
     fn capabilities(&self) -> VFSCapabilities {
@@ -335,8 +379,30 @@ impl NFSFileSystem for CloudNfs {
         ROOT_ID
     }
 
+    fn id_to_fh(&self, id: fileid3) -> nfs_fh3 {
+        nfs_fh3 { data: [self.0.secret.as_slice(), &id.to_le_bytes()].concat() }
+    }
+
+    fn fh_to_id(&self, handle: &nfs_fh3) -> Result<fileid3, nfsstat3> {
+        let (secret, id) = handle.data.split_at_checked(self.0.secret.len()).ok_or(nfsstat3::NFS3ERR_BADHANDLE)?;
+        // Every byte is compared, so the time taken tells nothing about the secret.
+        let differs = secret.iter().zip(&self.0.secret).fold(0, |d, (a, b)| d | (a ^ b));
+        match id.try_into() {
+            Ok(id) if differs == 0 => Ok(u64::from_le_bytes(id)),
+            _ => Err(nfsstat3::NFS3ERR_BADHANDLE),
+        }
+    }
+
+    /// Called for a MOUNT request.
+    async fn path_to_id(&self, path: &[u8]) -> Result<fileid3, nfsstat3> {
+        if path != self.0.export.as_bytes() || self.0.taken.swap(true, Ordering::Relaxed) {
+            return Err(nfsstat3::NFS3ERR_ACCES);
+        }
+        Ok(ROOT_ID)
+    }
+
     async fn lookup(&self, dirid: fileid3, filename: &filename3) -> Result<fileid3, nfsstat3> {
-        let (fs, name) = (self.0.clone(), filename3::from(filename.0.clone()));
+        let (fs, name) = (self.drive()?, filename3::from(filename.0.clone()));
         blocking(move || fs.lookup(dirid, &name)).await
     }
 
@@ -346,37 +412,37 @@ impl NFSFileSystem for CloudNfs {
     }
 
     async fn setattr(&self, id: fileid3, setattr: sattr3) -> Result<fattr3, nfsstat3> {
-        let fs = self.0.clone();
+        let fs = self.drive()?;
         blocking(move || fs.setattr(id, setattr)).await
     }
 
     async fn read(&self, id: fileid3, offset: u64, count: u32) -> Result<(Vec<u8>, bool), nfsstat3> {
-        let fs = self.0.clone();
+        let fs = self.drive()?;
         blocking(move || fs.read(id, offset, count)).await
     }
 
     async fn write(&self, id: fileid3, offset: u64, data: &[u8]) -> Result<fattr3, nfsstat3> {
-        let (fs, data) = (self.0.clone(), data.to_vec());
+        let (fs, data) = (self.drive()?, data.to_vec());
         blocking(move || fs.write(id, offset, &data)).await
     }
 
     async fn create(&self, dirid: fileid3, filename: &filename3, _attr: sattr3) -> Result<(fileid3, fattr3), nfsstat3> {
-        let (fs, name) = (self.0.clone(), filename3::from(filename.0.clone()));
+        let (fs, name) = (self.drive()?, filename3::from(filename.0.clone()));
         blocking(move || fs.create(dirid, &name)).await
     }
 
     async fn create_exclusive(&self, dirid: fileid3, filename: &filename3) -> Result<fileid3, nfsstat3> {
-        let (fs, name) = (self.0.clone(), filename3::from(filename.0.clone()));
+        let (fs, name) = (self.drive()?, filename3::from(filename.0.clone()));
         blocking(move || fs.create(dirid, &name).map(|(id, _)| id)).await
     }
 
     async fn mkdir(&self, dirid: fileid3, dirname: &filename3) -> Result<(fileid3, fattr3), nfsstat3> {
-        let (fs, name) = (self.0.clone(), filename3::from(dirname.0.clone()));
+        let (fs, name) = (self.drive()?, filename3::from(dirname.0.clone()));
         blocking(move || fs.mkdir(dirid, &name)).await
     }
 
     async fn remove(&self, dirid: fileid3, filename: &filename3) -> Result<(), nfsstat3> {
-        let (fs, name) = (self.0.clone(), filename3::from(filename.0.clone()));
+        let (fs, name) = (self.drive()?, filename3::from(filename.0.clone()));
         blocking(move || fs.remove(dirid, &name)).await
     }
 
@@ -387,7 +453,7 @@ impl NFSFileSystem for CloudNfs {
         to_dirid: fileid3,
         to_filename: &filename3,
     ) -> Result<(), nfsstat3> {
-        let fs = self.0.clone();
+        let fs = self.drive()?;
         let (from, to) = (filename3::from(from_filename.0.clone()), filename3::from(to_filename.0.clone()));
         blocking(move || fs.rename(from_dirid, &from, to_dirid, &to)).await
     }
@@ -398,7 +464,7 @@ impl NFSFileSystem for CloudNfs {
         start_after: fileid3,
         max_entries: usize,
     ) -> Result<ReadDirResult, nfsstat3> {
-        let fs = self.0.clone();
+        let fs = self.drive()?;
         blocking(move || fs.readdir(dirid, start_after, max_entries)).await
     }
 

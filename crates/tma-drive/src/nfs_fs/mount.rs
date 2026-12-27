@@ -1,17 +1,15 @@
 //! Mounting the local NFS server with the system client, and unmounting it.
 
-use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nfsserve::tcp::{NFSTcp, NFSTcpListener};
 
-use super::{CloudNfs, Inner};
+use super::{CloudNfs, Inner, gate};
 use crate::core::Core;
-use crate::ids::IdTable;
 
 /// The system's NFS client is always there on macOS; nothing to install.
 pub fn is_available() -> bool {
@@ -39,6 +37,7 @@ impl Drop for Mounted {
         if let Err(err) = unmount(&self.mount_point) {
             log::warn!("Cloud Drive unmount: {err}");
         }
+        self.inner.mounted.store(false, Ordering::Release);
         self.server.abort();
     }
 }
@@ -61,13 +60,17 @@ fn unmount(point: &str) -> Result<(), String> {
 }
 
 /// The mount command for a server on `port` (macOS's mount_nfs, or Linux's mount for tests).
-fn mount_args(port: u16, point: &str) -> (String, Vec<String>) {
-    let options = format!("nolocks,vers=3,tcp,rsize=131072,wsize=131072,actimeo=2,port={port},mountport={port}");
+fn mount_args(port: u16, export: &str, point: &str) -> (String, Vec<String>) {
+    let options =
+        format!("nolocks,sec=sys,vers=3,tcp,rsize=131072,wsize=131072,actimeo=2,port={port},mountport={port}");
     if cfg!(target_os = "macos") {
-        ("/sbin/mount_nfs".into(), vec!["-o".into(), options, "localhost:/".into(), point.into()])
+        ("/sbin/mount_nfs".into(), vec!["-o".into(), options, format!("localhost:{export}"), point.into()])
     } else {
         let options = options.replace("nolocks", "nolock");
-        ("mount".into(), vec!["-t".into(), "nfs".into(), "-o".into(), options, "127.0.0.1:/".into(), point.into()])
+        (
+            "mount".into(),
+            vec!["-t".into(), "nfs".into(), "-o".into(), options, format!("127.0.0.1:{export}"), point.into()],
+        )
     }
 }
 
@@ -78,20 +81,22 @@ pub fn mount(core: Arc<Core>, _label: &str, at: Option<&str>) -> Result<Mounted,
     };
     std::fs::create_dir_all(&point).map_err(|e| format!("Cannot create {}: {e}", point.display()))?;
     let (uid, gid) = owner();
-    let inner = Arc::new(Inner {
-        core: core.clone(),
-        ids: Mutex::new(IdTable::default()),
-        open: Mutex::new(HashMap::new()),
-        uid,
-        gid,
-    });
-    // Only this computer can reach the server: NFSv3 has no authentication.
-    let listener = tma_client::rt::block_on(NFSTcpListener::bind("127.0.0.1:0", CloudNfs(inner.clone())))
-        .map_err(|e| format!("Cannot start the Cloud Drive server: {e}"))?;
-    let port = listener.get_listen_port();
+    let inner = Arc::new(Inner::new(core.clone(), uid, gid));
+    // Only this computer can reach the server, and only our own mount knows the share's
+    // name and gets a handle: NFSv3 has no authentication.
+    let (listener, front, port) = tma_client::rt::block_on(async {
+        let listener = NFSTcpListener::bind("127.0.0.1:0", CloudNfs(inner.clone())).await?;
+        let front = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = front.local_addr()?.port();
+        std::io::Result::Ok((listener, front, port))
+    })
+    .map_err(|e| format!("Cannot start the Cloud Drive server: {e}"))?;
     let server = tma_client::rt::handle().spawn(async move {
-        if let Err(err) = listener.handle_forever().await {
-            log::warn!("Cloud Drive server stopped: {err}");
+        tokio::select! {
+            ended = listener.handle_forever() => if let Err(err) = ended {
+                log::warn!("Cloud Drive server stopped: {err}");
+            },
+            () = gate::run(front, listener.get_listen_port(), uid) => {}
         }
     });
     let stop = Arc::new(AtomicBool::new(false));
@@ -103,13 +108,14 @@ pub fn mount(core: Arc<Core>, _label: &str, at: Option<&str>) -> Result<Mounted,
         }
     });
     let point_str = point.display().to_string();
-    let (cmd, args) = mount_args(port, &point_str);
+    let (cmd, args) = mount_args(port, &inner.export, &point_str);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     if let Err(err) = run(&cmd, &args) {
         stop.store(true, Ordering::Relaxed);
         server.abort();
         return Err(format!("Cannot mount at {point_str}: {err}"));
     }
+    inner.mounted.store(true, Ordering::Release);
     core.keep_retrying();
     Ok(Mounted { mount_point: point_str, core, inner, server, stop })
 }
