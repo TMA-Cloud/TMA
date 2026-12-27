@@ -96,6 +96,61 @@ async fn links_expire_and_can_be_read_back() {
     assert_eq!(get(&format!("{link}/file/{file}")).await.0, 410);
 }
 
+/// What leaves a shared folder leaves its link, whichever way it goes; a link of its own stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn items_taken_out_of_a_shared_folder_are_private_again() {
+    let Some((server, admin)) = Server::with_storage("share_leaving").await else { return };
+    let folder = admin.create_folder("Shared", None).await.unwrap().id;
+    let private = admin.create_folder("Private", None).await.unwrap().id;
+    let inner = admin.create_folder("Inner", Some(&folder)).await.unwrap().id;
+    let deep = put(&admin, "deep.txt", "deep", Some(&inner)).await.id;
+    let own = put(&admin, "own.txt", "own", Some(&folder)).await.id;
+    let stays = put(&admin, "stays.txt", "stays", Some(&folder)).await.id;
+    let gone = put(&admin, "gone.txt", "gone", Some(&folder)).await.id;
+    let link = share(&admin, &folder, None).await;
+    let own_link = share(&admin, &own, None).await;
+    let through = |id: &str| {
+        let url = format!("{link}/file/{id}");
+        async move { get(&url).await.0 }
+    };
+    for id in [&deep, &own, &stays, &gone] {
+        assert_eq!(through(id).await, 200);
+    }
+
+    // Within the share it stays in it.
+    admin.move_items(std::slice::from_ref(&stays), Some(&inner)).await.unwrap();
+    assert_eq!(through(&stays).await, 200);
+    // One of these is inside the other, and both leave.
+    admin.move_items(&[inner.clone(), deep.clone(), own.clone()], Some(&private)).await.unwrap();
+    for id in [&deep, &own, &stays] {
+        assert_eq!(through(id).await, 404);
+    }
+    assert_eq!(get(&own_link).await.0, 200);
+    let late = put(&admin, "late.txt", "late", Some(&inner)).await.id;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(through(&late).await, 404, "nor does what is added to it afterwards");
+    let shared = "SELECT COUNT(*) FROM files WHERE shared";
+    assert_eq!(server.count(shared).await, 3, "the folder, the file still in it, and the one with its own link");
+
+    // Restored to the root, because the shared folder it was in is in the trash.
+    admin.trash(std::slice::from_ref(&gone)).await.unwrap();
+    admin.trash(std::slice::from_ref(&folder)).await.unwrap();
+    admin.restore(std::slice::from_ref(&gone)).await.unwrap();
+    admin.restore(std::slice::from_ref(&folder)).await.unwrap();
+    assert_eq!(get(&link).await.0, 200);
+    assert_eq!(through(&gone).await, 404);
+
+    // Items moved out before this was fixed are taken off the link by the upgrade.
+    let token = link.rsplit('/').next().unwrap();
+    server.sql(&format!("INSERT INTO share_link_files(share_id, file_id) VALUES('{token}', '{deep}')")).await;
+    server.sql(&format!("UPDATE files SET shared = TRUE WHERE id = '{deep}'")).await;
+    assert_eq!(through(&deep).await, 200);
+    server.sql(include_str!("../../migrations/069_unshare_items_moved_out.sql")).await;
+    assert_eq!(through(&deep).await, 404);
+    assert_eq!(server.count(shared).await, 2);
+    assert_eq!(get(&own_link).await.0, 200);
+}
+
 /// Something put into a shared folder later is in the share, however it got there.
 #[tokio::test(flavor = "multi_thread")]
 async fn new_items_join_their_folders_share() {

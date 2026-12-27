@@ -125,6 +125,8 @@ pub async fn move_items(pool: &PgPool, ids: &[String], parent: Option<&str>, own
         .bind(owner)
         .execute(&mut *tx)
         .await?;
+        let moved: Vec<String> = moving.iter().map(|r| r.0.clone()).collect();
+        crate::models::shares::leave_old_shares(&mut tx, &moved, owner).await?;
     }
     tx.commit().await?;
     Ok(())

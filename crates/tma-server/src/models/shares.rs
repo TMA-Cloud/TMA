@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use base64::Engine as _;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use tma_core::api::{ItemType, SharedItem, SharedPage};
 
 use crate::cache::{self, Cache, DEFAULT_TTL};
@@ -144,6 +144,44 @@ pub async fn parent_has_shares(pool: &PgPool, parent: &str, owner: &str) -> anyh
     Ok(found.is_some())
 }
 
+/// Take items that were just given another parent, with all they hold, out of the shares
+/// of folders they are no longer in. A share rooted at one of them, or inside it, moves along.
+pub async fn leave_old_shares(tx: &mut Transaction<'_, Postgres>, moved: &[String], owner: &str) -> anyhow::Result<()> {
+    let left: Vec<String> = sqlx::query_scalar(
+        "WITH RECURSIVE tree(root_id, id, visited) AS (
+           SELECT id, id, ARRAY[id] FROM files WHERE id = ANY($1::text[]) AND user_id = $2
+              AND EXISTS (SELECT 1 FROM share_links WHERE user_id = $2)
+           UNION ALL
+           SELECT tree.root_id, child.id, tree.visited || child.id FROM files child JOIN tree ON child.parent_id = tree.id
+            WHERE child.user_id = $2 AND NOT child.id = ANY(tree.visited)
+         ), above(root_id, id, visited) AS (
+           SELECT id, parent_id, ARRAY[id] FROM files WHERE id = ANY($1::text[]) AND user_id = $2 AND parent_id IS NOT NULL
+           UNION ALL
+           SELECT above.root_id, f.parent_id, above.visited || f.id FROM files f JOIN above ON f.id = above.id
+            WHERE f.parent_id IS NOT NULL AND NOT f.id = ANY(above.visited)
+         )
+         DELETE FROM share_link_files slf USING share_links sl, tree
+          WHERE sl.id = slf.share_id AND slf.file_id = tree.id
+            AND NOT EXISTS (SELECT 1 FROM tree own WHERE own.root_id = tree.root_id AND own.id = sl.file_id)
+            AND NOT EXISTS (SELECT 1 FROM above WHERE above.root_id = tree.root_id AND above.id = sl.file_id)
+         RETURNING slf.file_id",
+    )
+    .bind(moved)
+    .bind(owner)
+    .fetch_all(&mut **tx)
+    .await?;
+    if !left.is_empty() {
+        sqlx::query(
+            "UPDATE files f SET shared = FALSE, shared_at = NULL WHERE f.id = ANY($1::text[])
+                AND NOT EXISTS (SELECT 1 FROM share_link_files slf WHERE slf.file_id = f.id)",
+        )
+        .bind(&left)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
 /// Add items (and their subtrees) to every share containing their parent.
 /// Returns (root id, share id) pairs that changed.
 pub async fn link_to_parent_shares(
@@ -152,6 +190,8 @@ pub async fn link_to_parent_shares(
     owner: &str,
 ) -> anyhow::Result<Vec<(String, String)>> {
     let mut tx = pool.begin().await?;
+    // So a move out of the shared folder cannot slip in between reading it and joining its shares.
+    crate::models::files::crud::lock_account(&mut tx, owner).await?;
     sqlx::query(
         "CREATE TEMP TABLE link_stage ON COMMIT DROP AS
          WITH RECURSIVE r(root_id, id, parent_id, visited) AS (

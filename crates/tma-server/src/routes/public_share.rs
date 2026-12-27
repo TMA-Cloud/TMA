@@ -109,7 +109,7 @@ pub async fn root(
     state.audit.log(&ctx, Event::new("share.access").resource("share", Some(&token)));
     // A visitor is still a reader, so the owner's item counts as accessed.
     state.access.record_one(&root.id, &root.user_id, None);
-    tracing::info!(share_token = %token, file_id = %root.id, "Share link accessed");
+    tracing::info!(file_id = %root.id, "Share link accessed");
     if root.item_type == "folder" {
         let trail = [(root.id.clone(), root.name.clone())];
         return listing(&state, &token, &root.id, &q, &headers, (&root.name, &trail, &format!("/s/{token}/zip"))).await;

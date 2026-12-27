@@ -108,6 +108,25 @@ async fn a_share_domain_serves_only_links() {
     let pretending = server.web(Some(&admin), Method::GET, "/api/profile").header("host", "share.test");
     let pretending = pretending.header("x-forwarded-host", "cloud.test").send().await.unwrap();
     assert_eq!(pretending.status().as_u16(), 404, "only a known proxy may name another host");
+
+    // Behind a proxy that passes the visitor's own X-Forwarded-Host on, that header opens nothing either.
+    admin.save_known_proxies(&["127.0.0.1".into()]).await.unwrap();
+    let behind = server.restarted().await;
+    let through = |host: &'static str, forwarded: &'static str| {
+        let request = behind.web(Some(&admin), Method::GET, "/api/profile").header("host", host);
+        async move { request.header("x-forwarded-host", forwarded).send().await.unwrap().status().as_u16() }
+    };
+    assert_eq!(through("cloud.test", "cloud.test").await, 200);
+    for (host, forwarded) in [
+        ("share.test", "cloud.test"),
+        ("app:3000", "share.test"),
+        ("app:3000", "share.test:443"),
+        ("share.test.", "cloud.test"),
+        // Apache adds the name it was asked for to what the visitor sent.
+        ("app:3000", "cloud.test, share.test"),
+    ] {
+        assert_eq!(through(host, forwarded).await, 404, "{host} {forwarded}");
+    }
 }
 
 /// A forwarded address counts only when it comes from a proxy the first user named.

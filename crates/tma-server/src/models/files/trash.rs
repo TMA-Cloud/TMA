@@ -119,6 +119,11 @@ pub async fn restore(pool: &PgPool, ids: &[String], owner: &str) -> anyhow::Resu
     .bind(owner)
     .execute(&mut *tx)
     .await?;
+    let moved: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM restore_stage WHERE new_parent_id IS DISTINCT FROM parent_id")
+            .fetch_all(&mut *tx)
+            .await?;
+    crate::models::shares::leave_old_shares(&mut tx, &moved, owner).await?;
     tx.commit().await?;
     Ok(staged)
 }

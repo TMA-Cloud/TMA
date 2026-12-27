@@ -23,11 +23,28 @@ pub async fn csrf(req: Request, next: Next) -> Response {
     (StatusCode::FORBIDDEN, Json(json!({ "message": "Forbidden: missing CSRF header" }))).into_response()
 }
 
+/// Whether a request's host is the share domain, however the port or the root dot is written.
+fn is_share_host(host: &str, share_host: &str) -> bool {
+    let plain = |host: &str| {
+        let host = host.trim().to_ascii_lowercase();
+        let host = host.strip_suffix(":443").or_else(|| host.strip_suffix(":80")).unwrap_or(&host);
+        match host.rsplit_once(':') {
+            Some((name, port)) if !port.contains(']') => format!("{}:{port}", name.trim_end_matches('.')),
+            _ => host.trim_end_matches('.').to_string(),
+        }
+    };
+    plain(host) == plain(share_host)
+}
+
 /// On the share domain only share links and health checks are served.
 pub async fn share_domain(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let Some(share_host) = state.settings.get().await.share_base_host() else { return next.run(req).await };
-    let host = req.extensions().get::<ReqCtx>().and_then(|c| c.host.clone()).unwrap_or_default();
-    if !host.eq_ignore_ascii_case(&share_host) {
+    // Any of the names is enough: a proxy may pass the visitor's own X-Forwarded-Host on.
+    let on_share_domain = req
+        .extensions()
+        .get::<ReqCtx>()
+        .is_some_and(|c| c.named_hosts.iter().any(|host| is_share_host(host, &share_host)));
+    if !on_share_domain {
         return next.run(req).await;
     }
     let path = req.uri().path();

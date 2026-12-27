@@ -29,8 +29,9 @@ where
         let mut done = 0;
         for chunk in ids.chunks(batch) {
             if let Err(err) = run(chunk.to_vec()).await {
-                tracing::error!(error = %err, "Streaming bulk operation failed mid-flight");
-                yield Ok(line(json!({ "type": "error", "message": err.to_string() })));
+                // As any other request answers: the whole error, which may name tables or hosts, is only logged.
+                let message = crate::error::ApiError::from(err).message;
+                yield Ok(line(json!({ "type": "error", "message": message })));
                 return;
             }
             done += chunk.len();

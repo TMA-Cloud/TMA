@@ -29,6 +29,8 @@ pub struct ReqCtx {
     pub method: String,
     pub path: String,
     pub host: Option<String>,
+    /// Every host the request names: what trusted proxies forwarded, and the `Host` header.
+    pub named_hosts: Vec<String>,
     pub forwarded_proto: Option<String>,
     pub user_id: Option<String>,
     pub owner_id: Option<String>,
@@ -92,6 +94,19 @@ pub fn peer_is_trusted(peer: Option<IpAddr>, trusted: &[ipnet::IpNet]) -> bool {
     peer.map(canonical).is_some_and(|ip| trusted.iter().any(|n| n.contains(&ip)))
 }
 
+/// A path for the log. A share link opens what it shares for anyone who has it, so whoever
+/// reads the log sees only how its token starts, enough to tell links apart.
+fn loggable(path: &str) -> String {
+    match path.strip_prefix("/s/") {
+        Some(rest) => {
+            let (token, inside) = rest.split_once('/').map_or((rest, None), |(t, i)| (t, Some(i)));
+            let start: String = token.chars().take(4).collect();
+            format!("/s/{start}…{}", inside.map(|i| format!("/{i}")).unwrap_or_default())
+        }
+        None => path.to_string(),
+    }
+}
+
 /// Build the request context, stamp `X-Request-ID`, and log the outcome.
 pub async fn context(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     let started = Instant::now();
@@ -109,6 +124,11 @@ pub async fn context(State(state): State<AppState>, mut req: Request, next: Next
         host: if trusted { header(headers, "x-forwarded-host") } else { None }
             .or_else(|| header(headers, "host"))
             .map(|h| h.split(',').next().unwrap_or("").trim().to_string()),
+        named_hosts: {
+            let forwarded = headers.get_all("x-forwarded-host").iter().filter(|_| trusted);
+            let hosts = forwarded.chain(headers.get("host")).filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(','));
+            hosts.map(|h| h.trim().to_string()).collect()
+        },
         forwarded_proto: if trusted {
             header(headers, "x-forwarded-proto").map(|p| p.split(',').next().unwrap_or("").trim().to_string())
         } else {
@@ -118,7 +138,7 @@ pub async fn context(State(state): State<AppState>, mut req: Request, next: Next
         ..Default::default()
     };
     let request_id = ctx.request_id.clone();
-    let (method, path) = (ctx.method.clone(), ctx.path.clone());
+    let (method, path) = (ctx.method.clone(), loggable(&ctx.path));
     req.extensions_mut().insert(ctx);
     let mut response = next.run(req).await;
     if let Ok(value) = HeaderValue::from_str(&request_id) {
@@ -147,6 +167,13 @@ pub async fn context(State(state): State<AppState>, mut req: Request, next: Next
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn share_tokens_stay_out_of_the_log() {
+        assert_eq!(loggable("/s/AbCdEfGhIjKl"), "/s/AbCd…");
+        assert_eq!(loggable("/s/AbCdEfGhIjKl/file/x1"), "/s/AbCd…/file/x1");
+        assert_eq!(loggable("/api/files/x1"), "/api/files/x1");
+    }
 
     #[test]
     fn forwarded_hops() {
