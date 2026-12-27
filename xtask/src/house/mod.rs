@@ -9,7 +9,10 @@
 //! - Interface colours only from `theme::Tokens`, corner radii from its `RADIUS_*`
 //!   and text sizes on one scale; buttons and fades from `tma_ui::widgets`; no
 //!   curly apostrophes.
+//! - Release notes the wiki can read, and a file for the version being worked on
+//!   (`changelog`).
 
+mod changelog;
 mod deps;
 mod dupes;
 mod functions;
@@ -127,6 +130,7 @@ pub fn findings(root: &Path, ignore_literals: bool) -> Vec<String> {
         let rel = manifest.strip_prefix(root).unwrap_or(&manifest).display().to_string();
         out.push(format!("{rel}:1: dependency {name} is never used; remove it, or list it under [package.metadata.cargo-machete] ignored"));
     }
+    out.extend(changelog::findings(root));
     out
 }
 

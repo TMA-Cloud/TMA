@@ -15,6 +15,7 @@ BODY_HARD_LINES=40
 
 cd "$(git rev-parse --show-toplevel)"
 . .githooks/lib.sh
+. .githooks/changelog.sh
 
 msg_file=$1
 comment_char=$(git config core.commentChar 2>/dev/null || echo '#')
@@ -62,6 +63,17 @@ fi
 body_lines=$(printf '%s\n' "$prose" | sed '/^$/d' | wc -l | tr -d ' ')
 [ "$body_lines" -le "$BODY_HARD_LINES" ] ||
   add "body is $body_lines lines (limit $BODY_HARD_LINES); say why, not how, or split the commit"
+
+if ! is_exempt "$msg"; then
+  problem=$(changelog_problem HEAD --cached)
+  # An amended commit may have its line already. It keeps the author date of the one it replaces,
+  # but so does a commit made in the same second, so this only ever lets more through; CI is exact.
+  if [ -n "$problem" ] && git rev-parse -q --verify 'HEAD^' >/dev/null &&
+    [ "${GIT_AUTHOR_DATE:-}" = "$(git log -1 --format='@%at %ad' --date=format:%z)" ]; then
+    problem=$(changelog_problem 'HEAD^' --cached)
+  fi
+  [ -z "$problem" ] || add "$problem"
+fi
 
 if [ -n "$errors" ]; then
   fail "commit message:$errors"

@@ -187,10 +187,36 @@ jobs:
 
       # These scripts write keys and passwords on users' servers; shellcheck ships with the runner.
       - name: Shellcheck
-        run: shellcheck -x setup.sh update.sh rotate.sh scripts/db-backup-restore.sh scripts/test-update.sh .githooks/pre-commit .githooks/pre-push .githooks/commit-msg
+        run: shellcheck -x setup.sh update.sh rotate.sh scripts/db-backup-restore.sh scripts/test-update.sh scripts/check-changelog.sh scripts/test-changelog.sh .githooks/pre-commit .githooks/pre-push .githooks/commit-msg
 
       - name: Which files update.sh replaces
         run: scripts/test-update.sh
+
+      - name: Which changes need a release note
+        run: scripts/test-changelog.sh
+
+  changelog:
+    name: Release notes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The commits to check, and the tags that say which versions are released.
+          fetch-depth: 0
+          persist-credentials: false
+
+      # A run started by hand has no range, so it checks the commit it runs on: a release trusts
+      # the latest run, however it was started.
+      - name: Each change has its line in changelog/
+        env:
+          BEFORE: ${{ github.event.before || format('{0}^', github.sha) }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            scripts/check-changelog.sh pull-request
+          else
+            scripts/check-changelog.sh pushed "$BEFORE..$GITHUB_SHA"
+          fi
 
   dependencies:
     name: Dependencies

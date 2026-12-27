@@ -1,3 +1,5 @@
 # LF everywhere, whatever core.autocrlf says: rustfmt and the shell hooks
 # expect it. Binary files are left alone.
 * text=auto eol=lf
+# Two branches that each add a release note keep both lines instead of conflicting.
+changelog/[0-9]*.md merge=union

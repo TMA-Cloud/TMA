@@ -81,6 +81,10 @@ code: its layout, conventions and checks.
 16. You SHOULD NOT commit scratch files or your tool's local files
     (`.claude/settings.local.json`, `.cursor/`), or pass `--no-verify`.
 17. Commits and pull requests carry no AI attribution (see Git below).
+18. A change to the app MUST add its line to `changelog/<version in Cargo.toml>.md` in the same
+    commit, as `changelog/README.md` says. Write `Changelog: none` in the message only when
+    nobody who uses or runs TMA Cloud can notice the change. The hook and CI refuse one without
+    either.
 
 ## Rules for every crate
 
@@ -216,6 +220,15 @@ Layers: `routes → services / models → storage / crypto / util / config`.
 - `installers.yml` builds them and runs each `packaging/*/test.*`; the release calls the same
   workflow. `test.ps1` removes the app it tests, so locally give it a build of another name.
 
+## changelog/ (release notes)
+
+- One Markdown file per version and `index.json`, the list of released ones; the format and the
+  steps are in `changelog/README.md`. The wiki reads both from `main` in the reader's browser, so
+  a push there is all it takes, and their names and shape are a contract with it.
+- `Cargo.toml` always names the next version: the first commit after a release is "Bump
+  workspace version", which also lists the released one and starts the next file.
+- Never add an entry to a released version's file; correcting one is fine.
+
 ## Docs (the Wiki)
 
 The wiki is a separate repo (TMA-Cloud/Wiki), checked out next to this one. Its
@@ -244,7 +257,7 @@ The wiki is a separate repo (TMA-Cloud/Wiki), checked out next to this one. Its
 | Web app            | `cd apps/tma-cloud-web && trunk build --release`                                             |
 | Desktop installers | `cargo xtask package`                                                                        |
 | Dependencies       | `cargo deny check` (advisories, licenses, sources; see `deny.toml`)                          |
-| Root scripts       | `shellcheck setup.sh update.sh rotate.sh scripts/db-backup-restore.sh packaging/*/test.sh`   |
+| Root scripts       | `shellcheck -x setup.sh update.sh rotate.sh scripts/*.sh packaging/*/test.sh`                |
 
 ## Demo instance: test every UI change in it
 
@@ -295,7 +308,7 @@ Drive), testing it is part of the task:
 - **Hooks** live in `.githooks/`. Turn them on once per clone with `make hooks`.
   - `pre-commit` checks staged files: rustfmt and Prettier, and blocks `.env`
     files, conflict markers and files over 5 MB.
-  - `commit-msg` enforces the message rules below.
+  - `commit-msg` enforces the message rules below and the line in `changelog/`.
   - `pre-push` only compares the wiki with the code; GitHub runs the full CI
     after the push, so run `cargo xtask ci` yourself before pushing big changes.
   - Bypass with `--no-verify` only when you have a good reason.
@@ -313,4 +326,4 @@ Drive), testing it is part of the task:
     themselves (Claude, Copilot, Codex, Cursor, Gemini and the like) or
     "Generated with" lines, in commits or pull requests. The person who
     commits is the author and answers for the change. `commit-msg` rejects them.
-- Version bumps get their own commit ("Bump workspace version").
+- Version bumps get their own commit ("Bump workspace version"), right after a release.
