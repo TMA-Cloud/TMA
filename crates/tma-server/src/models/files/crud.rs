@@ -27,6 +27,7 @@ pub struct StoredFile {
     pub path: Option<String>,
     pub dek_wrapped: Option<Vec<u8>>,
     pub dek_kek_version: Option<i32>,
+    pub content_version: i64,
 }
 
 impl StoredFile {
@@ -35,7 +36,7 @@ impl StoredFile {
     }
 }
 
-const STORED_COLUMNS: &str = "id, name, type, size, mime_type, path, dek_wrapped, dek_kek_version";
+const STORED_COLUMNS: &str = "id, name, type, size, mime_type, path, dek_wrapped, dek_kek_version, content_version";
 
 pub async fn get(pool: &PgPool, id: &str, owner: &str) -> anyhow::Result<Option<StoredFile>> {
     let sql = format!("SELECT {STORED_COLUMNS} FROM files WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL");
@@ -220,9 +221,21 @@ pub async fn insert_uploads(
         return Ok(Vec::new());
     }
     let mut tx = pool.begin().await?;
-    check_quota(&mut tx, owner, entries.iter().map(|e| e.upload.size).sum()).await?;
+    let made = insert_uploads_in(&mut tx, entries, owner, uploader).await?;
+    tx.commit().await?;
+    Ok(made)
+}
+
+/// `insert_uploads` as part of what `tx` does.
+pub async fn insert_uploads_in(
+    tx: &mut Transaction<'_, Postgres>,
+    entries: &[PlannedUpload],
+    owner: &str,
+    uploader: Option<&str>,
+) -> anyhow::Result<Vec<FileItem>> {
+    check_quota(tx, owner, entries.iter().map(|e| e.upload.size).sum()).await?;
     let parents: Vec<Option<String>> = entries.iter().map(|e| e.parent_id.clone()).collect();
-    assert_live_folders(&mut *tx, &parents, owner).await?;
+    assert_live_folders(&mut **tx, &parents, owner).await?;
 
     let idx: Vec<i32> = (0..entries.len() as i32).collect();
     let parent_ids: Vec<Option<String>> = parents.clone();
@@ -239,7 +252,7 @@ pub async fn insert_uploads(
     .bind(&desired)
     .bind(&patterns)
     .bind(owner)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut **tx)
     .await?;
     let mut taken_by_entry: HashMap<i32, HashSet<String>> = HashMap::new();
     for (i, name) in occupied {
@@ -281,12 +294,11 @@ pub async fn insert_uploads(
         qb.push(
             " RETURNING id, name, type, size, modified, accessed_at, shared_at, mime_type, starred, shared, content_version, parent_id",
         );
-        for row in qb.build_query_as::<ListRow>().fetch_all(&mut *tx).await? {
+        for row in qb.build_query_as::<ListRow>().fetch_all(&mut **tx).await? {
             let item: FileItem = row.into();
             by_id.insert(item.id.clone(), item);
         }
     }
-    tx.commit().await?;
     Ok(entries
         .iter()
         .filter_map(|e| {

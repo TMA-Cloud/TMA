@@ -10,7 +10,7 @@ use super::cors;
 use crate::auth::jwt;
 use crate::middleware::ReqCtx;
 use crate::services::audit::Event;
-use crate::services::onlyoffice::{self as oo, SaveOutcome};
+use crate::services::onlyoffice::{self as oo, SaveOutcome, Session};
 use crate::state::AppState;
 use crate::util::is_valid_id;
 
@@ -65,18 +65,21 @@ pub async fn callback(
         tracing::error!(key, "[ONLYOFFICE] Document saving error");
     }
     let error = match payload.get("url").and_then(Value::as_str) {
-        Some(url) if matches!(status, 2 | 6) => save(&state, ctx, &key, url, &oo_url).await,
+        Some(url) if matches!(status, 2 | 6) => save(&state, ctx, &key, url, &oo_url, status == 2).await,
         _ => 0,
     };
-    // Freed only once saved, or the next person could open the version from before.
-    if matches!(status, 2 | 4) {
-        oo::editing::end(&state, &key).await;
+    // Freed only once saved, or the next person could edit the version from before. A failed
+    // save is held for as long as the document server may try again; then the lock runs out.
+    match (status, error) {
+        (2 | 4, 0) => oo::editing::end(&state, &key).await,
+        (2, _) => oo::editing::renew(&state, &key).await,
+        _ => {}
     }
     reply(StatusCode::OK, error)
 }
 
 /// Save the document at `url` over the file `key` names; the `error` to answer.
-async fn save(state: &AppState, ctx: ReqCtx, key: &str, url: &str, oo_url: &str) -> i32 {
+async fn save(state: &AppState, ctx: ReqCtx, key: &str, url: &str, oo_url: &str, closing: bool) -> i32 {
     let Some((owner, file_id)) = oo::parse_document_key(key).filter(|(o, f)| is_valid_id(o) && is_valid_id(f)) else {
         tracing::error!(key, "[ONLYOFFICE] Could not parse document key");
         return 0;
@@ -91,7 +94,8 @@ async fn save(state: &AppState, ctx: ReqCtx, key: &str, url: &str, oo_url: &str)
         failed("blocked_url");
         return 1;
     }
-    match oo::save_document(state, &owner, &file_id, url, oo_url).await {
+    let session = Session { key, owner: &owner, file_id: &file_id, closing };
+    match oo::save_document(state, &session, url, oo_url).await {
         Ok(SaveOutcome::Saved { name, new_size, old_size }) => {
             state.audit.log(
                 &ctx,
@@ -101,6 +105,16 @@ async fn save(state: &AppState, ctx: ReqCtx, key: &str, url: &str, oo_url: &str)
             );
             tracing::info!(file_id, new_size, old_size, "Document saved via ONLYOFFICE");
             0
+        }
+        Ok(SaveOutcome::Copied { name, size }) => {
+            let meta = json!({ "fileName": name, "fileSize": size, "savedVia": "onlyoffice", "conflictedCopy": true });
+            state.audit.log(&ctx, Event::new("document.save").resource("file", Some(&file_id)).meta(meta));
+            0
+        }
+        Ok(SaveOutcome::Outdated) => {
+            tracing::warn!(file_id, "[ONLYOFFICE] The file changed since this session opened it");
+            failed("outdated");
+            1
         }
         Ok(SaveOutcome::NotFound) => {
             tracing::error!(file_id, "[ONLYOFFICE] File not found or key account does not own it");

@@ -3,11 +3,11 @@
 
 use reqwest::Method;
 use serde_json::{Value, json};
-use tma_client::{Client, Progress};
+use tma_client::{Client, Progress, View};
 use tma_server::auth::jwt;
 use tma_server::services::onlyoffice::{ForceSave, force_save};
 
-use crate::harness::{Server, eventually, plain_http, put, read, self_signed_stub, stub, text_file};
+use crate::harness::{Server, eventually, names, plain_http, put, read, self_signed_stub, stub, text_file};
 
 const SECRET: &str = "document-server-secret";
 
@@ -85,6 +85,7 @@ async fn editing_a_document_and_saving_it() {
     let missing = format!("{documents}/missing");
     assert_eq!(callback(&server, SECRET, saved(2, missing)).await, (200, json!({ "error": 1 })));
     assert_eq!(read(&admin, &file).await, "the edited text");
+    assert!(!admin.lock(&file).await.unwrap().acquired, "nobody edits the older version meanwhile");
     let failures = "SELECT COUNT(*) FROM audit_log WHERE action = 'document.save' AND status = 'failure'";
     eventually("failed saves are audited", || async { server.count(failures).await == 2 }).await;
     assert_eq!(callback(&server, SECRET, saved(2, edited)).await, (200, json!({ "error": 0 })));
@@ -96,6 +97,152 @@ async fn editing_a_document_and_saving_it() {
     admin.set_storage_limit(&me, Some(1000)).await.unwrap();
     assert_eq!(callback(&server, SECRET, saved(6, format!("{documents}/huge"))).await, (200, json!({ "error": 1 })));
     assert_eq!(read(&admin, &file).await, "the edited text");
+}
+
+/// A session that lost its hold (the server was away, say) may still bring its edits: they are
+/// kept, but never over what someone else saved or is editing since.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_save_never_replaces_a_newer_one() {
+    let Some((server, admin)) = Server::with_storage("late_save").await else { return };
+    let documents = connect(&server, &admin).await;
+    let edited = format!("{documents}/edited");
+    let folder = admin.create_folder("Letters", None).await.unwrap().id;
+    let file = put(&admin, "letter.csv", "the first text", Some(&folder)).await.id;
+    let save = async |key: &str, status: i64| {
+        callback(&server, SECRET, json!({ "status": status, "key": key, "url": edited })).await.1["error"].clone()
+    };
+    let copies = async || {
+        let items = names(&admin, View::Folder(Some(folder.clone()))).await;
+        items.iter().filter(|n| n.starts_with("letter (conflicted copy ") && n.ends_with(").csv")).count()
+    };
+    let lose_hold = "UPDATE file_locks SET expires_at = NOW()";
+
+    let first = key_of(&admin.document_editor(&file, "light").await.unwrap());
+    assert_eq!(save(&first, 6).await, 0);
+    server.sql(lose_hold).await;
+    assert_eq!(save(&first, 6).await, 0, "nobody else has changed it since its own save");
+
+    let theirs = text_file("letter.csv", "theirs", None);
+    admin.replace(&file, &theirs, Progress::new(0)).await.unwrap();
+    assert_eq!(save(&first, 6).await, 1, "still open, so its edits are not lost");
+    assert_eq!((read(&admin, &file).await.as_str(), copies().await), ("theirs", 0));
+
+    // Someone else has it open now, with nothing saved yet.
+    let second = key_of(&admin.document_editor(&file, "light").await.unwrap());
+    assert_eq!(save(&first, 2).await, 0);
+    assert_eq!((read(&admin, &file).await.as_str(), copies().await), ("theirs", 1));
+    assert!(!admin.lock(&file).await.unwrap().acquired, "the other session goes on");
+    assert_eq!(save(&second, 2).await, 0);
+    assert_eq!((read(&admin, &file).await.as_str(), copies().await), ("the edited text", 1));
+
+    // Opened before the update that has the key name the version: only its hold vouches for it.
+    let now = key_of(&admin.document_editor(&file, "light").await.unwrap());
+    let old = now.rsplit_once('.').unwrap().0;
+    server.sql(&format!("UPDATE file_locks SET device_id = replace(device_id, '{now}', '{old}')")).await;
+    assert_eq!(save(old, 6).await, 0, "still held");
+    server.sql(lose_hold).await;
+    assert_eq!(save(old, 6).await, 0, "the last save was its own");
+    admin.replace(&file, &theirs, Progress::new(0)).await.unwrap();
+    assert_eq!(save(old, 6).await, 1);
+    assert_eq!(save(old, 2).await, 0);
+    assert_eq!((read(&admin, &file).await.as_str(), copies().await), ("theirs", 2));
+}
+
+/// The document server fetches what is there now, so the session has to start from that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_document_replaced_while_it_opens_is_saved_over() {
+    let Some((server, admin)) = Server::with_storage("opened_late").await else { return };
+    let documents = connect(&server, &admin).await;
+    let file = put(&admin, "letter.csv", "the first text", None).await.id;
+    let mut held = server.state.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE file_locks IN SHARE ROW EXCLUSIVE MODE").execute(&mut *held).await.unwrap();
+    let replaced = async {
+        server.blocked(1).await;
+        server.sql("UPDATE files SET content_version = content_version + 1").await;
+        held.commit().await.unwrap();
+    };
+    let (session, ()) = tokio::join!(admin.document_editor(&file, "light"), replaced);
+    let save = json!({ "status": 2, "key": key_of(&session.unwrap()), "url": format!("{documents}/edited") });
+    assert_eq!(callback(&server, SECRET, save).await.1, json!({ "error": 0 }));
+    assert_eq!(read(&admin, &file).await, "the edited text");
+    assert!(admin.lock(&file).await.unwrap().acquired, "closing frees it");
+}
+
+/// Rather no editor than one that starts from what is no longer there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_document_that_cannot_be_held_anew_is_not_opened() {
+    let Some((server, admin)) = Server::with_storage("not_opened").await else { return };
+    connect(&server, &admin).await;
+    let file = put(&admin, "letter.csv", "the first text", None).await.id;
+    server
+        .sql(
+            "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no'; END $$;
+             CREATE TRIGGER refuse BEFORE UPDATE ON file_locks FOR EACH ROW EXECUTE FUNCTION refuse()",
+        )
+        .await;
+    let mut held = server.state.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE file_locks IN SHARE ROW EXCLUSIVE MODE").execute(&mut *held).await.unwrap();
+    let replaced = async {
+        server.blocked(1).await;
+        server.sql("UPDATE files SET content_version = content_version + 1").await;
+        held.commit().await.unwrap();
+    };
+    let (session, ()) = tokio::join!(admin.document_editor(&file, "light"), replaced);
+    assert_eq!(session.unwrap_err().status, 500);
+    assert!(admin.lock(&file).await.unwrap().acquired, "nor is it held");
+}
+
+/// The folder may be deleted while the copy is made: the copy goes with it, but is not lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_save_is_kept_while_its_folder_is_deleted() {
+    let Some((server, admin)) = Server::with_storage("deleted_folder").await else { return };
+    let documents = connect(&server, &admin).await;
+    let folder = admin.create_folder("Letters", None).await.unwrap().id;
+    let file = put(&admin, "letter.csv", "the first text", Some(&folder)).await.id;
+    let key = key_of(&admin.document_editor(&file, "light").await.unwrap());
+    server.sql("UPDATE files SET content_version = content_version + 1").await;
+    let mut held = server.state.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM users FOR NO KEY UPDATE").execute(&mut *held).await.unwrap();
+    let deleted = async {
+        server.blocked(1).await;
+        let ids = [folder.clone()];
+        let ((), gone) = tokio::join!(
+            async {
+                server.blocked(2).await;
+                held.commit().await.unwrap();
+            },
+            admin.trash(&ids),
+        );
+        gone.unwrap();
+    };
+    let save = json!({ "status": 2, "key": key, "url": format!("{documents}/edited") });
+    let (answer, ()) = tokio::join!(callback(&server, SECRET, save), deleted);
+    assert_eq!(answer.1, json!({ "error": 0 }));
+    let copies = "SELECT COUNT(*) FROM files WHERE name LIKE 'letter (conflicted copy %'";
+    assert_eq!(server.count(copies).await, 1);
+}
+
+/// A conflicted copy goes beside its document, also when that was moved during the save.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_save_follows_a_moved_document() {
+    let Some((server, admin)) = Server::with_storage("moved_document").await else { return };
+    let documents = connect(&server, &admin).await;
+    let folder = admin.create_folder("Letters", None).await.unwrap().id;
+    let file = put(&admin, "letter.csv", "the first text", None).await.id;
+    let key = key_of(&admin.document_editor(&file, "light").await.unwrap());
+    server.sql("UPDATE files SET content_version = content_version + 1").await;
+    let mut held = server.state.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM users FOR NO KEY UPDATE").execute(&mut *held).await.unwrap();
+    let moved = async {
+        server.blocked(1).await;
+        let to = sqlx::query("UPDATE files SET parent_id = $1 WHERE id = $2").bind(&folder).bind(&file);
+        to.execute(&mut *held).await.unwrap();
+        held.commit().await.unwrap();
+    };
+    let save = json!({ "status": 2, "key": key, "url": format!("{documents}/edited") });
+    let (answer, ()) = tokio::join!(callback(&server, SECRET, save), moved);
+    assert_eq!(answer.1, json!({ "error": 0 }));
+    assert_eq!(names(&admin, View::Folder(Some(folder.clone()))).await.len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]

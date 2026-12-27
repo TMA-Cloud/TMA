@@ -4,7 +4,7 @@
 pub mod editing;
 mod save;
 
-pub use save::{SaveOutcome, is_allowed_download_url, save_document};
+pub use save::{SaveOutcome, Session, is_allowed_download_url, save_document};
 
 use std::time::Duration;
 
@@ -134,7 +134,8 @@ pub fn build_session(
         Some("light") => customization["uiTheme"] = json!("theme-light"),
         _ => {}
     }
-    let key = format!("{}-{}-{}", req.owner_id, file.id, jiff::Timestamp::now().as_millisecond());
+    let opened = jiff::Timestamp::now().as_millisecond();
+    let key = format!("{}-{}-{opened}.{}", req.owner_id, file.id, file.content_version);
     let config = json!({
         "document": { "fileType": file_type, "key": key, "title": file.name, "url": download_url },
         "editorConfig": {
@@ -157,7 +158,7 @@ pub fn is_mobile(user_agent: Option<&str>) -> bool {
         .any(|m| ua.contains(m))
 }
 
-/// `(owner_id, file_id)` from a document key `owner-file-timestamp`.
+/// `(owner_id, file_id)` from a document key `owner-file-timestamp.version`.
 pub fn parse_document_key(key: &str) -> Option<(String, String)> {
     let parts: Vec<&str> = key.split('-').collect();
     if parts.len() < 3 {
@@ -166,6 +167,11 @@ pub fn parse_document_key(key: &str) -> Option<(String, String)> {
     let owner = parts[0];
     let file = parts[1..parts.len() - 1].join("-");
     (!owner.is_empty() && !file.is_empty()).then(|| (owner.to_string(), file))
+}
+
+/// The content version the session `key` opened; a key made before an update may name none.
+fn opened_version(key: &str) -> Option<i64> {
+    key.rsplit_once('.')?.1.parse().ok()
 }
 
 /// Force-save an open document every five minutes so an editor crash loses little.
@@ -241,6 +247,9 @@ mod tests {
     fn keys_and_mime() {
         assert_eq!(parse_document_key("owner123-file456-1700000000000"), Some(("owner123".into(), "file456".into())));
         assert!(parse_document_key("bad").is_none());
+        let key = "owner123-file456-1700000000000.12";
+        assert_eq!(parse_document_key(key), Some(("owner123".into(), "file456".into())));
+        assert_eq!((opened_version(key), opened_version("owner123-file456-1700000000000")), (Some(12), None));
         assert!(
             mime_matches("a.docx", Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"))
                 .is_ok()

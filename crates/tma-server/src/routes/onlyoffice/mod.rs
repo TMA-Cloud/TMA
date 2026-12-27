@@ -124,6 +124,29 @@ async fn open(
         session = oo::build_session(state, &url, &secret, &request).map_err(internal)?;
         key = session.config["document"]["key"].as_str().unwrap_or_default().to_string();
     }
+    // It may have been replaced between being read and held, and that is what the editor gets.
+    if editing {
+        let renewed = async {
+            let now = crud::get(&state.pool, id, &opener.owner_id).await?;
+            let now = now.ok_or_else(|| anyhow::anyhow!("the file is gone"))?;
+            if now.content_version == file.content_version {
+                return Ok(None);
+            }
+            let request = SessionRequest { file: &now, ..request };
+            let renewed = oo::build_session(state, &url, &secret, &request)?;
+            let to = renewed.config["document"]["key"].as_str().unwrap_or_default().to_string();
+            oo::editing::rekey(state, &key, &to, &file.id).await?;
+            anyhow::Ok(Some((renewed, to)))
+        };
+        match renewed.await {
+            Ok(None) => {}
+            Ok(Some(renewed)) => (session, key) = renewed,
+            Err(err) => {
+                oo::editing::end(state, &key).await;
+                return Err(internal(err));
+            }
+        }
+    }
     // A session that only views has nothing to save every five minutes.
     if editing {
         oo::register_open_document(state, &key, &file.id, &opener.owner_id).await;

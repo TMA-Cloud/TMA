@@ -13,7 +13,7 @@ use crate::state::AppState;
 const LEASE: Duration = Duration::from_secs(600);
 
 /// The lock's device for a session: no desktop install id can take this form.
-fn device(key: &str) -> String {
+pub(super) fn device(key: &str) -> String {
     format!("{}{key}", tma_core::api::BROWSER_DEVICE_PREFIX)
 }
 
@@ -41,6 +41,13 @@ pub async fn renew(state: &AppState, key: &str) {
     if let Err(err) = locks::renew_device(&state.pool, &file_id, &device(key), LEASE).await {
         tracing::warn!(error = %err, file_id, "[ONLYOFFICE] Could not renew the edit lock");
     }
+}
+
+/// The session gets another key before anyone has seen its first; an error when it holds nothing.
+pub async fn rekey(state: &AppState, key: &str, to: &str, file_id: &str) -> anyhow::Result<()> {
+    let held = locks::rename_device(&state.pool, file_id, &device(key), &device(to)).await?;
+    anyhow::ensure!(held, "the edit lock was lost while the document opened");
+    Ok(())
 }
 
 /// The session closed: the file is free again.

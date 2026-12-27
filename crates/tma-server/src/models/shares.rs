@@ -381,7 +381,7 @@ pub async fn member(
     id: &str,
 ) -> anyhow::Result<Option<crate::models::files::crud::StoredFile>> {
     Ok(sqlx::query_as(
-        "SELECT f.id, f.name, f.type, f.size, f.mime_type, f.path, f.dek_wrapped, f.dek_kek_version
+        "SELECT f.id, f.name, f.type, f.size, f.mime_type, f.path, f.dek_wrapped, f.dek_kek_version, f.content_version
            FROM files f JOIN share_link_files slf ON slf.file_id = f.id AND slf.share_id = $1 WHERE f.id = $2 AND f.deleted_at IS NULL",
     )
     .bind(token)

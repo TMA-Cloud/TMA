@@ -136,6 +136,19 @@ pub async fn renew_device(pool: &PgPool, file_id: &str, device: &str, lease: Dur
     Ok(())
 }
 
+/// Pass the lock `device` holds on a file on to `to`; true when there was a live one.
+pub async fn rename_device(pool: &PgPool, file_id: &str, device: &str, to: &str) -> anyhow::Result<bool> {
+    let done = sqlx::query(
+        "UPDATE file_locks SET device_id = $3 WHERE file_id = $1 AND device_id = $2 AND expires_at > NOW()",
+    )
+    .bind(file_id)
+    .bind(device)
+    .bind(to)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() > 0)
+}
+
 /// Drop the lock `device` holds on a file; true when there was a live one.
 pub async fn release_device(pool: &PgPool, file_id: &str, device: &str) -> anyhow::Result<bool> {
     let done = sqlx::query("DELETE FROM file_locks WHERE file_id = $1 AND device_id = $2 AND expires_at > NOW()")

@@ -7,9 +7,12 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use serde_json::json;
+use tma_core::api::FileItem;
 
 use crate::crypto::{Encryptor, plaintext_size_to_ciphertext_size};
-use crate::services::cleanup::enqueue_object_cleanup;
+use crate::models::files::crud::{self, PlannedUpload, StreamedUpload};
+use crate::models::files::locks;
+use crate::services::cleanup::{enqueue_object_cleanup, link_new_items};
 use crate::services::events::types;
 use crate::state::AppState;
 use crate::util::generate_id;
@@ -20,6 +23,13 @@ pub enum SaveOutcome {
         new_size: i64,
         old_size: i64,
     },
+    /// Kept beside the file, which someone else changed or is editing now.
+    Copied {
+        name: String,
+        size: i64,
+    },
+    /// As `Copied`, but the session is still open and keeps its edits itself.
+    Outdated,
     /// The key's account does not own the file, or it is gone.
     NotFound,
     QuotaExceeded,
@@ -105,22 +115,59 @@ struct QuotaRow {
     storage_used: i64,
     storage_reserved: i64,
     storage_limit: Option<i64>,
+    mime_type: Option<String>,
+    content_version: i64,
+    editor_save: Option<String>,
 }
 
-const QUOTA_SQL: &str =
-    "SELECT f.name, f.path, f.size, f.parent_id, u.storage_used, u.storage_reserved, u.storage_limit
+/// The session whose edits are saved.
+pub struct Session<'a> {
+    pub key: &'a str,
+    pub owner: &'a str,
+    pub file_id: &'a str,
+    /// It ends with this save, so what cannot go over the file has to go elsewhere.
+    pub closing: bool,
+}
+
+impl Session<'_> {
+    fn save_mark(&self, version: i64) -> String {
+        format!("{}@{version}", self.key)
+    }
+
+    /// Whether the contents are the ones this session opened, or saved itself since. If its key
+    /// doesn't say what it opened, nobody else can have saved while it is `holding` the file.
+    fn knows(&self, row: &QuotaRow, holding: bool) -> bool {
+        super::opened_version(self.key).map_or(holding, |opened| opened == row.content_version)
+            || row.editor_save.as_ref() == Some(&self.save_mark(row.content_version))
+    }
+}
+
+/// What came of pointing the file at its new contents.
+enum Swapped {
+    /// Done; the object it held before, if any.
+    Done(Option<String>),
+    OverQuota,
+    /// The file has changed, and the session goes on.
+    Outdated,
+    /// The file has changed; the edits are this file beside it now, in this folder.
+    Beside(Box<FileItem>, Option<String>),
+}
+
+const QUOTA_SQL: &str = "SELECT f.name, f.path, f.size, f.parent_id, f.mime_type, f.content_version, f.editor_save,
+          u.storage_used, u.storage_reserved, u.storage_limit
    FROM files f JOIN users u ON u.id = f.user_id
   WHERE f.id = $1 AND f.user_id = $2 AND f.deleted_at IS NULL";
 
-/// Lock the account and file, recheck quota with the new size, and point the row at `key`.
+/// Lock the account and file, recheck quota with the new size, and point the row at `key`,
+/// unless that would undo or cut into what someone else does.
 async fn swap(
     state: &AppState,
-    owner: &str,
-    file_id: &str,
+    session: &Session<'_>,
     key: &str,
     size: i64,
     dek: &crate::crypto::WrappedDek,
-) -> anyhow::Result<Result<Option<String>, ()>> {
+) -> anyhow::Result<Swapped> {
+    let (owner, file_id) = (session.owner, session.file_id);
     let mut tx = state.pool.begin().await?;
     crate::models::files::crud::lock_account(&mut tx, owner).await?;
     let row = sqlx::query_as::<_, QuotaRow>(sqlx::AssertSqlSafe(format!("{QUOTA_SQL} FOR NO KEY UPDATE OF f, u")))
@@ -128,41 +175,79 @@ async fn swap(
         .bind(owner)
         .fetch_optional(&mut *tx)
         .await?;
-    let Some(QuotaRow {
-        path: old_path,
-        size: old_size,
-        storage_used: used,
-        storage_reserved: reserved,
-        storage_limit: limit,
-        ..
-    }) = row
-    else {
-        anyhow::bail!("File no longer exists")
-    };
-    if limit.is_some_and(|limit| used + reserved - old_size.unwrap_or(0) + size > limit) {
-        return Ok(Err(()));
+    let Some(row) = row else { anyhow::bail!("File no longer exists") };
+    let holder = locks::holder(&mut *tx, file_id).await?;
+    let device = super::editing::device(session.key);
+    let holding = holder.map(|lock| lock.device_id == Some(device));
+    if holding == Some(false) || !session.knows(&row, holding == Some(true)) {
+        if !session.closing {
+            return Ok(Swapped::Outdated);
+        }
+        // While the account is locked, so that the folder stays as it is.
+        let parent_id = row.parent_id.clone();
+        let made = crud::insert_uploads_in(&mut tx, &[copy_of(row, key, size, dek)], owner, None).await?;
+        let copy = made.into_iter().next().ok_or_else(|| anyhow::anyhow!("copy row missing"))?;
+        tx.commit().await?;
+        return Ok(Swapped::Beside(Box::new(copy), parent_id));
     }
-    sqlx::query("UPDATE files SET path = $1, size = $2, modified = NOW(), dek_wrapped = $3, dek_kek_version = $4, content_version = content_version + 1 WHERE id = $5 AND user_id = $6")
+    let used = row.storage_used + row.storage_reserved - row.size.unwrap_or(0);
+    if row.storage_limit.is_some_and(|limit| used + size > limit) {
+        return Ok(Swapped::OverQuota);
+    }
+    sqlx::query("UPDATE files SET path = $1, size = $2, modified = NOW(), dek_wrapped = $3, dek_kek_version = $4, content_version = content_version + 1, editor_save = $7 WHERE id = $5 AND user_id = $6")
         .bind(key)
         .bind(size)
         .bind(&dek.wrapped)
         .bind(dek.kek_version)
         .bind(file_id)
         .bind(owner)
+        .bind(session.save_mark(row.content_version + 1))
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(Ok(old_path.filter(|p| p != key)))
+    Ok(Swapped::Done(row.path.filter(|p| p != key)))
+}
+
+/// The edits stored at `key` as a file of their own beside `row`, as Cloud Drive does.
+fn copy_of(row: QuotaRow, key: &str, size: i64, dek: &crate::crypto::WrappedDek) -> PlannedUpload {
+    let when = jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H%M").to_string();
+    let upload = StreamedUpload {
+        id: generate_id(),
+        storage_name: key.to_string(),
+        name: tma_core::names::conflict_name(&row.name, &when),
+        size,
+        mime_type: row.mime_type.unwrap_or_default(),
+        dek_wrapped: dek.wrapped.clone(),
+        dek_kek_version: dek.kek_version,
+        index: 0,
+    };
+    PlannedUpload { upload, parent_id: row.parent_id, modified: None, client_id: None }
+}
+
+/// Tell everyone about the copy `item` that holds the edits of `name`.
+async fn announce_copy(
+    state: &AppState,
+    owner: &str,
+    name: &str,
+    item: FileItem,
+    parent: Option<String>,
+) -> SaveOutcome {
+    tracing::warn!(file = name, copy = item.name, "[ONLYOFFICE] The file changed since; kept the edits as a copy");
+    let event = json!({ "id": item.id, "name": item.name, "type": item.item_type, "size": item.size,
+        "mimeType": item.mime_type, "parentId": parent, "userId": owner });
+    state.events.publish(owner, types::FILE_UPLOADED, event).await;
+    link_new_items(state, owner, parent.as_deref(), vec![item.id]).await;
+    SaveOutcome::Copied { name: item.name, size: item.size.unwrap_or(0) }
 }
 
 /// Download the edited document from `url` and make it the file's content.
 pub async fn save_document(
     state: &AppState,
-    owner: &str,
-    file_id: &str,
+    session: &Session<'_>,
     url: &str,
     onlyoffice_url: &str,
 ) -> anyhow::Result<SaveOutcome> {
+    let (owner, file_id) = (session.owner, session.file_id);
     let row = sqlx::query_as::<_, QuotaRow>(QUOTA_SQL).bind(file_id).bind(owner).fetch_optional(&state.pool).await?;
     let Some(QuotaRow {
         name,
@@ -172,6 +257,7 @@ pub async fn save_document(
         storage_used: used,
         storage_reserved: reserved,
         storage_limit: limit,
+        ..
     }) = row
     else {
         return Ok(SaveOutcome::NotFound);
@@ -230,15 +316,18 @@ pub async fn save_document(
     }
 
     let size = total as i64;
-    let replaced = match swap(state, owner, file_id, &key, size, &dek).await {
-        Ok(Ok(replaced)) => replaced,
-        Ok(Err(())) => {
+    let refused = match swap(state, session, &key, size, &dek).await {
+        Ok(Swapped::Done(replaced)) => Ok(replaced),
+        Ok(Swapped::OverQuota) => Err(Ok(SaveOutcome::QuotaExceeded)),
+        Ok(Swapped::Beside(copy, folder)) => return Ok(announce_copy(state, owner, &name, *copy, folder).await),
+        Ok(Swapped::Outdated) => Err(Ok(SaveOutcome::Outdated)),
+        Err(err) => Err(Err(err)),
+    };
+    let replaced = match refused {
+        Ok(replaced) => replaced,
+        Err(outcome) => {
             enqueue_object_cleanup(state, vec![key], "onlyoffice-failed-metadata-swap").await;
-            return Ok(SaveOutcome::QuotaExceeded);
-        }
-        Err(err) => {
-            enqueue_object_cleanup(state, vec![key], "onlyoffice-failed-metadata-swap").await;
-            return Err(err);
+            return outcome;
         }
     };
     if let Some(old) = replaced {
