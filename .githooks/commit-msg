@@ -64,15 +64,16 @@ body_lines=$(printf '%s\n' "$prose" | sed '/^$/d' | wc -l | tr -d ' ')
 [ "$body_lines" -le "$BODY_HARD_LINES" ] ||
   add "body is $body_lines lines (limit $BODY_HARD_LINES); say why, not how, or split the commit"
 
-# An amended commit is judged as a whole: git gives it the author date of the one it replaces.
-parent=HEAD
-if [ -n "${GIT_AUTHOR_DATE:-}" ] && git rev-parse -q --verify 'HEAD^' >/dev/null &&
-  [ "$GIT_AUTHOR_DATE" = "$(git log -1 --format='@%at %ad' --date=format:%z)" ]; then
-  parent='HEAD^'
+if ! is_exempt "$msg"; then
+  problem=$(changelog_problem HEAD --cached)
+  # An amended commit may have its line already. It keeps the author date of the one it replaces,
+  # but so does a commit made in the same second, so this only ever lets more through; CI is exact.
+  if [ -n "$problem" ] && git rev-parse -q --verify 'HEAD^' >/dev/null &&
+    [ "${GIT_AUTHOR_DATE:-}" = "$(git log -1 --format='@%at %ad' --date=format:%z)" ]; then
+    problem=$(changelog_problem 'HEAD^' --cached)
+  fi
+  [ -z "$problem" ] || add "$problem"
 fi
-problem=$(changelog_problem "$(git show :Cargo.toml | cargo_version)" "$parent" "$msg" \
-  "$(git diff --cached --name-only "$parent")")
-[ -z "$problem" ] || add "$problem"
 
 if [ -n "$errors" ]; then
   fail "commit message:$errors"

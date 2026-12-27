@@ -1,7 +1,7 @@
 #!/bin/sh
 # Does each change to the app have its line in the release notes? CI runs this:
-#   check-changelog.sh commits BASE..HEAD   every commit pushed to main
-#   check-changelog.sh merge                a pull request as a whole, on GitHub's merge commit
+#   check-changelog.sh pushed BASE..HEAD   what was pushed to main
+#   check-changelog.sh pull-request        a pull request, on GitHub's merge commit
 # Needs the history and the tags.
 set -eu
 cd "$(git rev-parse --show-toplevel)"
@@ -9,28 +9,47 @@ cd "$(git rev-parse --show-toplevel)"
 . .githooks/changelog.sh
 
 status=0
-# check NAME PARENT TREE MESSAGE
+# check NAME PARENT COMMIT
 check() {
-  problem=$(changelog_problem "$(git show "$3:Cargo.toml" | cargo_version)" "$2" "$4" "$(git diff --name-only "$2" "$3")")
+  problem=$(changelog_problem "$2" "$3")
   [ -z "$problem" ] || { fail "$1: $problem"; status=1; }
 }
 # Dependabot can't write a line; whoever merges its update does.
-by_people() { git log --format='%an' "$1" | grep -qvxF 'dependabot[bot]'; }
+needs_none() {
+  [ "$(git log -1 --format=%an "$1")" = 'dependabot[bot]' ] || is_exempt "$(git log -1 --format=%B "$1")"
+}
+# Every commit in the range $1 by itself, apart from merges.
+check_commits() {
+  commits=$(git rev-list --reverse --no-merges "$1")
+  for commit in $commits; do
+    needs_none "$commit" || check "$(git log -1 --format='%h %s' "$commit")" "$commit^" "$commit"
+  done
+}
+# The merge $1 as the one change it makes to its first parent: a branch from before a release has
+# its line in the wrong file. Only when each of its app changes needs none does the merge need none.
+check_merge() {
+  commits=$(git rev-list --no-merges "$1^1..$1^2")
+  excused=''
+  for commit in $commits; do
+    [ -n "$(git diff --name-only --no-renames "$commit^" "$commit" | app_files)" ] || continue
+    needs_none "$commit" || { excused=''; break; }
+    excused=yes
+  done
+  [ -n "$excused" ] || check "$(git log -1 --format='%h %s' "$1")" "$1^1" "$1"
+}
 
 case ${1:-} in
-  commits)
-    for commit in $(git rev-list --reverse --no-merges "$2"); do
-      by_people "$commit^!" || continue
-      check "$(git log -1 --format='%h %s' "$commit")" "$commit^" "$commit" "$(git log -1 --format=%B "$commit")"
-    done
+  pushed)
+    check_commits "$2"
+    merges=$(git rev-list --reverse --first-parent --merges "$2")
+    for merge in $merges; do check_merge "$merge"; done
     ;;
-  merge)
-    if by_people 'HEAD^1..HEAD^2'; then
-      check 'this pull request' 'HEAD^1' HEAD "$(git log --format=%B 'HEAD^1..HEAD^2')"
-    fi
+  pull-request)
+    check_commits 'HEAD^1..HEAD^2'
+    check_merge HEAD
     ;;
   *)
-    echo 'usage: check-changelog.sh commits BASE..HEAD | merge' >&2
+    echo 'usage: check-changelog.sh pushed BASE..HEAD | pull-request' >&2
     exit 2
     ;;
 esac

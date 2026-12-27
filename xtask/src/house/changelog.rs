@@ -21,13 +21,12 @@ fn file_problems(version: &str, text: &str) -> Vec<String> {
     let mut needs_group = parse_version(version).is_none_or(|v| v >= (4, 0, 0));
     let mut group: Option<usize> = None;
     let mut entries = 1;
-    for (line, number) in text.lines().zip(1..) {
+    if text.lines().next() != Some(&format!("# {version}")) {
+        out.push(format!("1: the first line must be \"# {version}\""));
+    }
+    for (line, number) in text.lines().zip(1..).skip(1) {
         let mut problem = |what: String| out.push(format!("{number}: {what}"));
-        if number == 1 {
-            if line != format!("# {version}") {
-                problem(format!("the first line must be \"# {version}\""));
-            }
-        } else if let Some(name) = line.strip_prefix("## ") {
+        if let Some(name) = line.strip_prefix("## ") {
             let place = GROUPS.iter().position(|g| *g == name);
             if place.is_none() || place <= group {
                 problem(format!("\"{name}\" is unknown, repeated or out of order; use {}", GROUPS.join(", ")));
@@ -61,7 +60,7 @@ fn released(json: &str) -> Result<Vec<String>, String> {
         let name = row["version"].as_str().unwrap_or_default();
         let version = parse_version(name).ok_or(format!("\"{name}\" is not a version such as 4.0.8"))?;
         let date = row["date"].as_str().unwrap_or_default();
-        if !date.bytes().map(|b| if b.is_ascii_digit() { b'0' } else { b }).eq(*b"0000-00-00") {
+        if date.parse::<jiff::civil::Date>().ok().is_none_or(|day| day.to_string() != date) {
             return Err(format!("{name} needs its release day as \"date\", such as 2026-12-22"));
         }
         if last.is_some_and(|l| l <= version) {
@@ -133,6 +132,7 @@ mod tests {
         assert_eq!(index(&format!("{new},{old}")), Ok(vec!["4.0.10".into(), "4.0.9".into()]));
         assert!(index(&format!("{old},{new}")).is_err());
         assert!(index(r#"{"version": "4.0.9"}"#).is_err());
+        assert!(index(r#"{"version": "4.0.9", "date": "2026-13-14"}"#).is_err());
         assert!(index(r#"{"version": "4.0", "date": "2026-11-14"}"#).is_err());
         assert!(released("{").is_err());
     }
@@ -156,6 +156,7 @@ mod tests {
         assert_eq!(problems("# 4.0.8\n"), 0, "a version just started has no notes yet");
         assert_eq!(problems("# 4.0.8\n\n> Read this.\n\n## Changed\n\n- One\n\n## Fixed\n\n- Two\n"), 0);
         assert_eq!(problems("# 4.0.7\n"), 1);
+        assert_eq!(problems(""), 1);
         assert_eq!(problems("# 4.0.8\n\n## Fixed\n\n- One\n\n## Changed\n\n- Two\n"), 1);
         assert_eq!(problems("# 4.0.8\n\n## Improved\n\n- One\n"), 1);
         assert_eq!(problems("# 4.0.8\n\n## Fixed\n\n- One that goes\n  on\n"), 1);

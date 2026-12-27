@@ -49,6 +49,8 @@ The next commit is "Bump workspace version". It does all of this at once, and
    `Cargo.lock`.
 2. Add the released version at the top of `index.json`, with its release day in UTC+6.
 3. Create the next version's file, holding only its `# X.Y.Z` line.
+4. Move lines written while the release was being built into that file: their change is not in it.
+   `git diff vX.Y.Z -- changelog/X.Y.Z.md` shows them, with the released version.
 
-A change that makes the release a minor or major one renames the file and raises the version in
-its own commit.
+A change that makes the release a minor or major one renames the file, changes its `# X.Y.Z` line
+and raises the version, in its own commit.
