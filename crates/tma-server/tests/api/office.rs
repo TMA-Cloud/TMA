@@ -47,6 +47,21 @@ async fn a_redirect_is_the_browsers_to_follow() {
     assert_eq!(moved.headers()["location"], "/office/word/view/?file=1");
 }
 
+/// Taken as "no version", it would replace what someone else saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_with_an_unreadable_version_changes_nothing() {
+    let Some((server, admin)) = Server::with_storage("office_version").await else { return };
+    let id = put(&admin, "Letter.docx", "one", None).await.id;
+    for version in ["", "undefined", "1.0"] {
+        let file = Part::bytes(b"two".to_vec()).file_name("Letter.docx");
+        let form = Form::new().text("baseVersion", version).part("file", file);
+        let answer = server.web(Some(&admin), Method::POST, &format!("/api/files/{id}/replace")).multipart(form);
+        assert_eq!(answer.send().await.unwrap().status().as_u16(), 400, "{version:?}");
+    }
+    let stored = server.web(Some(&admin), Method::GET, &format!("/api/files/{id}/download")).send().await.unwrap();
+    assert_eq!(stored.text().await.unwrap(), "one");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_missing_document_editor_is_explained() {
     let Some((server, admin)) = Server::with_storage("office_away").await else { return };

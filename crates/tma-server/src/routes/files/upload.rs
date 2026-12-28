@@ -286,7 +286,8 @@ pub async fn replace(
     validate_name(&existing.name).map_err(|_| ApiError::bad_request("Invalid file name"))?;
     let modified = client_mtime(outcome.field("lastModifiedTimes"));
     // The content version the client's copy came from; omitted, the save always lands.
-    let base = outcome.field("baseVersion").and_then(|v| v.trim().parse::<i64>().ok());
+    let base = outcome.field("baseVersion").map(|v| v.trim().parse::<i64>()).transpose();
+    let base = base.map_err(|_| ApiError::bad_request("baseVersion must be a whole number"))?;
     let replaced = match crud::replace_data(
         &state.pool,
         &id,
