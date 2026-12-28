@@ -37,7 +37,6 @@ pub const DOWNLOAD_SIMPLE: &str = "\u{E20C}";
 pub const EYE: &str = "\u{E220}";
 pub const EYE_SLASH: &str = "\u{E224}";
 pub const FILE: &str = "\u{E230}";
-pub const FILE_TEXT: &str = "\u{E23A}";
 pub const FOLDER: &str = "\u{E24A}";
 pub const FOLDER_OPEN: &str = "\u{E256}";
 pub const FOLDER_PLUS: &str = "\u{E258}";
