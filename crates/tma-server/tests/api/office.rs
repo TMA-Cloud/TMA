@@ -28,6 +28,14 @@ async fn the_document_pages_are_passed_on() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_page_the_browser_still_has_keeps_its_policy() {
+    let Some((server, admin)) = Server::with_storage("office_again").await else { return };
+    let page = server.web(Some(&admin), Method::GET, PAGE).header("if-none-match", "\"1\"").send().await.unwrap();
+    assert_eq!(page.status().as_u16(), 304);
+    assert!(!page.headers().contains_key("content-security-policy"), "it would block the page's own scripts");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_missing_document_editor_is_explained() {
     let Some((server, admin)) = Server::with_storage("office_away").await else { return };
     server.stop_office().await;

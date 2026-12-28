@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use axum::extract::{MatchedPath, Request};
 use axum::middleware::{Next, from_fn};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use reqwest::{Method, RequestBuilder};
 use serde_json::Value;
 use tma_client::{Client, ListQuery, Progress, Source, UploadFile, UploadOptions, View};
@@ -337,10 +337,13 @@ async fn office_stub() -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = axum::Router::new().fallback(async |request: Request| {
+        if request.headers().contains_key("if-none-match") {
+            return axum::http::StatusCode::NOT_MODIFIED.into_response();
+        }
         let mut heard = serde_json::Map::from_iter([("asked".into(), request.uri().to_string().into())]);
         heard.extend(request.headers().iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap().into())));
         let headers = [("content-security-policy", "script-src 'office'"), ("set-cookie", "theirs=1")];
-        (axum::http::StatusCode::PARTIAL_CONTENT, headers, axum::Json(heard))
+        (axum::http::StatusCode::PARTIAL_CONTENT, headers, axum::Json(heard)).into_response()
     });
     let serving = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;

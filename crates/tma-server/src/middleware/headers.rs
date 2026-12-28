@@ -2,7 +2,7 @@
 //! static inline scripts are allowed by hash.
 
 use axum::extract::{Request, State};
-use axum::http::HeaderValue;
+use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
 use base64::Engine as _;
@@ -21,6 +21,7 @@ pub fn site_policy(inline: &str) -> String {
 
 pub async fn security_headers(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let mut response = next.run(req).await;
+    let unchanged = response.status() == StatusCode::NOT_MODIFIED;
 
     let headers = response.headers_mut();
     let set = |headers: &mut axum::http::HeaderMap, name: &'static str, value: &str| {
@@ -34,8 +35,9 @@ pub async fn security_headers(State(state): State<AppState>, req: Request, next:
     set(headers, "x-xss-protection", "0");
     set(headers, "referrer-policy", "strict-origin-when-cross-origin");
     set(headers, "permissions-policy", "camera=(), microphone=(), geolocation=()");
-    // A response with its own policy (stored file bytes) keeps that stricter one.
-    if !headers.contains_key("content-security-policy") {
+    // A response with its own policy (stored file bytes, document pages) keeps that one. "Not modified" comes
+    // without it, and a browser would put this one in its place.
+    if !unchanged && !headers.contains_key("content-security-policy") {
         set(headers, "content-security-policy", &site_policy(&state.spa_script_hashes.current().join(" ")));
     }
     response
