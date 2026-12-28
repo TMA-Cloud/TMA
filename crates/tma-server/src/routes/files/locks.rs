@@ -1,5 +1,5 @@
-//! `/api/files/:id/lock`: the desktop app takes (and keeps renewing) an edit lock
-//! while a file is open for editing, and gives it up when the file closes.
+//! `/api/files/:id/lock`: the desktop app or a TMA Office tab takes (and keeps renewing) an
+//! edit lock while a file is open for editing, and gives it up when the file closes.
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -25,7 +25,7 @@ pub async fn take(
     Path(id): Path<String>,
 ) -> ApiResult<Json<LockResponse>> {
     auth::require(&state, &auth, &ctx, Permission::Edit).await?;
-    let taken = locks::acquire(&state.pool, &id, &auth.owner_id, actor(&auth, &ctx), locks::LEASE)
+    let taken = locks::acquire(&state.pool, &id, &auth.owner_id, actor(&auth, &ctx))
         .await?
         .ok_or_else(|| ApiError::not_found("File not found"))?;
     Ok(Json(match taken {

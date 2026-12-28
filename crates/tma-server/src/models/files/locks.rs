@@ -8,8 +8,8 @@ use std::time::Duration;
 use sqlx::PgPool;
 use tma_core::api::FileLock;
 
-/// How long a lock lasts unless renewed; the desktop app renews well inside it.
-pub const LEASE: Duration = Duration::from_secs(120);
+/// How long a lock lasts unless renewed; whoever holds it renews well inside it.
+const LEASE: Duration = Duration::from_secs(120);
 
 /// The live lock on a file, if any, with the holder's display name.
 pub const HOLDER_SQL: &str =
@@ -40,7 +40,7 @@ impl From<Row> for FileLock {
     }
 }
 
-/// Who is acting: a user, and the desktop install they act from, if any.
+/// Who is acting: a user, and the desktop install or browser tab they act from, if any.
 #[derive(Clone, Copy)]
 pub struct Actor<'a> {
     pub user: &'a str,
@@ -48,7 +48,7 @@ pub struct Actor<'a> {
 }
 
 impl Actor<'_> {
-    /// Whether `lock` is this actor's own, taken from this same install.
+    /// Whether `lock` is this actor's own, taken from this same install or tab.
     pub fn holds(&self, lock: &FileLock) -> bool {
         lock.user_id == self.user && lock.device_id.as_deref() == self.device
     }
@@ -66,14 +66,8 @@ pub async fn holder<'e, E: sqlx::PgExecutor<'e>>(db: E, file_id: &str) -> anyhow
     Ok(sqlx::query_as::<_, Row>(HOLDER_SQL).bind(file_id).fetch_optional(db).await?.map(Into::into))
 }
 
-/// Take or renew the lock on `file_id` (a file of `owner`'s) for `actor`, for `lease`.
-pub async fn acquire(
-    pool: &PgPool,
-    file_id: &str,
-    owner: &str,
-    actor: Actor<'_>,
-    lease: Duration,
-) -> anyhow::Result<Option<Taken>> {
+/// Take or renew the lock on `file_id` (a file of `owner`'s) for `actor`.
+pub async fn acquire(pool: &PgPool, file_id: &str, owner: &str, actor: Actor<'_>) -> anyhow::Result<Option<Taken>> {
     let mut tx = pool.begin().await?;
     // One take at a time per file, so whether it was this actor's a moment ago still
     // holds when it is taken: two takes at once are audited and announced once.
@@ -109,7 +103,7 @@ pub async fn acquire(
     .bind(file_id)
     .bind(actor.user)
     .bind(owner)
-    .bind(lease.as_secs_f64())
+    .bind(LEASE.as_secs_f64())
     .bind(actor.device)
     .fetch_optional(&mut *tx)
     .await?;

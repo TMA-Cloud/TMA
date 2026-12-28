@@ -141,13 +141,12 @@ async fn assert_edit_locks(owner: &Client, base: &str, id: &str) {
 /// An editing session in the browser holds the lock like a desktop app, and only
 /// that session renews or ends it.
 async fn assert_browser_sessions_lock(owner: &Client, database: &str, id: &str) {
-    use std::time::Duration;
     use tma_server::models::files::locks::{self, Actor, Taken};
     let pool = sqlx::PgPool::connect(database).await.unwrap();
     let me = owner.profile().await.unwrap().id;
     let session = format!("{}key-1", tma_core::api::BROWSER_DEVICE_PREFIX);
     let browser = Actor { user: &me, device: Some(&session) };
-    let taken = locks::acquire(&pool, id, &me, browser, Duration::from_secs(600)).await.unwrap();
+    let taken = locks::acquire(&pool, id, &me, browser).await.unwrap();
     assert!(matches!(taken, Some(Taken::Held { .. })));
     let listed = owner.search("deep", 10).await.unwrap().into_iter().find(|f| f.id == id).unwrap();
     assert!(listed.lock.as_ref().is_some_and(tma_core::api::FileLock::in_browser), "listings say it is the browser");
@@ -156,25 +155,21 @@ async fn assert_browser_sessions_lock(owner: &Client, database: &str, id: &str) 
     assert!(refused.message.contains("in the browser"), "{refused:?}");
     let other = format!("{}key-2", tma_core::api::BROWSER_DEVICE_PREFIX);
     let second = Actor { user: &me, device: Some(&other) };
-    let busy = locks::acquire(&pool, id, &me, second, Duration::from_secs(600)).await.unwrap();
+    let busy = locks::acquire(&pool, id, &me, second).await.unwrap();
     assert!(matches!(busy, Some(Taken::Busy(_))), "a second browser session only views it");
     assert!(!locks::release(&pool, id, second).await.unwrap(), "only the holding session ends it");
     assert!(locks::release(&pool, id, browser).await.unwrap());
     assert!(locks::holder(&pool, id).await.unwrap().is_none());
     // Taken twice at once from one install, the lock is new to only one of them, and a
     // renewal is not new at all: each new lock is audited and announced.
-    let lease = Duration::from_secs(600);
     for _ in 0..25 {
-        let (a, b) = tokio::join!(
-            locks::acquire(&pool, id, &me, browser, lease),
-            locks::acquire(&pool, id, &me, browser, lease)
-        );
+        let (a, b) = tokio::join!(locks::acquire(&pool, id, &me, browser), locks::acquire(&pool, id, &me, browser));
         let fresh = [a, b].into_iter().filter(|t| matches!(t, Ok(Some(Taken::Held { fresh: true, .. })))).count();
         assert_eq!(fresh, 1, "only one of two simultaneous takes is new");
         assert!(locks::release(&pool, id, browser).await.unwrap());
     }
-    locks::acquire(&pool, id, &me, browser, lease).await.unwrap();
-    let renewed = locks::acquire(&pool, id, &me, browser, lease).await.unwrap();
+    locks::acquire(&pool, id, &me, browser).await.unwrap();
+    let renewed = locks::acquire(&pool, id, &me, browser).await.unwrap();
     assert!(matches!(renewed, Some(Taken::Held { fresh: false, .. })), "a renewal is not a new lock");
     assert!(locks::release(&pool, id, browser).await.unwrap());
     pool.close().await;
