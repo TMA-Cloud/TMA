@@ -71,6 +71,7 @@ async fn desktop_only_shuts_the_web_app_out() {
 
     let (status, answer) = server.call(Some(&admin), "GET", "/api/profile", Value::Null).await;
     assert_eq!((status, answer["error"].as_str()), (403, Some("DESKTOP_ONLY_ACCESS")), "though signed in");
+    assert_eq!(server.call(Some(&admin), "GET", "/office/word/edit/", Value::Null).await.0, 403, "documents too");
     let login = json!({ "email": ADMIN, "password": PASSWORD });
     assert_eq!(server.call(None, "POST", "/api/login", login).await.0, 403);
     let page = plain_http().get(&server.base).header("accept", "text/html").send().await.unwrap();
@@ -99,7 +100,7 @@ async fn a_share_domain_serves_only_links() {
     };
     assert_eq!(ask("share.test", path.clone()).await, 200);
     assert_eq!(ask("SHARE.test", path.clone()).await, 200);
-    for blocked in ["/", "/api/profile", "/api/signup-status"] {
+    for blocked in ["/", "/api/profile", "/api/signup-status", "/office/word/edit/"] {
         assert_eq!(ask("share.test", blocked.into()).await, 404, "{blocked}");
     }
     assert_eq!(ask("cloud.test", "/api/profile".into()).await, 200, "the main address is unchanged");
