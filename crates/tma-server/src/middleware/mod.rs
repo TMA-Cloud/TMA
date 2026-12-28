@@ -5,7 +5,7 @@ mod guards;
 mod headers;
 
 pub use guards::{csrf, desktop_only, share_domain};
-pub use headers::{SpaHashes, security_headers};
+pub use headers::{SpaHashes, security_headers, site_policy};
 
 use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;

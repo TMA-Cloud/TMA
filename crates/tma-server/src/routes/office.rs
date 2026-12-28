@@ -11,6 +11,7 @@ use axum::http::{HeaderName, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use serde_json::json;
 
+use crate::middleware::site_policy;
 use crate::pages::office::not_running_page;
 use crate::state::AppState;
 
@@ -58,6 +59,10 @@ pub async fn serve(State(state): State<AppState>, OriginalUri(uri): OriginalUri,
         if let Some(value) = answer.headers().get(&name) {
             response = response.header(name, value);
         }
+    }
+    // Only tma-office knows its inline scripts. A browser keeps to both policies, so it can't loosen this one.
+    if answer.headers().contains_key(header::CONTENT_SECURITY_POLICY) {
+        response = response.header(header::CONTENT_SECURITY_POLICY, site_policy("'unsafe-inline'"));
     }
     response.body(Body::from_stream(answer.bytes_stream())).unwrap_or_else(|error| {
         tracing::error!(%error, "tma-office gave an answer that can't be passed on");

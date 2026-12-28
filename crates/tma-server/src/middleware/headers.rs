@@ -9,30 +9,18 @@ use base64::Engine as _;
 
 use crate::state::AppState;
 
+/// What a page of this site may load and do. `inline` is what allows its inline scripts.
+pub fn site_policy(inline: &str) -> String {
+    // 'wasm-unsafe-eval' lets the browser compile the app's WebAssembly; it does not allow eval().
+    format!(
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' {inline}; object-src 'none'; \
+         style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; \
+         frame-src 'self'; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+    )
+}
+
 pub async fn security_headers(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let mut response = next.run(req).await;
-
-    // 'wasm-unsafe-eval' lets the browser compile the app's WebAssembly; it does not allow eval().
-    let mut script_src = String::from("script-src 'self' 'wasm-unsafe-eval'");
-    for hash in state.spa_script_hashes.current().iter() {
-        script_src.push(' ');
-        script_src.push_str(hash);
-    }
-    let csp = [
-        "default-src 'self'",
-        &script_src,
-        "object-src 'none'",
-        "style-src 'self' 'unsafe-inline'",
-        "img-src 'self' data: blob:",
-        "font-src 'self' data:",
-        "connect-src 'self'",
-        "frame-src 'self'",
-        "worker-src 'self' blob:",
-        "frame-ancestors 'none'",
-        "base-uri 'self'",
-        "form-action 'self'",
-    ]
-    .join("; ");
 
     let headers = response.headers_mut();
     let set = |headers: &mut axum::http::HeaderMap, name: &'static str, value: &str| {
@@ -48,7 +36,7 @@ pub async fn security_headers(State(state): State<AppState>, req: Request, next:
     set(headers, "permissions-policy", "camera=(), microphone=(), geolocation=()");
     // A response with its own policy (stored file bytes) keeps that stricter one.
     if !headers.contains_key("content-security-policy") {
-        set(headers, "content-security-policy", &csp);
+        set(headers, "content-security-policy", &site_policy(&state.spa_script_hashes.current().join(" ")));
     }
     response
 }

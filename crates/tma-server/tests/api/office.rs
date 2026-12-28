@@ -13,7 +13,9 @@ async fn the_document_pages_are_passed_on() {
     let page = server.web(Some(&admin), Method::GET, PAGE).header("accept-encoding", "br").header("range", "bytes=0-9");
     let page = page.send().await.unwrap();
     assert_eq!(page.status().as_u16(), 206);
-    assert_eq!(page.headers()["content-security-policy"], "script-src 'office'", "it knows its own scripts");
+    let policies: Vec<_> = page.headers().get_all("content-security-policy").iter().collect();
+    assert_eq!(policies[0], "script-src 'office'", "it knows its own scripts");
+    assert!(policies[1].to_str().unwrap().contains("connect-src 'self'"), "and can't allow more than this site does");
     assert_eq!(page.headers()["x-frame-options"], "DENY");
     assert!(!page.headers().contains_key("set-cookie"));
     let heard: Value = page.json().await.unwrap();
