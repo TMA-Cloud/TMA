@@ -37,6 +37,10 @@ pub async fn serve(State(state): State<AppState>, OriginalUri(uri): OriginalUri,
     let asked = uri.path_and_query().map_or(uri.path(), |p| p.as_str());
     let mut request = state.http.get(format!("{}{asked}", state.config.office_url)).timeout(LONGEST);
     for name in ASKED {
+        // tma-office does not compare the version of a part that is asked for; the whole file is never wrong.
+        if name == header::RANGE && req.headers().contains_key(header::IF_RANGE) {
+            continue;
+        }
         if let Some(value) = req.headers().get(&name) {
             request = request.header(name, value);
         }

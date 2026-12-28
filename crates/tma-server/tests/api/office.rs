@@ -21,6 +21,9 @@ async fn the_document_pages_are_passed_on() {
     let heard: Value = page.json().await.unwrap();
     assert_eq!(heard["asked"], PAGE);
     assert_eq!((&heard["accept-encoding"], &heard["range"]), (&"br".into(), &"bytes=0-9".into()));
+    // It would answer with a part of a file that has changed since the first part.
+    let resumed = server.web(Some(&admin), Method::GET, PAGE).header("range", "bytes=9-").header("if-range", "\"old\"");
+    assert_eq!(resumed.send().await.unwrap().json::<Value>().await.unwrap()["range"], Value::Null);
     assert_eq!((&heard["cookie"], &heard["authorization"]), (&Value::Null, &Value::Null), "a session stays here");
 }
 
