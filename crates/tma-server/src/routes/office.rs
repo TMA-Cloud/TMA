@@ -65,8 +65,9 @@ pub async fn serve(State(state): State<AppState>, OriginalUri(uri): OriginalUri,
         }
     }
     // Only tma-office knows its inline scripts. A browser keeps to both policies, so it can't loosen this one.
+    // A page prints from a frame that holds the PDF it made.
     if answer.headers().contains_key(header::CONTENT_SECURITY_POLICY) {
-        response = response.header(header::CONTENT_SECURITY_POLICY, site_policy("'unsafe-inline'"));
+        response = response.header(header::CONTENT_SECURITY_POLICY, site_policy("'unsafe-inline'", "blob:"));
     }
     response.body(Body::from_stream(answer.bytes_stream())).unwrap_or_else(|error| {
         tracing::error!(%error, "tma-office gave an answer that can't be passed on");

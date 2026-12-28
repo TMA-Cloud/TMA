@@ -15,7 +15,9 @@ async fn the_document_pages_are_passed_on() {
     assert_eq!(page.status().as_u16(), 206);
     let policies: Vec<_> = page.headers().get_all("content-security-policy").iter().collect();
     assert_eq!(policies[0], "script-src 'office'", "it knows its own scripts");
-    assert!(policies[1].to_str().unwrap().contains("connect-src 'self'"), "and can't allow more than this site does");
+    let ours = policies[1].to_str().unwrap();
+    assert!(ours.contains("connect-src 'self'"), "and can't allow more than this site does");
+    assert!(ours.contains("frame-src blob:"), "a page prints from a frame");
     assert_eq!(page.headers()["x-frame-options"], "DENY");
     assert!(!page.headers().contains_key("set-cookie"));
     let heard: Value = page.json().await.unwrap();
