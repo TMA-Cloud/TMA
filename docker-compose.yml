@@ -155,6 +155,8 @@ services:
     image: ghcr.io/tma-cloud/tma-office:latest
     container_name: tma-cloud-office
     restart: unless-stopped
+    # It needs about 10 MB, and 5 MB more for each download over plain http, which it packs again on the way.
+    mem_limit: 512m
     networks:
       - tma-cloud-network
 
