@@ -149,8 +149,8 @@ services:
     networks:
       - tma-cloud-network
 
-  # Word documents in the browser. The app passes /office/ on to it, so it needs no
-  # port, setting or volume: https://github.com/TMA-Cloud/tma-office
+  # Word, Excel, PowerPoint and PDF files in the browser. The app passes /office/ on to it, so it
+  # needs no port, setting or volume: https://github.com/TMA-Cloud/tma-office
   tma-office:
     image: ghcr.io/tma-cloud/tma-office:latest
     container_name: tma-cloud-office

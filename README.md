@@ -28,7 +28,7 @@ TMA Cloud keeps your files on a server you run. You use them from the browser, f
 - **[Encrypted storage](https://tma-cloud.github.io/Wiki/docs/concepts/file-system#storage)** --- Encrypt files with AES-256-GCM in any S3-compatible bucket
 - **[Desktop app](https://tma-cloud.github.io/Wiki/docs/getting-started/desktop-app)** --- A native app for Windows, macOS and Linux, and the same interface in the browser
 - **[Cloud Drive](https://tma-cloud.github.io/Wiki/docs/getting-started/desktop-app#cloud-drive)** --- Open and save cloud files from any app on Windows, Linux or macOS
-- **[Document editing](https://tma-cloud.github.io/Wiki/docs/getting-started/desktop-app#open-files-in-desktop-apps)** --- Edit Word files in the browser with [TMA Office](https://github.com/TMA-Cloud/tma-office), and any file in the apps on your computer
+- **[Document editing](https://tma-cloud.github.io/Wiki/docs/getting-started/desktop-app#open-files-in-desktop-apps)** --- Edit Word, Excel, PowerPoint and PDF files in the browser with [TMA Office](https://github.com/TMA-Cloud/tma-office), and any file in the apps on your computer
 - **[Controlled sharing](https://tma-cloud.github.io/Wiki/docs/concepts/sharing-model)** --- Create read-only links with expiry and a separate domain
 - **[Sub-user access](https://tma-cloud.github.io/Wiki/docs/guides/user/sub-users)** --- Give each login separate permissions over the same files
 - **[Large-file workflows](https://tma-cloud.github.io/Wiki/docs/concepts/file-system#large-file-handling)** --- Stream transfers and queue bulk file operations

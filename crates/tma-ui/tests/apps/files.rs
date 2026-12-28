@@ -262,13 +262,13 @@ fn each_app_opens_files_its_own_way() {
     web.double_click("Backup.zip");
     web.see("No preview for .zip files. Use Download.");
     web.frames(20);
-    web.double_click("Budget.xlsx");
-    web.see("No preview for .xlsx files. Use Download.");
-    web.frames(20);
-    web.double_click("Letter.docx");
-    let edit = format!("{}/office/word/edit/?file=letter", server.base);
-    web.until("the editor", |w| w.computer.lock().unwrap().opened_urls == [edit.clone()]);
-    web.frames(20);
+    let mut opened = Vec::new();
+    for (name, page) in [("Letter.docx", "word/edit/?file=letter"), ("Budget.xlsx", "excel/?file=sheet")] {
+        web.double_click(name);
+        opened.push(format!("{}/office/{page}", server.base));
+        web.until("the editor", |w| w.computer.lock().unwrap().opened_urls == opened);
+        web.frames(20);
+    }
     web.double_click("Holiday.png");
     web.until("the picture", |_| {
         server.state().requests.iter().any(|(r, _)| r.starts_with("GET /api/files/photo/download"))

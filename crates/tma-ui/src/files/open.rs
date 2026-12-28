@@ -10,12 +10,15 @@ use super::actions::{Action, run};
 use crate::app::{App, Screen, Section};
 use crate::host::HostKind;
 
-/// The TMA Office page that shows this file in the browser: the editor, or the viewer when the
-/// file may not or cannot be changed there.
+/// The TMA Office page that shows this file in the browser. Word has a viewer for a file that may not or
+/// cannot be changed; the other pages find that out themselves and say why.
 fn office_page(name: &str, may_edit: bool) -> Option<&'static str> {
     Some(match tma_core::names::extension_of(name).as_str() {
         "docx" | "docm" | "dotx" | "dotm" if may_edit => "word/edit",
         "docx" | "docm" | "dotx" | "dotm" | "doc" | "dot" => "word/view",
+        "xlsx" | "xlsm" | "xltx" | "xltm" | "xls" | "xlt" | "xlsb" | "ods" | "csv" | "tsv" => "excel",
+        "pptx" | "potx" | "ppsx" | "pptm" | "potm" | "ppsm" | "ppt" | "pps" | "pot" => "powerpoint",
+        "pdf" => "pdf",
         _ => return None,
     })
 }
@@ -115,11 +118,16 @@ mod tests {
     }
 
     #[test]
-    fn word_files_open_in_tma_office() {
+    fn documents_open_in_tma_office() {
         assert_eq!(office_page("Report.DOCX", true), Some("word/edit"));
         assert_eq!(office_page("Report.docx", false), Some("word/view"));
         assert_eq!(office_page("Old.doc", true), Some("word/view"), "the editor cannot write it");
-        assert_eq!(office_page("Budget.xlsx", true), None);
+        for may_edit in [true, false] {
+            assert_eq!(office_page("Budget.xlsx", may_edit), Some("excel"));
+            assert_eq!(office_page("Slides.pptx", may_edit), Some("powerpoint"));
+            assert_eq!(office_page("Contract.PDF", may_edit), Some("pdf"));
+        }
+        assert_eq!(office_page("Notes.txt", true), None);
     }
 
     #[test]
