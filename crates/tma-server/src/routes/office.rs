@@ -18,7 +18,7 @@ use crate::state::AppState;
 /// What tma-office needs to know. Never the cookies: its files are the same for everyone.
 const ASKED: [HeaderName; 5] =
     [header::ACCEPT, header::ACCEPT_ENCODING, header::IF_NONE_MATCH, header::IF_MODIFIED_SINCE, header::RANGE];
-const ANSWERED: [HeaderName; 10] = [
+const ANSWERED: [HeaderName; 11] = [
     header::CONTENT_TYPE,
     header::CONTENT_LENGTH,
     header::CONTENT_ENCODING,
@@ -28,6 +28,7 @@ const ANSWERED: [HeaderName; 10] = [
     header::CACHE_CONTROL,
     header::ETAG,
     header::LAST_MODIFIED,
+    header::LOCATION,
     header::VARY,
 ];
 /// For a whole file, which someone on a slow line takes minutes to download.
@@ -35,7 +36,7 @@ const LONGEST: Duration = Duration::from_secs(3600);
 
 pub async fn serve(State(state): State<AppState>, OriginalUri(uri): OriginalUri, req: Request) -> Response {
     let asked = uri.path_and_query().map_or(uri.path(), |p| p.as_str());
-    let mut request = state.http.get(format!("{}{asked}", state.config.office_url)).timeout(LONGEST);
+    let mut request = state.office_http.get(format!("{}{asked}", state.config.office_url)).timeout(LONGEST);
     for name in ASKED {
         // tma-office does not compare the version of a part that is asked for; the whole file is never wrong.
         if name == header::RANGE && req.headers().contains_key(header::IF_RANGE) {

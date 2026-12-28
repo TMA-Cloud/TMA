@@ -118,6 +118,11 @@ pub async fn build_state_with_keyring(config: Config, keyring: Keyring, role: Ro
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(30))
         .build()?;
+    let office_http = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()?;
     let inner = Inner {
         storage: Storage::new(pool.clone(), keyring.clone()),
         jobs: jobs::JobQueue::new(pool.clone()),
@@ -132,6 +137,7 @@ pub async fn build_state_with_keyring(config: Config, keyring: Keyring, role: Ro
         keyring,
         metrics,
         http,
+        office_http,
         trusted_proxies,
         spa_script_hashes,
     };

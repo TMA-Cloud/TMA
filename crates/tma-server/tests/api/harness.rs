@@ -340,6 +340,9 @@ async fn office_stub() -> (String, tokio::task::JoinHandle<()>) {
         if request.headers().contains_key("if-none-match") {
             return axum::http::StatusCode::NOT_MODIFIED.into_response();
         }
+        if request.uri().path() == "/office/word/view" {
+            return axum::response::Redirect::temporary("/office/word/view/?file=1").into_response();
+        }
         let mut heard = serde_json::Map::from_iter([("asked".into(), request.uri().to_string().into())]);
         heard.extend(request.headers().iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap().into())));
         let headers = [("content-security-policy", "script-src 'office'"), ("set-cookie", "theirs=1")];

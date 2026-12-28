@@ -31,6 +31,8 @@ pub struct Inner {
     pub limits: RateLimits,
     pub metrics: Metrics,
     pub http: reqwest::Client,
+    /// For tma-office only: it is next door, and nothing it answers is fetched.
+    pub office_http: reqwest::Client,
     /// Networks whose forwarded headers are trusted for the client address.
     pub trusted_proxies: Vec<ipnet::IpNet>,
     /// CSP hashes of the inline scripts in the web app's index.html.

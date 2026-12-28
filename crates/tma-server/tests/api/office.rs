@@ -39,6 +39,15 @@ async fn a_page_the_browser_still_has_keeps_its_policy() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_is_the_browsers_to_follow() {
+    let Some((server, _)) = Server::with_storage("office_moved").await else { return };
+    let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let moved = http.get(format!("{}/office/word/view?file=1", server.base)).send().await.unwrap();
+    assert_eq!(moved.status().as_u16(), 307, "the server must not fetch what an answer names");
+    assert_eq!(moved.headers()["location"], "/office/word/view/?file=1");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_missing_document_editor_is_explained() {
     let Some((server, admin)) = Server::with_storage("office_away").await else { return };
     server.stop_office().await;
