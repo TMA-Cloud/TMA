@@ -43,7 +43,7 @@ services:
 
   # The server expects its bucket to exist; this makes it once and exits.
   bucket:
-    image: amazon/aws-cli:2.44.5
+    image: amazon/aws-cli:2.44.8
     depends_on: [rustfs]
     environment:
       AWS_ACCESS_KEY_ID: tmademokey
