@@ -18,7 +18,7 @@ async fn the_document_pages_are_passed_on() {
     assert_eq!(policies[0], "script-src 'office'", "it knows its own scripts");
     let ours = policies[1].to_str().unwrap();
     assert!(ours.contains("connect-src 'self'"), "and can't allow more than this site does");
-    assert!(ours.contains("frame-src blob:"), "a page prints from a frame");
+    assert!(ours.contains("frame-src blob:") && ours.contains("frame-ancestors 'self'"), "a page prints from a frame");
     assert_eq!(page.headers()["x-frame-options"], "DENY");
     assert!(!page.headers().contains_key("set-cookie"));
     let heard: Value = page.json().await.unwrap();

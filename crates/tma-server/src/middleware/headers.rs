@@ -10,13 +10,13 @@ use base64::Engine as _;
 use crate::state::AppState;
 
 /// What a page of this site may load and do. `inline` is what allows its inline scripts, `frames` what it may show
-/// in a frame.
-pub fn site_policy(inline: &str, frames: &str) -> String {
+/// in a frame, and `around` which page may show it in one.
+pub fn site_policy(inline: &str, frames: &str, around: &str) -> String {
     // 'wasm-unsafe-eval' lets the browser compile the app's WebAssembly; it does not allow eval().
     format!(
         "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' {inline}; object-src 'none'; \
          style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; \
-         frame-src {frames}; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+         frame-src {frames}; worker-src 'self' blob:; frame-ancestors {around}; base-uri 'self'; form-action 'self'"
     )
 }
 
@@ -39,7 +39,8 @@ pub async fn security_headers(State(state): State<AppState>, req: Request, next:
     // A response with its own policy (stored file bytes, document pages) keeps that one. "Not modified" comes
     // without it, and a browser would put this one in its place.
     if !unchanged && !headers.contains_key("content-security-policy") {
-        set(headers, "content-security-policy", &site_policy(&state.spa_script_hashes.current().join(" "), "'self'"));
+        let policy = site_policy(&state.spa_script_hashes.current().join(" "), "'self'", "'none'");
+        set(headers, "content-security-policy", &policy);
     }
     response
 }
