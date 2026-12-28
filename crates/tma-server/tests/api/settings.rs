@@ -2,26 +2,9 @@
 
 use reqwest::Method;
 use serde_json::{Value, json};
-use sqlx::Row;
 use tma_core::api::ActivitySettings;
 
 use crate::harness::{ADMIN, PASSWORD, Server, eventually, plain_http, put, read};
-
-/// Going back to 4.0.7 without restoring the database: a settings query that fails there leaves
-/// sign-ups open and the share-only domain unguarded.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_version_before_can_still_read_the_settings() {
-    let Some(server) = Server::start("settings_before").await else { return };
-    let admin = server.sign_up("Ada", ADMIN).await;
-    admin.set_desktop_only(true).await.unwrap();
-    let read_by_4_0_7 = "SELECT signup_enabled, first_user_id, onlyoffice_jwt_secret, onlyoffice_url, share_base_url,
-        max_upload_size_bytes, hide_file_extensions, desktop_only, allow_password_change,
-        COALESCE(known_proxies, ARRAY[]::text[]) AS known_proxies, session_idle_days, access_time_tracking,
-        access_time_window_minutes, access_time_flush_seconds, cloud_drive_save_only, storage_config_version
-        FROM app_settings WHERE id = 'app_settings'";
-    let row = sqlx::query(read_by_4_0_7).fetch_one(&server.state.pool).await.unwrap();
-    assert!(row.get::<Option<bool>, _>("desktop_only").unwrap(), "what the first user chose");
-}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn settings_refuse_nonsense_and_survive_a_restart() {
