@@ -1,7 +1,7 @@
 //! The sample files the demo accounts start with: documents, data, code and
 //! small generated pictures, so every preview and file kind has something to show.
 
-use super::word::docx;
+use super::office::{docx, pdf, pptx, xlsx};
 
 /// One file to upload, in a folder path relative to the account's root.
 pub struct Sample {
@@ -27,6 +27,9 @@ pub fn admin_files() -> Vec<Sample> {
         Sample { dir: "Documents", name: "Letter.docx", bytes: docx("A letter from the demo", LETTER) },
         text("Documents", "Meeting notes.txt", NOTES),
         text("Documents", "Budget 2026.csv", BUDGET),
+        Sample { dir: "Documents", name: "Costs.xlsx", bytes: xlsx("Costs", COSTS) },
+        Sample { dir: "Documents", name: "Kickoff.pptx", bytes: pptx(KICKOFF) },
+        Sample { dir: "Documents", name: "Lease.pdf", bytes: pdf(LEASE) },
         text("Documents/Archive", "2025 summary.txt", "Revenue grew 18% and the team doubled.\n"),
         picture("Photos", "Sunset.png", |x, y| [255, (120 + y / 2) as u8, (40 + x / 4) as u8]),
         picture("Photos", "Ocean.png", |x, y| [(20 + y / 4) as u8, (90 + x / 4) as u8, 200]),
@@ -63,6 +66,22 @@ const LETTER: &[(&str, &str)] = &[
     ("en-US", "Open this file in the browser: it is a Word document, and one word in it is mispelled."),
     ("es-ES", "Muchas gracias por su carta; la respuesta llegar\u{e1} ma\u{f1}anna."),
     ("fr-FR", "Nous vous remercions de votre lettre et vous r\u{e9}pondrons demmain."),
+];
+
+const COSTS: &[&[&str]] = &[
+    &["Category", "Q1", "Q2", "Half year"],
+    &["Hosting", "1200", "1250", "=B2+C2"],
+    &["Storage", "800", "820", "=B3+C3"],
+    &["Total", "=SUM(B2:B3)", "=SUM(C2:C3)", "=SUM(D2:D3)"],
+];
+
+const KICKOFF: &[&str] = &["Kickoff \u{1f680}", "What we build this quarter", "Questions?"];
+
+const LEASE: &[&str] = &[
+    "Lease agreement",
+    "The demo rents one shelf in the server room to its files.",
+    "The rent is one backup a day.",
+    "Signed:",
 ];
 
 const NOTES: &str = "Weekly sync, Monday\n\n\

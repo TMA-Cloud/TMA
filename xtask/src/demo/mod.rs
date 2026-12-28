@@ -7,9 +7,9 @@
 //! same fresh instance.
 
 mod content;
+mod office;
 mod seed;
 mod ui;
-mod word;
 
 use std::path::Path;
 use std::process::{Child, Command};
@@ -183,7 +183,7 @@ fn services_up() -> bool {
     if std::net::TcpStream::connect(("127.0.0.1", OFFICE_PORT)).is_ok() {
         println!("Documents open with the tma-office that already runs on port {OFFICE_PORT}.");
     } else if !compose(&["up", "-d", "--wait", "tma-office"]) {
-        println!("WARNING: tma-office did not start, so Word files do not open in the browser.");
+        println!("WARNING: tma-office did not start, so documents do not open in the browser.");
     }
     true
 }

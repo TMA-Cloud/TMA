@@ -268,7 +268,7 @@ bucket in Docker (`docker-compose.demo.yml`), the server from this checkout at
 `editor@demo.test` and `viewer@demo.test` (sub-users of the admin with different
 permissions); the password is `demo-password`.
 
-Word files open in the browser with [tma-office](https://github.com/TMA-Cloud/tma-office), a repo and
+Documents open in the browser with [tma-office](https://github.com/TMA-Cloud/tma-office), a repo and
 image of its own. The demo starts its released image, or uses the checkout you run on port 3200
 (`cargo run -p tma-office` there, after `cargo xtask pages`).
 
