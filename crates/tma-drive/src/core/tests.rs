@@ -352,6 +352,12 @@ fn the_newest_kept_save_of_a_file_wins() {
 }
 
 #[test]
+fn saves_kept_in_the_same_millisecond_stay_in_order() {
+    let names: Vec<String> = (0..1000).map(|_| super::unsaved::new_name()).collect();
+    assert!(names.is_sorted());
+}
+
+#[test]
 fn a_kept_save_follows_its_file() {
     let (mock, core, dir) = setup();
     let folder = mock.mkdir(None, "Work").unwrap();

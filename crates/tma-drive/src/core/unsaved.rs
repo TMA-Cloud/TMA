@@ -69,6 +69,15 @@ fn is_in(path: &str, root: &str) -> bool {
     path.strip_prefix(root).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
 }
 
+/// A name for a kept save. They are sent in the order of their names, so each sorts after the
+/// one before it, also within a millisecond or after the clock was set back.
+pub(super) fn new_name() -> String {
+    static LAST: Mutex<i64> = Mutex::new(0);
+    let mut last = lock(&LAST);
+    *last = jiff::Timestamp::now().as_millisecond().max(*last + 1);
+    format!("{:013}-{}", *last, uuid::Uuid::new_v4().simple())
+}
+
 /// Make a folder only its owner may open.
 fn create_private(dir: &Path) -> std::io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
@@ -163,8 +172,7 @@ impl Core {
         let Some(staged) = state.local.take() else { return };
         let Node { id, version, path, .. } = state.node.clone();
         let note = Note { account: self.account(), id, version, path };
-        let name = format!("{:013}-{}", jiff::Timestamp::now().as_millisecond(), uuid::Uuid::new_v4().simple());
-        let file = self.unsaved.dir.join(name).with_extension(NOTE);
+        let file = self.unsaved.dir.join(new_name()).with_extension(NOTE);
         let draft = file.with_extension("tmp");
         // The note is complete before the contents move, and counts once they are there.
         let kept = create_private(&self.unsaved.dir)
