@@ -1,5 +1,5 @@
 //! What counts as code in a Rust file: not blank, not only a comment, and not
-//! in the test module at the bottom (`#[cfg(test)]` and everything after it).
+//! an item under `#[cfg(test)]`, wherever it is.
 
 /// One line of code with its 1-based line number, whitespace collapsed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -8,16 +8,26 @@ pub struct Line {
     pub text: String,
 }
 
-/// The file's code lines, without comments, blanks and its test module.
+/// The file's code lines, without comments, blanks and items under `#[cfg(test)]`.
 pub fn code_lines(source: &str) -> Vec<Line> {
     let mut out = Vec::new();
     let mut in_block = false;
+    // The indentation of the test item being skipped. As rustfmt lays code out, its last
+    // line is the first one that deep again to end in one of these.
+    let mut test_item = None;
     for (index, raw) in source.lines().enumerate() {
-        let trimmed = raw.trim();
-        if !in_block && trimmed == "#[cfg(test)]" {
-            break;
+        let indent = raw.len() - raw.trim_start().len();
+        if !in_block && test_item.is_none() && raw.trim() == "#[cfg(test)]" {
+            test_item = Some(indent);
+            continue;
         }
         let text = strip_comments(raw, &mut in_block);
+        if let Some(depth) = test_item {
+            if indent == depth && text.trim_end().ends_with([';', '}', ',']) {
+                test_item = None;
+            }
+            continue;
+        }
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         if !text.is_empty() {
             out.push(Line { number: index + 1, text });
@@ -96,5 +106,12 @@ mod tests {
         assert_eq!(texts, ["fn a() {", "let x = \"// not a comment\";", "x", "}"]);
         assert_eq!(lines[1].number, 5);
         assert_eq!(real_lines(source), 4);
+    }
+
+    #[test]
+    fn only_the_item_under_cfg_test_is_skipped() {
+        let source = "mod a;\n#[cfg(test)]\nmod tests; // why\n\nfn b() {\n    c();\n}\n\n#[cfg(test)]\n#[path = \"d.rs\"]\nmod d {\n    fn t(\n        x: u8,\n    ) {\n    }\n}\nfn e() {}\n";
+        let texts: Vec<String> = code_lines(source).into_iter().map(|l| l.text).collect();
+        assert_eq!(texts, ["mod a;", "fn b() {", "c();", "}", "fn e() {}"]);
     }
 }
