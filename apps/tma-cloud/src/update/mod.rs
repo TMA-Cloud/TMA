@@ -14,7 +14,7 @@ pub mod target;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use tma_client::Client;
@@ -33,13 +33,22 @@ const RETRY: Duration = Duration::from_secs(10);
 const RECHECK: Duration = Duration::from_secs(6 * 60 * 60);
 /// How long "Installing" shows before the app closes.
 const CLOSE_AFTER: Duration = Duration::from_millis(1500);
+/// Why an update stops when the person closes the app during it.
+const CLOSED: &str = "the app was closed";
 
 /// One download or install per run, even across sign-ins; cleared when it fails so a later check retries.
 static BUSY: AtomicBool = AtomicBool::new(false);
 /// The version the releases-page notice was shown for, so a re-check does not repeat it.
 static NOTIFIED: Mutex<Option<String>> = Mutex::new(None);
-/// An update in place and waiting for the app to close, for `finish`.
-static PENDING: Mutex<Option<(Target, PathBuf)>> = Mutex::new(None);
+static AT_EXIT: Mutex<AtExit> = Mutex::new(AtExit { closed: false, pending: None });
+
+/// What the end of the app and an update must know of each other.
+struct AtExit {
+    /// The app closes: an update that is ready only now starts nothing.
+    closed: bool,
+    /// An update that waits for the app to have closed, for `finish`.
+    pending: Option<(Target, PathBuf)>,
+}
 
 /// A version from the release feed is used in a URL and its download is run; keep it strict.
 pub fn valid_version(version: &str) -> bool {
@@ -151,15 +160,30 @@ async fn download(url: &str, path: &std::path::Path, progress: &tma_client::Prog
     progress.total.store(response.content_length().unwrap_or(0), Ordering::Relaxed);
     let mut file = std::fs::File::create(path).map_err(|e| e.to_string())?;
     while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        if at_exit(&AT_EXIT).closed {
+            return Err(CLOSED.into());
+        }
         file.write_all(&chunk).map_err(|e| e.to_string())?;
         progress.done.fetch_add(chunk.len() as u64, Ordering::Relaxed);
     }
     file.sync_all().map_err(|e| e.to_string())
 }
 
+fn at_exit(state: &Mutex<AtExit>) -> MutexGuard<'_, AtExit> {
+    state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The app closes: from now on no update starts a new version by itself. True when an
+/// installer is ready already; it starts once the app has closed and opens the new version.
+pub fn app_closes() -> bool {
+    let mut state = at_exit(&AT_EXIT);
+    state.closed = true;
+    state.pending.is_some()
+}
+
 /// Start the Windows installer once the app it replaces has closed (the last thing `main` does).
 pub fn finish() {
-    let pending = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let pending = at_exit(&AT_EXIT).pending.take();
     if let Some((target, download)) = pending
         && let Err(err) = install::launch(&target, &download)
     {
@@ -180,7 +204,7 @@ fn update_when_idle(target: Target, version: String, notifier: Notifier) {
             .map_err(|err| format!("Could not download the update: {err}"))
             .and_then(|download| {
                 show(&notifier, &version, overlay::Step::Installing);
-                install(target, download).map_err(|err| format!("Could not install the update: {err}"))
+                install(&AT_EXIT, target, download).map_err(|err| format!("Could not install the update: {err}"))
             });
         match installed {
             Ok(()) => {
@@ -220,11 +244,26 @@ fn show(notifier: &Notifier, version: &str, step: overlay::Step) {
     notifier.repaint();
 }
 
-/// Put the new copy in place; the Windows installer waits for `finish`.
-fn install(target: Target, download: PathBuf) -> Result<(), String> {
+/// Put the new copy in place; the Windows installer waits for `finish`. Not once the app
+/// closes: the person would see it come back.
+fn install(state: &Mutex<AtExit>, target: Target, download: PathBuf) -> Result<(), String> {
+    if at_exit(state).closed {
+        let _ = std::fs::remove_file(&download);
+        return Err(CLOSED.into());
+    }
     install::prepare(&target, &download)?;
+    hand_over(state, target, download)
+}
+
+/// The app may have been closed while the new copy was put in place.
+fn hand_over(state: &Mutex<AtExit>, target: Target, download: PathBuf) -> Result<(), String> {
+    // Held until the new version is on its way, so the app cannot close in between.
+    let mut state = at_exit(state);
+    if state.closed {
+        return Err(CLOSED.into());
+    }
     if install::after_exit(&target) {
-        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((target, download));
+        state.pending = Some((target, download));
         Ok(())
     } else {
         install::launch(&target, &download)
@@ -242,6 +281,18 @@ mod tests {
         assert_eq!(newer_version(Some("3.9.9".into()), "4.0.0"), None);
         assert_eq!(newer_version(Some("unknown".into()), "4.0.0"), None);
         assert_eq!(newer_version(None, "4.0.0"), None);
+    }
+
+    #[test]
+    fn an_update_ready_after_the_app_was_closed_does_not_start() {
+        let download = PathBuf::from("no-such-setup.exe");
+        for closed in [false, true] {
+            let state = Mutex::new(AtExit { closed, pending: None });
+            let installed = install(&state, Target::Installer, download.clone());
+            assert_eq!((installed.is_ok(), at_exit(&state).pending.is_some()), (!closed, !closed));
+            let state = Mutex::new(AtExit { closed, pending: None });
+            assert_eq!(hand_over(&state, Target::Installer, download.clone()).is_ok(), !closed);
+        }
     }
 
     #[test]

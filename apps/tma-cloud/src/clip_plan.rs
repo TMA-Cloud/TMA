@@ -28,6 +28,8 @@ pub fn on_network(path: &Path) -> bool {
 /// One entry of a FileGroupDescriptorW: a relative path inside the copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Described {
+    /// Its place in the block, by which the other app is asked for its contents.
+    pub index: usize,
     pub path: PathBuf,
     pub is_dir: bool,
     pub size: Option<u64>,
@@ -59,19 +61,23 @@ pub fn safe_relative(name: &str) -> Option<PathBuf> {
     (!path.as_os_str().is_empty()).then_some(path)
 }
 
+/// How many entries a FileGroupDescriptorW block says it has.
+pub fn count(bytes: &[u8]) -> usize {
+    u32_at(bytes, 0) as usize
+}
+
 /// Parse a FileGroupDescriptorW block; entries with unsafe names are dropped.
 pub fn file_group(bytes: &[u8]) -> Vec<Described> {
-    let count = u32_at(bytes, 0) as usize;
-    (0..count.min(10_000))
-        .map_while(|i| bytes.get(4 + i * DESCRIPTOR..4 + (i + 1) * DESCRIPTOR))
-        .filter_map(|d| {
+    (0..count(bytes).min(10_000))
+        .map_while(|index| Some((index, bytes.get(4 + index * DESCRIPTOR..4 + (index + 1) * DESCRIPTOR)?)))
+        .filter_map(|(index, d)| {
             let flags = u32_at(d, 0);
             let units: Vec<u16> = d[NAME_AT..].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
             let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
             let name = String::from_utf16_lossy(&units[..end]);
             let is_dir = flags & FD_ATTRIBUTES != 0 && u32_at(d, 36) & DIRECTORY != 0;
             let size = (flags & FD_FILESIZE != 0).then(|| (u64::from(u32_at(d, 64)) << 32) | u64::from(u32_at(d, 68)));
-            Some(Described { path: safe_relative(&name)?, is_dir, size })
+            Some(Described { index, path: safe_relative(&name)?, is_dir, size })
         })
         .collect()
 }
@@ -123,13 +129,25 @@ mod tests {
         block.extend(descriptor("..\\..\\evil.exe", 0, 0, 0));
         let entries = file_group(&block);
         assert_eq!(entries.len(), 3);
-        assert_eq!(entries[0], Described { path: "Report.pdf".into(), is_dir: false, size: Some(5_000_000_000) });
+        let report = Described { index: 0, path: "Report.pdf".into(), is_dir: false, size: Some(5_000_000_000) };
+        assert_eq!(entries[0], report);
         assert!(entries[1].is_dir);
         assert_eq!(entries[2].path, Path::new("Trip").join("day1.jpg"));
         // A count larger than the data stops at the data.
         let mut short = 9u32.to_le_bytes().to_vec();
         short.extend(descriptor("a.txt", 0, 0, 0));
         assert_eq!(file_group(&short).len(), 1);
+    }
+
+    /// Contents are asked for by place, so a dropped entry must not move the ones after it.
+    #[test]
+    fn entries_keep_their_place_in_the_block() {
+        let mut block = 2u32.to_le_bytes().to_vec();
+        block.extend(descriptor("..\\x", 0, 0, 0));
+        block.extend(descriptor("a.pdf", 0, 0, 0));
+        let entries = file_group(&block);
+        assert_eq!(entries.iter().map(|e| (e.index, e.path.as_path())).collect::<Vec<_>>(), [(1, Path::new("a.pdf"))]);
+        assert_eq!(count(&block), 2);
     }
 
     #[test]

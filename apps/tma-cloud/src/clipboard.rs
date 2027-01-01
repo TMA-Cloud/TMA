@@ -40,6 +40,7 @@ pub fn copied(paths: Paths, client: Client, items: Vec<FileItem>, cut: bool, not
     let total = items.len();
     // Taken at once, as any Ctrl+C does, so an older copy elsewhere cannot be pasted meanwhile.
     claim();
+    let claimed = sequence();
     if cut || items.is_empty() {
         notifier.info(format!("{} cut. Paste to move them.", label(total)));
         return;
@@ -87,8 +88,10 @@ pub fn copied(paths: Paths, client: Client, items: Vec<FileItem>, cut: bool, not
         if GENERATION.load(Ordering::SeqCst) != generation {
             return;
         }
-        match set_clipboard(&local) {
-            Ok(()) => {
+        match set_clipboard(&local, claimed) {
+            // Something was copied in another app since, and that is what the user wants to paste.
+            Ok(false) => {}
+            Ok(true) => {
                 OWN_SEQUENCE.store(sequence(), Ordering::SeqCst);
                 notifier.success(format!("{} copied. Paste here or in any app.", label(total)));
             }
@@ -255,11 +258,17 @@ fn clear_clipboard() -> bool {
     clipboard_win::Clipboard::new_attempts(10).is_ok_and(|_open| clipboard_win::raw::empty().is_ok())
 }
 
+/// Put `paths` on the clipboard, unless it changed since its sequence number was `since`:
+/// false, and nothing written.
 #[cfg(windows)]
-fn set_clipboard(paths: &[PathBuf]) -> Result<(), String> {
+fn set_clipboard(paths: &[PathBuf], since: u64) -> Result<bool, String> {
     let list: Vec<String> = paths.iter().map(|p| p.to_string_lossy().to_string()).collect();
     let _open = clipboard_win::Clipboard::new_attempts(10).map_err(|e| format!("Cannot use the clipboard: {e}"))?;
-    clipboard_win::raw::set_file_list(&list).map_err(|e| format!("Cannot use the clipboard: {e}"))
+    // Nobody else can write while it is open here.
+    if sequence() != since {
+        return Ok(false);
+    }
+    clipboard_win::raw::set_file_list(&list).map(|_| true).map_err(|e| format!("Cannot use the clipboard: {e}"))
 }
 
 /// The paths of files and folders copied in Explorer or another app.
@@ -302,7 +311,7 @@ fn clear_clipboard() -> bool {
 }
 
 #[cfg(not(windows))]
-fn set_clipboard(paths: &[PathBuf]) -> Result<(), String> {
+fn set_clipboard(paths: &[PathBuf], _since: u64) -> Result<bool, String> {
     // Other systems take file URIs from text; most file managers accept them.
     let uris: Vec<String> = paths.iter().map(|p| format!("file://{}", p.to_string_lossy())).collect();
     Err(format!("The files are in Cloud Drive at {}.", uris.join(" ")))

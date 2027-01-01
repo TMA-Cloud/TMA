@@ -2,8 +2,10 @@
 //! follows the server's save-only setting and drops cached listings when files
 //! change elsewhere.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 
 use tma_client::Client;
 
@@ -18,65 +20,117 @@ pub enum Status {
     Unavailable(String),
 }
 
+/// How far the latest start of the drive has come.
 #[derive(Default)]
-pub struct Drive {
-    status: Arc<Mutex<Status>>,
-    stop: Option<std::sync::mpsc::Sender<()>>,
-    /// The mounted drive's mode: 0 unknown, 1 save-only, 2 full access.
-    mode: Arc<AtomicU8>,
+struct Now {
+    /// Which start this is; a stop counts as one.
+    run: u64,
+    status: Status,
+    /// The mounted drive's mode, once the server said.
+    save_only: Option<bool>,
     /// The running drive, for paths into it and save-only exceptions.
-    core: Arc<Mutex<Option<Arc<tma_drive::Core>>>>,
+    core: Option<Arc<tma_drive::Core>>,
+    /// Dropped to stop this start's thread.
+    stop: Option<Sender<()>>,
+    /// Mounts of this and earlier starts that are not unmounted yet.
+    mounts: usize,
 }
 
-fn store_mode(mode: &AtomicU8, save_only: bool) {
-    mode.store(if save_only { 1 } else { 2 }, Ordering::Relaxed);
+/// The desktop app's Cloud Drive; every clone is the same one.
+#[derive(Clone, Default)]
+pub struct Drive(Arc<(Mutex<Now>, Condvar)>);
+
+/// One start of the drive. A stop does not wait for its thread, so that may still be
+/// mounting or unmounting when the next start is under way: what it reports then is ignored.
+#[derive(Clone)]
+struct Run {
+    drive: Drive,
+    id: u64,
 }
 
-fn set(status: &Arc<Mutex<Status>>, value: Status) {
-    *status.lock().unwrap_or_else(|e| e.into_inner()) = value;
+impl Run {
+    /// Report how far this start has come; nothing happens once there was another start or a stop.
+    fn update(&self, change: impl FnOnce(&mut Now)) {
+        let mut now = self.drive.now();
+        if now.run == self.id {
+            change(&mut now);
+        }
+    }
+
+    fn set(&self, status: Status) {
+        self.update(|now| now.status = status);
+    }
+
+    /// Count a mount until the guard drops; `None` when this start is no longer wanted.
+    fn mounting(&self) -> Option<Counted> {
+        let mut now = self.drive.now();
+        (now.run == self.id).then(|| {
+            now.mounts += 1;
+            Counted(self.drive.clone())
+        })
+    }
+}
+
+struct Counted(Drive);
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.now().mounts -= 1;
+        self.0.0.1.notify_all();
+    }
 }
 
 impl Drive {
+    fn now(&self) -> MutexGuard<'_, Now> {
+        self.0.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// End the start under way, if any, and begin the next at `status`.
+    fn begin(&self, status: Status) -> (Run, Receiver<()>) {
+        let (stop, stopped) = channel();
+        let mut now = self.now();
+        drop(now.stop.take());
+        *now = Now { run: now.run + 1, status, stop: Some(stop), mounts: now.mounts, ..Now::default() };
+        (Run { drive: self.clone(), id: now.run }, stopped)
+    }
+
     pub fn status(&self) -> Status {
-        self.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.now().status.clone()
     }
 
     /// A handle for finding items in the drive from background work.
     pub fn paths(&self) -> Paths {
-        Paths { status: self.status.clone(), core: self.core.clone() }
+        Paths(self.clone())
     }
 
     /// Whether the mounted drive is save-only, as the administrator set it.
     pub fn save_only(&self) -> Option<bool> {
-        match self.mode.load(Ordering::Relaxed) {
-            1 => Some(true),
-            2 => Some(false),
-            _ => None,
-        }
+        self.now().save_only
     }
 
-    pub fn start(&mut self, client: &Client, ctx: egui::Context) {
-        self.stop();
-        let (tx, rx) = std::sync::mpsc::channel::<()>();
-        self.stop = Some(tx);
-        let status = self.status.clone();
-        set(&status, Status::Starting);
-        let (client, mode, core) = (client.clone(), self.mode.clone(), self.core.clone());
-        mode.store(0, Ordering::Relaxed);
+    pub fn start(&self, client: &Client, ctx: egui::Context) {
+        let (run, stopped) = self.begin(Status::Starting);
+        let (client, thread_run) = (client.clone(), run.clone());
         let spawned = std::thread::Builder::new().name("cloud-drive".into()).spawn(move || {
-            run(client, &status, &mode, &core, &rx);
+            serve(client, &thread_run, &stopped);
             ctx.request_repaint();
         });
         if let Err(err) = spawned {
-            set(&self.status, Status::Failed(err.to_string()));
+            run.set(Status::Failed(err.to_string()));
         }
     }
 
-    pub fn stop(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-        set(&self.status, Status::Off);
+    /// Have the drive send what it holds and unmount, without waiting for it.
+    pub fn stop(&self) {
+        self.begin(Status::Off);
+    }
+
+    /// Wait until every stopped drive is unmounted, but no longer than `limit`: a thread
+    /// cannot be joined with a time limit, so each mount is counted instead.
+    /// False when time ran out.
+    pub fn wait_unmounted(&self, limit: Duration) -> bool {
+        let waited = self.0.1.wait_timeout_while(self.now(), limit, |now| now.mounts > 0);
+        !waited.unwrap_or_else(|e| e.into_inner()).1.timed_out()
     }
 }
 
@@ -89,27 +143,19 @@ pub enum NoPath {
 
 /// Finds items inside the mounted drive; cheap to clone and send.
 #[derive(Clone)]
-pub struct Paths {
-    status: Arc<Mutex<Status>>,
-    core: Arc<Mutex<Option<Arc<tma_drive::Core>>>>,
-}
+pub struct Paths(Drive);
 
 impl Paths {
     /// The mounted drive's core, while there is one.
     pub fn core(&self) -> Option<Arc<tma_drive::Core>> {
-        self.core.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.0.now().core.clone()
     }
 
     /// An item's path in the mounted drive, from its server folder names and name.
     /// Other apps may read it for `time` even in save-only mode: the user opened or
     /// copied it from TMA Cloud on purpose.
-    pub fn local_path(
-        &self,
-        folders: &[String],
-        name: &str,
-        time: std::time::Duration,
-    ) -> Result<std::path::PathBuf, NoPath> {
-        let Status::Mounted(point) = self.status.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+    pub fn local_path(&self, folders: &[String], name: &str, time: Duration) -> Result<std::path::PathBuf, NoPath> {
+        let Status::Mounted(point) = self.0.status() else {
             return Err(NoPath::NotConnected);
         };
         let core = self.core().ok_or(NoPath::NotConnected)?;
@@ -124,14 +170,14 @@ impl Paths {
     /// there. Windows: a file the server renamed keeps its old name in the drive while
     /// a program holds it open, so it is found by `id`, and other apps may read it for `time`.
     #[cfg_attr(not(windows), expect(unused_variables, reason = "only Cloud Files can lag behind a rename"))]
-    pub fn locate(&self, path: &std::path::Path, id: &str, time: std::time::Duration) -> Option<std::path::PathBuf> {
+    pub fn locate(&self, path: &std::path::Path, id: &str, time: Duration) -> Option<std::path::PathBuf> {
         if path.exists() {
             return Some(path.to_path_buf());
         }
         #[cfg(windows)]
         {
             let found = tma_drive::cloud_files::find(path.parent()?, id)?;
-            let Status::Mounted(point) = self.status.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            let Status::Mounted(point) = self.0.status() else {
                 return None;
             };
             let rest = found.strip_prefix(crate::host::drive_root(&point)).ok()?;
@@ -148,7 +194,7 @@ impl Paths {
     /// list each folder on the way. Cloud Files never lists for this app's own process,
     /// so there the drive fills them in itself. Blocking; the listings come from the server.
     pub fn reveal(&self, path: &std::path::Path) {
-        let Status::Mounted(point) = self.status.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
+        let Status::Mounted(point) = self.0.status() else { return };
         let Ok(rest) = path.strip_prefix(crate::host::drive_root(&point)) else { return };
         if let Some(core) = self.core() {
             let parts: Vec<String> = rest
@@ -218,16 +264,10 @@ fn mount(core: Arc<tma_drive::Core>) -> Result<(String, Guard), Status> {
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-fn run(
-    client: Client,
-    status: &Arc<Mutex<Status>>,
-    mode: &Arc<AtomicU8>,
-    slot: &Arc<Mutex<Option<Arc<tma_drive::Core>>>>,
-    rx: &std::sync::mpsc::Receiver<()>,
-) {
+fn serve(client: Client, run: &Run, stopped: &Receiver<()>) {
     // FUSE and NFS keep open files here; Cloud Files streams and never uses it.
     let Some(staging) = dirs::cache_dir().map(|d| d.join(crate::profile::name()).join("drive")) else {
-        set(status, Status::Failed("No folder for the drive's open files".into()));
+        run.set(Status::Failed("No folder for the drive's open files".into()));
         return;
     };
     let backend: Arc<dyn tma_drive::Backend> = Arc::new(tma_drive::ClientBackend::new(client.clone()));
@@ -239,7 +279,7 @@ fn run(
             None => core,
         }),
         Err(err) => {
-            set(status, Status::Failed(err.to_string()));
+            run.set(Status::Failed(err.to_string()));
             return;
         }
     };
@@ -247,51 +287,102 @@ fn run(
     let save_only = backend.save_only();
     core.deny_read.store(save_only.as_ref().copied().unwrap_or(true), Ordering::Relaxed);
     if let Ok(save_only) = save_only {
-        store_mode(mode, save_only);
+        run.update(|now| now.save_only = Some(save_only));
     }
+    // Signed out or closed while the server was slow to answer: nothing to mount any more.
+    let Some(counted) = run.mounting() else { return };
     let (point, mounted) = match mount(core.clone()) {
         Ok(m) => m,
         Err(err) => {
-            set(status, err);
+            run.set(err);
             return;
         }
     };
     log::info!("Cloud Drive mounted at {point}");
-    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(core.clone());
-    set(status, Status::Mounted(point));
+    run.update(|now| {
+        now.core = Some(core.clone());
+        now.status = Status::Mounted(point);
+    });
     let events_core = core.clone();
     // A change made anywhere (web, another device) shows up in the drive at once.
     let _events = tma_client::events::subscribe(&client, Arc::new(move |_| events_core.changed_elsewhere()));
     let polling = Arc::new(AtomicBool::new(true));
-    let (poll_core, poll_flag, poll_mode) = (core.clone(), polling.clone(), mode.clone());
+    let (poll_core, poll_flag, poll_run) = (core.clone(), polling.clone(), run.clone());
     let _ = std::thread::Builder::new().name("drive-mode".into()).spawn(move || {
         while poll_flag.load(Ordering::Relaxed) {
             for _ in 0..60 {
                 if !poll_flag.load(Ordering::Relaxed) {
                     return;
                 }
-                std::thread::sleep(std::time::Duration::from_secs(1));
+                std::thread::sleep(Duration::from_secs(1));
             }
             if let Ok(save_only) = poll_core.backend().save_only() {
                 poll_core.deny_read.store(save_only, Ordering::Relaxed);
-                store_mode(&poll_mode, save_only);
+                poll_run.update(|now| now.save_only = Some(save_only));
             }
         }
     });
-    let _ = rx.recv();
+    // Ends when the start's other end is dropped.
+    let _ = stopped.recv();
     polling.store(false, Ordering::Relaxed);
-    *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
     drop(mounted);
+    drop(counted);
     log::info!("Cloud Drive unmounted");
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-fn run(
-    _client: Client,
-    status: &Arc<Mutex<Status>>,
-    _mode: &Arc<AtomicU8>,
-    _slot: &Arc<Mutex<Option<Arc<tma_drive::Core>>>>,
-    _rx: &std::sync::mpsc::Receiver<()>,
-) {
-    set(status, Status::Unavailable("Cloud Drive is not available on this system.".into()));
+fn serve(_client: Client, run: &Run, _stopped: &Receiver<()>) {
+    run.set(Status::Unavailable("Cloud Drive is not available on this system.".into()));
+}
+
+#[cfg(test)]
+impl Drive {
+    /// A mount that lasts until the returned guard drops.
+    pub fn mounted_for_test(&self) -> impl Send + use<> {
+        self.begin(Status::Starting).0.mounting()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Signed out while the first drive was still mounting, then signed in again.
+    #[test]
+    fn an_older_start_changes_nothing() {
+        let drive = Drive::default();
+        let (old, stopped) = drive.begin(Status::Starting);
+        drive.stop();
+        assert!(stopped.recv().is_err(), "the thread is told to stop");
+        old.set(Status::Mounted("old".into()));
+        assert_eq!(drive.status(), Status::Off);
+        assert!(old.mounting().is_none(), "nothing is mounted for someone who left");
+
+        let (new, _stopped) = drive.begin(Status::Starting);
+        old.set(Status::Failed("old".into()));
+        assert_eq!(drive.status(), Status::Starting);
+        new.set(Status::Mounted("new".into()));
+        new.update(|now| now.save_only = Some(true));
+        old.update(|now| *now = Now::default());
+        assert_eq!((drive.status(), drive.save_only()), (Status::Mounted("new".into()), Some(true)));
+    }
+
+    #[test]
+    fn closing_waits_for_every_mount_but_not_for_ever() {
+        let drive = Drive::default();
+        let short = Duration::from_millis(20);
+        assert!(drive.wait_unmounted(Duration::ZERO), "no drive, no wait");
+        let first = drive.begin(Status::Starting).0.mounting();
+        // Signing in again does not forget the drive that is still sending its files.
+        let second = drive.begin(Status::Starting).0.mounting();
+        drive.stop();
+        drop(second);
+        assert!(!drive.wait_unmounted(short));
+        let unmounting = std::thread::spawn(move || {
+            std::thread::sleep(short);
+            drop(first);
+        });
+        assert!(drive.wait_unmounted(Duration::from_secs(30)));
+        assert!(unmounting.join().is_ok());
+    }
 }

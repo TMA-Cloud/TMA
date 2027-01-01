@@ -148,12 +148,13 @@ pub fn read_all(limit: u64) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
     if entries.iter().filter_map(|e| e.size).fold(0, u64::saturating_add) > limit {
         return Err(too_large());
     }
-    let only = entries.len() == 1;
+    let only = clip_plan::count(&block) == 1;
     let mut files = Vec::new();
     let mut read = 0u64;
-    for (index, entry) in entries.iter().enumerate().filter(|(_, e)| !e.is_dir) {
+    for entry in entries.iter().filter(|e| !e.is_dir) {
         let left = limit - read;
-        let bytes = read_contents(&data, contents, index as i32, only, entry.size, left)?.ok_or_else(too_large)?;
+        let bytes =
+            read_contents(&data, contents, entry.index as i32, only, entry.size, left)?.ok_or_else(too_large)?;
         read += bytes.len() as u64;
         files.push((entry.path.clone(), bytes));
     }

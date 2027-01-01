@@ -1,15 +1,14 @@
 //! The desktop host: the session lives in the OS credential store, links open
 //! in the default browser, and the app reports presence to the server.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use tma_client::Client;
 use tma_core::api::{FileItem, User};
 use tma_ui::{Host, HostKind, SavedSession, Tasks};
 
+use crate::closing::Closing;
 use crate::drive::{Drive, Status};
 use crate::notify_ui::Notifier;
+use crate::presence::{self, Presence};
 
 /// What to open for the drive: "Z:\\" on Windows, the mount folder elsewhere.
 pub fn drive_root(point: &str) -> String {
@@ -21,32 +20,20 @@ fn drive_label(point: &str) -> &str {
     std::path::Path::new(point).file_name().and_then(|n| n.to_str()).unwrap_or(point)
 }
 
-const HEARTBEAT_SECS: u64 = 60;
-
 pub struct DesktopHost {
     pub server: Option<String>,
     pub client_id: String,
-    heartbeat_stop: Option<Arc<AtomicBool>>,
+    presence: Presence,
     drive: Drive,
 }
 
 impl DesktopHost {
-    pub fn new(server: Option<String>, client_id: String) -> Self {
-        Self { server, client_id, heartbeat_stop: None, drive: Drive::default() }
+    pub fn new(server: Option<String>, client_id: String, closing: &Closing) -> Self {
+        Self { server, client_id, presence: closing.presence.clone(), drive: closing.drive.clone() }
     }
 
     fn entry(server: &str) -> Option<keyring_core::Entry> {
         keyring_core::Entry::new(crate::profile::name(), server).ok()
-    }
-}
-
-fn platform() -> &'static str {
-    if cfg!(windows) {
-        "windows"
-    } else if cfg!(target_os = "macos") {
-        "macos"
-    } else {
-        "linux"
     }
 }
 
@@ -98,37 +85,23 @@ impl Host for DesktopHost {
 
     fn signed_in(&mut self, client: &Client, _user: &User, tasks: &Tasks) {
         self.drive.start(client, tasks.ctx().clone());
-        if let Some(stop) = self.heartbeat_stop.take() {
-            stop.store(true, Ordering::Relaxed);
-        }
-        let stop = Arc::new(AtomicBool::new(false));
-        self.heartbeat_stop = Some(stop.clone());
+        let heartbeat = self.presence.start();
         // Stops with the heartbeat at sign-out; the next sign-in starts a new one.
         // The demo copy never updates itself: it would replace the real install.
         if !crate::profile::is_demo() {
-            crate::update::watch(client.clone(), Notifier::new(tasks), stop.clone());
+            crate::update::watch(client.clone(), Notifier::new(tasks), heartbeat.stop.clone());
         }
         let (client, client_id, notifier) = (client.clone(), self.client_id.clone(), Notifier::new(tasks));
         tma_client::rt::spawn(async move {
-            while !stop.load(Ordering::Relaxed) {
-                if let Err(err) = client.client_heartbeat(env!("CARGO_PKG_VERSION"), platform(), &client_id).await
-                    && err.is_unauthorized()
-                {
-                    if !stop.load(Ordering::Relaxed) {
-                        notifier.apply(tma_ui::session_ended(stop));
-                    }
-                    return;
-                }
-                tma_client::rt::sleep(std::time::Duration::from_secs(HEARTBEAT_SECS)).await;
+            if heartbeat.run(&client, &client_id, presence::EVERY).await {
+                notifier.apply(tma_ui::session_ended(heartbeat.stop.clone()));
             }
         });
     }
 
     fn signed_out(&mut self) {
+        self.presence.stop();
         self.drive.stop();
-        if let Some(stop) = self.heartbeat_stop.take() {
-            stop.store(true, Ordering::Relaxed);
-        }
     }
 
     fn settings_title(&self) -> Option<&'static str> {
