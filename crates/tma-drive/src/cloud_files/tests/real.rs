@@ -234,7 +234,9 @@ impl Drive {
             println!("skipped: no Cloud Files folder can be made here");
             return None;
         }
-        let dir = Dir::new();
+        let mut dir = Dir::new();
+        // As the drive spells its folder: GitHub's machines name their temporary one `RUNNER~1`.
+        dir.0 = cfapi::long_name(&dir.0);
         let cloud = Cloud::new(format!("test-{}", uuid::Uuid::new_v4().simple()));
         for (path, text) in items {
             let (folder, name) = path.rsplit_once('\\').unwrap_or(("", path));
@@ -260,9 +262,13 @@ impl Drive {
     }
 
     pub fn start(&mut self) {
+        self.start_at(&self.at(""));
+    }
+
+    /// Start with the drive's folder spelled as `folder`.
+    pub fn start_at(&mut self, folder: &Path) {
         let core = Arc::new(Core::new(self.cloud.clone(), self.dir.0.join("staging"), true).unwrap());
         self.cloud.drive(&core);
-        let folder = self.at("");
         let _turn = turn();
         let mount = || cloud_files::mount(core.clone(), "TMA Drive Test", folder.to_str());
         // Windows sometimes fails to register one while it registers another.

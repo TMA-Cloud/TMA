@@ -1,6 +1,7 @@
 //! What only shows on a real Cloud Files folder.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -35,6 +36,24 @@ fn text_added_to_the_end_of_a_file_is_sent() {
     assert_eq!(drive.go("read", "a.txt", ""), "one");
     drive.go("append", "a.txt", " more");
     assert_eq!(drive.agree()["a.txt"], text("one more"));
+}
+
+#[test]
+fn a_drive_whose_folder_is_given_by_its_short_name_works() {
+    let Some(mut drive) = Drive::new(&[("P\\a.txt", "one")]) else { return };
+    let mut ask = std::process::Command::new("cmd");
+    let said = ask.args(["/c", "for", "%I", "in", "(.)", "do", "@echo", "%~sI"]).current_dir(drive.at("")).output();
+    let short = PathBuf::from(String::from_utf8(said.unwrap().stdout).unwrap().trim());
+    if !short.to_string_lossy().contains('~') {
+        println!("skipped: this disk has no short names");
+        return;
+    }
+    drive.mounted = None;
+    drive.start_at(&short);
+    assert_eq!(drive.go("read", "P\\a.txt", ""), "one");
+    drive.go("write", "P\\b.txt", "two");
+    let tree = drive.agree();
+    assert_eq!((&tree["P\\a.txt"], &tree["P\\b.txt"]), (&text("one"), &text("two")));
 }
 
 #[test]

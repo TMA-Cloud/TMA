@@ -2,12 +2,16 @@
 //! nothing downloads and no app holding the file is in the way.
 #![expect(unsafe_code, reason = "reads placeholder state through the cldapi C API")]
 
+use std::ffi::OsString;
 use std::mem::{offset_of, size_of};
-use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::ffi::OsStringExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::{ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT, ERROR_NOT_A_CLOUD_FILE, HANDLE};
+use windows::Win32::Foundation::{
+    ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT, ERROR_INVALID_FUNCTION, ERROR_NOT_A_CLOUD_FILE, HANDLE,
+};
 use windows::Win32::Storage::CloudFilters::{
     CF_IN_SYNC_STATE_IN_SYNC, CF_PIN_STATE, CF_PIN_STATE_PINNED, CF_PIN_STATE_UNPINNED, CF_PLACEHOLDER_INFO_STANDARD,
     CF_PLACEHOLDER_STANDARD_INFO, CF_PLACEHOLDER_STATE_PARTIAL, CF_SET_IN_SYNC_FLAG_NONE, CF_SYNC_ROOT_BASIC_INFO,
@@ -15,7 +19,8 @@ use windows::Win32::Storage::CloudFilters::{
     CfSetInSyncState,
 };
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_TAG_INFO, FileAttributeTagInfo, GetFileInformationByHandleEx, MOVE_FILE_FLAGS, MoveFileExW,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FileAttributeTagInfo, GetFileInformationByHandleEx,
+    GetLongPathNameW, MOVE_FILE_FLAGS, MoveFileExW,
 };
 use windows::core::HSTRING;
 
@@ -109,6 +114,22 @@ fn at_any_length(path: &Path) -> std::io::Result<HSTRING> {
     })
 }
 
+/// `path` without short names such as `RUNNER~1`, which Windows never uses when it asks for a file.
+pub fn long_name(path: &Path) -> PathBuf {
+    let short = HSTRING::from(path);
+    let mut name = vec![0u16; 1024];
+    loop {
+        // SAFETY: `short` is NUL-terminated and the buffer writable for its whole length, both for the call.
+        let len = unsafe { GetLongPathNameW(&short, Some(&mut name)) } as usize;
+        match len {
+            0 => return path.to_path_buf(),
+            // Too long for the buffer: that is the length needed.
+            _ if len >= name.len() => name.resize(len + 1, 0),
+            _ => return PathBuf::from(OsString::from_wide(&name[..len])),
+        }
+    }
+}
+
 /// Rename an item unless something has the new name: the standard library's rename puts it in
 /// the place of a file that a program made there a moment ago.
 pub fn rename_to_free(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -157,6 +178,13 @@ pub fn state(path: &Path) -> std::io::Result<Option<State>> {
     match result {
         Ok(()) => {}
         Err(err) if err.code() == ERROR_NOT_A_CLOUD_FILE.to_hresult() => return Ok(None),
+        // Nothing answers on a disk that Cloud Files is not running on yet; a placeholder shows there as what it is.
+        Err(err)
+            if err.code() == ERROR_INVALID_FUNCTION.to_hresult()
+                && file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 =>
+        {
+            return Ok(None);
+        }
         Err(err) => return Err(std::io::Error::other(err)),
     }
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();

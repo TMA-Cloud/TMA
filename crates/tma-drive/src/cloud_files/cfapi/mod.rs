@@ -14,7 +14,7 @@ pub use connect::{Connection, Handler, Request, connect};
 pub use identity::{FileId, file_id, find_file};
 pub use placeholder::{Handle, Metadata, NewPlaceholder, Update, create};
 pub use root::{RootSpec, active_roots, current_user_sid, is_supported, register, registered_path, unregister};
-pub use state::{Pin, State, is_populated, is_root, mark_in_sync, rename_to_free, state};
+pub use state::{Pin, State, is_populated, is_root, long_name, mark_in_sync, rename_to_free, state};
 
 use windows::Win32::Foundation::{
     NTSTATUS, STATUS_CLOUD_FILE_ACCESS_DENIED, STATUS_CLOUD_FILE_IN_USE, STATUS_CLOUD_FILE_INVALID_REQUEST,
