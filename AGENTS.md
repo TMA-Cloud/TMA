@@ -168,8 +168,9 @@ Layers: `routes → services / models → storage / crypto / util / config`.
   Colour fades use `widgets::ease`; what moves or resizes uses `widgets::glide`, which
   stands still under Reduce motion. A hand-placed icon uses `icons::glyph`.
 - **`tests/apps/feel.rs` tries every control** on the screens it walks (hover, press,
-  focus, size, name) and `contrast.rs` measures the text drawn there in both themes.
-  Add new screens and dialogs to it. A dialog takes its width from `widgets::dialog_width`,
+  focus, size, name), `contrast.rs` measures the text drawn there in both themes, and
+  `neat.rs` finds text that is cut off or lies over other text on a phone.
+  Add new screens and dialogs to them. A dialog takes its width from `widgets::dialog_width`,
   so it fits a phone.
 - **Pointers come from `cursors.rs`**: the app's own artwork replaces system
   cursors (CSS on the web; Win32, X11 Render or NSCursor in the desktop app,
@@ -183,7 +184,8 @@ Layers: `routes → services / models → storage / crypto / util / config`.
 - **`tests/apps/` clicks through the interface as both apps** (web and desktop)
   against an in-memory server, with no window. A feature, or a difference between
   the two apps, gets its test there; the API client's transfers are tested in
-  `crates/tma-client/tests/`.
+  `crates/tma-client/tests/`. Wait for what only the answer puts on screen (`see`, `see_gone`,
+  `loaded`), never for a number of frames: CI is slower than your computer.
 
 ## crates/tma-drive
 
@@ -191,13 +193,13 @@ Layers: `routes → services / models → storage / crypto / util / config`.
   files, save-only mode, create-empty-then-write and temp-then-rename saves) and
   is tested with an in-memory backend. FUSE and NFS only translate calls.
   `core/scratch.rs` keeps editors' scratch and backup files local, so an Office
-  save replaces the document under its id; Cloud Files does the same in `filter.rs`.
+  save replaces the document under its id; Cloud Files does the same in `renames.rs`.
 - `cloud_files/` (Windows) is a sync engine instead: placeholders download on
   open, a watcher uploads local changes, and server events resync folders that
   have been browsed. What to change is planned in the pure `sync_plan.rs`.
   Downloads stream straight into the placeholder; nothing is staged on disk.
   Windows never calls the engine for its own process, so drive it from another
-  process when testing (the `mount_test` example does).
+  process when testing (`cloud_files/tests/real.rs` and the `mount_test` example do).
 - `cloud_files/cfapi/` is our own thin layer over Cloud Files (cldapi and the
   WinRT sync-root manager) through Microsoft's `windows` crate. Every Windows
   callback is caught and always answered: a panic there aborts the app.

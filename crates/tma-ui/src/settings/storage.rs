@@ -55,8 +55,10 @@ pub fn show(main: &mut Main, ui: &mut egui::Ui, tasks: &Tasks) {
         });
         return;
     }
+    // Until the server has answered, whoever looks may be the one who sets it up.
+    let Some(configured) = main.instance.storage_configured else { return };
     ui.add_space(8.0);
-    if !main.instance.storage_configured {
+    if !configured {
         parts::note(
             ui,
             Tone::Warning,
@@ -356,7 +358,7 @@ fn test_or_save(main: &mut Main, tasks: &Tasks, test: bool, configured: bool, ve
                     main.settings.forms.bucket_result = None;
                     main.settings.storage = Some(summary);
                     main.settings.open.remove("bucket");
-                    main.instance.storage_configured = true;
+                    main.instance.storage_configured = Some(true);
                     toasts.success("Storage connected");
                 }
                 Err(err) => main.settings.forms.bucket_result = Some(CheckResult::failed(&err)),

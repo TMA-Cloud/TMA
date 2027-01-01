@@ -264,10 +264,7 @@ fn header(app: &mut App, root: &mut egui::Ui) {
 fn storage_banner(app: &mut App, ui: &mut egui::Ui) {
     let t = app.t;
     let Screen::Main(main) = &mut app.screen else { return };
-    if main.instance.storage_configured
-        || main.section == Section::Settings
-        || main.instance.max_upload == 0 && !main.instance.is_first_user
-    {
+    if main.instance.storage_configured != Some(false) || main.section == Section::Settings {
         return;
     }
     let mut set_up = false;

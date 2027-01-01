@@ -281,7 +281,9 @@ impl Window {
 
     /// Run frames until `check` holds; requests are answered in the background meanwhile.
     pub fn until(&mut self, what: &str, check: impl Fn(&Self) -> bool) {
-        for _ in 0..600 {
+        // By the clock: on a busy computer an answer takes longer than any number of frames.
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_secs(20) {
             if check(self) {
                 return;
             }
@@ -298,6 +300,11 @@ impl Window {
 
     pub fn see_gone(&mut self, text: &str) {
         self.until(&format!("{text:?} going away"), |w| !w.shows(text));
+    }
+
+    /// Wait for what the page or dialog said it is loading.
+    pub fn loaded(&mut self) {
+        self.until("the answers", |w| !w.shows("Loading") && !w.shows("Scanning"));
     }
 
     fn press(&mut self, at: Pos2, button: PointerButton, modifiers: Modifiers) {

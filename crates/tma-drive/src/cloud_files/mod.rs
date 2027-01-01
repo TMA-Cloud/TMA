@@ -186,6 +186,7 @@ pub fn mount(core: Arc<Core>, label: &str, at: Option<&str>) -> Result<Mounted, 
         None => default_mount_point().ok_or("No profile folder to put TMA Cloud in")?,
     };
     std::fs::create_dir_all(&folder).map_err(|e| format!("Cannot create {}: {e}", folder.display()))?;
+    let folder = cfapi::long_name(&folder);
     // Without an answer the folder cannot be told from another account's, which would be set aside.
     let account = core.backend().account().map_err(|e| format!("Cannot tell whose drive this is: {e}"))?;
     let account = if account.is_empty() { "default".into() } else { account };

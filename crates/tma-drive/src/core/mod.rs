@@ -288,7 +288,8 @@ impl Core {
         lock(&self.dirs).forget(root);
     }
 
-    #[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "only Cloud Files keeps more there"))]
+    /// Only Cloud Files keeps more there, and the FUSE tests look into it.
+    #[cfg(all(feature = "mount", any(windows, all(test, target_os = "linux"))))]
     pub(crate) fn staging(&self) -> &std::path::Path {
         &self.staging
     }

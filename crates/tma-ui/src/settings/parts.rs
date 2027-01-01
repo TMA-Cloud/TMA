@@ -200,13 +200,15 @@ pub fn count_header(ui: &mut egui::Ui, text: &str, loading: bool) -> bool {
 pub fn count_header_with(ui: &mut egui::Ui, text: &str, loading: bool, own: impl FnOnce(&mut egui::Ui)) -> bool {
     let mut refresh = false;
     ui.horizontal(|ui| {
-        ui.label(widgets::muted(ui, text));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             own(ui);
-            let label = if loading { "Refreshing…" } else { "Refresh" };
             refresh = ui
-                .add_enabled(!loading, widgets::Button::secondary(format!("{}  {label}", ph::ARROWS_CLOCKWISE)))
+                .add_enabled(!loading, widgets::Button::secondary(format!("{}  Refresh", ph::ARROWS_CLOCKWISE)))
                 .clicked();
+            // The words get what the buttons leave, so on a phone they wrap instead of lying under them.
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(widgets::muted(ui, text)).wrap());
+            });
         });
     });
     refresh

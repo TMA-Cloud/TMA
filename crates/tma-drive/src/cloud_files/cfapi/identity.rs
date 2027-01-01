@@ -19,11 +19,14 @@ use super::state::open;
 
 /// The number of a file or folder. It stays the same under another name, and a new file never
 /// gets the one of a deleted file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FileId([u8; 16]);
 
 pub fn file_id(path: &Path) -> std::io::Result<FileId> {
-    let file = open(path)?;
+    id_of(&open(path)?)
+}
+
+pub(super) fn id_of(file: &std::fs::File) -> std::io::Result<FileId> {
     let mut info = FILE_ID_INFO::default();
     // SAFETY: `info` is a writable FILE_ID_INFO of the size passed, and the handle is open
     // for as long as `file` lives.

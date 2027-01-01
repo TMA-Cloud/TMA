@@ -45,7 +45,8 @@ fn folders_are_made_and_items_renamed() {
         window.key(Modifiers::COMMAND, Key::A);
         window.type_text("Drafts");
         window.key(Modifiers::NONE, Key::Enter);
-        window.see_gone("Create");
+        // The name is on screen in the dialog too, until the server has answered.
+        window.see_gone("Cancel");
         window.see("Drafts");
         assert_eq!(server.sent("POST /api/files/folder"), [json!({ "name": "Drafts", "parentId": "folder" })]);
 
@@ -54,6 +55,7 @@ fn folders_are_made_and_items_renamed() {
         // The extension stays out of the selection, so typing keeps it.
         window.type_text("Scheme");
         window.key(Modifiers::NONE, Key::Enter);
+        window.see_gone("Cancel");
         window.see("Scheme.docx");
         assert_eq!(server.sent("POST /api/files/rename"), [json!({ "id": "inner", "name": "Scheme.docx" })]);
     }

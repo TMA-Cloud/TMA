@@ -44,6 +44,8 @@ fn new_backup_codes_take_a_code() {
     window.click("Settings");
     window.click("Security");
     window.click("Manage");
+    // This line moves the button down when it comes.
+    window.see("4 backup codes remaining");
     window.click("Regenerate backup codes");
     window.see("Your current ones will stop working");
     window.click("Regenerate");
@@ -113,11 +115,43 @@ fn settings_that_do_not_come_can_be_asked_for_again() {
         server.state().refused = vec![request];
         window.click(page);
         window.see(told);
+        if page == "Administration" {
+            // The totals above move the button when they come.
+            window.see("Unavailable");
+        }
         window.frames(20);
         let asked = server.sent(request).len();
         server.state().refused.clear();
         press(&mut window, if page == "Storage" { "Try again: Maximum upload size" } else { "Try again" });
         window.until("the question", |_| server.sent(request).len() == asked + 1);
         window.see(loaded);
+    }
+}
+
+/// On a slow connection the page can be open before the app knows that this is the first user.
+#[test]
+fn storage_opened_before_the_first_user_is_known_still_loads() {
+    let server = Server::start();
+    server.state().held = vec!["GET /api/user/signup-status"];
+    let mut window = Window::signed_in(HostKind::Web, &server);
+    window.click("Settings");
+    window.click("Storage");
+    window.see("of 1 GB used");
+    assert!(!window.shows("Storage bucket"), "only the first user sets it up");
+    assert!(!window.shows("set up yet") && !window.shows("Your admin"), "nothing is known about either yet");
+    server.state().held.clear();
+    window.see("a-long-account-name");
+}
+
+#[test]
+fn a_member_is_told_when_storage_is_not_set_up() {
+    for storage in [false, true] {
+        let server = Server::start();
+        (server.state().storage, server.state().first_user) = (storage, false);
+        let mut window = Window::signed_in(HostKind::Web, &server);
+        window.click("Settings");
+        window.click("Storage");
+        window.see("Your admin manages storage limits");
+        assert_eq!(window.shows("Storage isn't set up yet"), !storage);
     }
 }

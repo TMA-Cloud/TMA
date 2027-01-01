@@ -40,7 +40,19 @@ impl Shared {
                         self.see_renamed(from, &path);
                     }
                 }
-                EventKind::Remove(_) => self.note_missing(&path),
+                EventKind::Remove(_) => {
+                    self.note_missing(&path);
+                    *lock(&self.renamed_from) = Some(path.clone());
+                }
+                // So Windows tells of a move to another folder. The file may never have been seen
+                // before that. It asked about a placeholder.
+                EventKind::Create(_) => {
+                    if let Some(from) = renamed_from.as_ref().filter(|from| from.file_name() == path.file_name())
+                        && local::stamp(&path).is_none()
+                    {
+                        self.see_renamed(from, &path);
+                    }
+                }
                 _ => {}
             }
             if path.is_dir() {

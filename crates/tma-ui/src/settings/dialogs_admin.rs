@@ -219,7 +219,7 @@ fn users_list(
                 let sub = owner.is_some();
                 users_table::row(ui, &cols, sub, |ui, col| match col {
                     Col::User => users_table::identity(ui, user, sub),
-                    Col::Storage => users_table::storage(ui, user, sub),
+                    Col::Storage => users_table::storage(ui, user, sub, cols.stacked),
                     Col::Limit if sub => {
                         let t = widgets::tokens(ui);
                         ui.label(RichText::new("Inherited").size(12.0).color(t.label_tertiary));

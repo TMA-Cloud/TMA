@@ -125,6 +125,8 @@ fn two_factor_on_a_phone_is_neat() {
         let server = Server::start();
         let mut window = Window::signed_in(HostKind::Web, &server);
         window.click("Settings");
+        // It moves the pages below it down when it comes.
+        window.see("Administration");
         window.click("Security");
         press(&mut window, "Manage");
         window.resize(width, 760.0);
@@ -144,6 +146,7 @@ fn two_factor_on_a_phone_is_neat() {
         window.key(egui::Modifiers::NONE, egui::Key::Escape);
         window.frames(10);
         press(&mut window, "Manage");
+        window.see("Turn off");
         look(&mut window, width, "two-factor is on", &mut found);
         for screen in ["Regenerate backup codes", "Turn off"] {
             press(&mut window, screen);
@@ -198,10 +201,42 @@ fn settings_on_a_phone_are_neat() {
             wide(&mut window, page);
             window.frames(20);
             press(&mut window, opens);
+            window.loaded();
             window.resize(room, 3000.0);
             look(&mut window, room, opens, &mut found);
             window.key(egui::Modifiers::NONE, egui::Key::Escape);
         }
+    }
+    report(&found);
+}
+
+/// The lists before they are there, which on a slow connection is long enough to be read.
+#[test]
+fn lists_on_their_way_are_neat_on_a_phone() {
+    let mut found = BTreeSet::new();
+    for (page, opens, request) in [
+        ("Administration", "Show all users", "GET /api/user/all"),
+        ("Administration", "View clients", "GET /api/user/active-clients"),
+        ("Administration", "Review orphans", "GET /api/user/orphans"),
+        ("Security", "View sessions", "GET /api/sessions"),
+    ] {
+        let server = Server::start();
+        let mut window = Window::signed_in(HostKind::Web, &server);
+        window.resize(1280.0, 1600.0);
+        window.click("Settings");
+        window.click(page);
+        if page == "Administration" {
+            // The stand-in server knows no totals; the notice about that would lie over the dialog.
+            window.see("Not in the stand-in server");
+            window.see_gone("Not in the stand-in server");
+        }
+        server.state().held = vec![request];
+        press(&mut window, opens);
+        for width in WIDTHS {
+            window.resize(width - 15.0, 760.0);
+            look(&mut window, width - 15.0, opens, &mut found);
+        }
+        server.state().held.clear();
     }
     report(&found);
 }

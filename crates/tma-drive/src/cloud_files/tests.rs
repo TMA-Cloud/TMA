@@ -151,8 +151,10 @@ impl Backend for Server {
         items.iter_mut().find(|(_, e)| e.id == id).ok_or(GONE)?.1.name = name.into();
         Ok(())
     }
-    fn move_to(&self, _: &str, _: Option<&str>) -> BackendResult<()> {
-        Err("not here".into())
+    fn move_to(&self, id: &str, parent: Option<&str>) -> BackendResult<()> {
+        let mut items = self.items.lock().unwrap();
+        items.iter_mut().find(|(_, e)| e.id == id).ok_or(GONE)?.0 = parent.map(String::from);
+        Ok(())
     }
     fn current_version(&self, id: &str) -> BackendResult<Option<i64>> {
         Ok(self.items.lock().unwrap().iter().find(|(_, e)| e.id == id).map(|(_, e)| e.version))
@@ -598,6 +600,27 @@ fn a_document_gone_unseen_is_deleted() {
     shared.upload_folder(&root);
     assert!(deleted_ids(&shared).contains(&"d.txt".to_string()));
     assert_eq!(server.names(None), ["sub sub", "d.txt d.txt"], "not at once");
+}
+
+/// A busy computer tells of a save only once the file has gone to another folder.
+#[test]
+fn a_document_moved_before_it_was_seen_stays_that_one() {
+    use notify::event::{CreateKind, EventKind, RemoveKind};
+    for (between, stays) in [(None, true), (Some("other.txt"), false)] {
+        let (server, shared, _dir) = setup();
+        server.add(None, "d.txt", false);
+        let [from, to] = ["d.txt", "sub\\d.txt"].map(|name| shared.root.join(name));
+        synced(&shared, &from, "d.txt", 5);
+        std::fs::write(&to, "new").unwrap();
+        let tell = |kind, path: &Path| shared.watched(Ok(notify::Event::new(kind).add_path(path.into())));
+        tell(EventKind::Remove(RemoveKind::Any), &from);
+        // Then they are two things: one was deleted and another made.
+        between.into_iter().for_each(|name| tell(EventKind::Create(CreateKind::File), &shared.root.join(name)));
+        tell(EventKind::Create(CreateKind::File), &to);
+        assert!(shared.follow_files(&shared.root));
+        assert_eq!(server.names(Some("sub")).contains(&"d.txt d.txt".to_string()), stays);
+        assert_eq!(shared.synced_at(&to).is_some(), stays);
+    }
 }
 
 /// Else it would be looked for under its old name, and what waits there forgotten.

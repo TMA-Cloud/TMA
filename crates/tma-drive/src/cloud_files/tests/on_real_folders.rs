@@ -1,6 +1,7 @@
 //! What only shows on a real Cloud Files folder.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -38,6 +39,45 @@ fn text_added_to_the_end_of_a_file_is_sent() {
 }
 
 #[test]
+fn a_drive_whose_folder_is_given_by_its_short_name_works() {
+    let Some(mut drive) = Drive::new(&[("P\\a.txt", "one")]) else { return };
+    let mut ask = std::process::Command::new("cmd");
+    let said = ask.args(["/c", "for", "%I", "in", "(.)", "do", "@echo", "%~sI"]).current_dir(drive.at("")).output();
+    let short = PathBuf::from(String::from_utf8(said.unwrap().stdout).unwrap().trim());
+    if !short.to_string_lossy().contains('~') {
+        println!("skipped: this disk has no short names");
+        return;
+    }
+    drive.mounted = None;
+    drive.start_at(&short);
+    assert_eq!(drive.go("read", "P\\a.txt", ""), "one");
+    drive.go("write", "P\\b.txt", "two");
+    let tree = drive.agree();
+    assert_eq!((&tree["P\\a.txt"], &tree["P\\b.txt"]), (&text("one"), &text("two")));
+}
+
+/// Windows takes it back when a program opens the file, and build 26100 after every change.
+#[test]
+fn a_handle_that_windows_took_back_is_opened_again_unless_the_file_changed() {
+    let Some(drive) = Drive::new(&[("a.txt", "one"), ("b.txt", "two")]) else { return };
+    drive.go("tree", "", "");
+    drive.cloud.down.store(true, Ordering::Relaxed);
+    let restamp = |file: &mut cfapi::Handle, id: &[u8]| {
+        file.update(&cfapi::Update { identity: Some(id), mark_in_sync: true, ..Default::default() })
+    };
+    let [mut a, mut b] = ["a.txt", "b.txt"].map(|name| cfapi::Handle::open(&drive.at(name), true, true).unwrap());
+    assert_eq!(drive.go("read", "a.txt", ""), "one");
+    drive.go("edit", "b.txt", "mine");
+    for id in [b"x\n2", b"x\n3"] {
+        restamp(&mut a, id).unwrap();
+        // Nor does a later step get at the edit.
+        assert!(restamp(&mut b, id).is_err());
+    }
+    assert_eq!(local::stamp(&drive.at("a.txt")).map(|stamp| stamp.version), Some(3));
+    assert!(!drive.is_synced("b.txt"));
+}
+
+#[test]
 fn a_shorter_version_from_the_server_is_shown_whole() {
     let Some(drive) = Drive::new(&[]) else { return };
     // Made here, its contents never came from the server.
@@ -47,6 +87,21 @@ fn a_shorter_version_from_the_server_is_shown_whole() {
     let id = drive.stamp("a.txt").unwrap();
     drive.cloud.save(&id, "short");
     assert_eq!(drive.agree()["a.txt"], text("short"));
+}
+
+/// As when a program here saved into it where it was before: nothing tells of that.
+#[test]
+fn a_file_that_has_another_size_on_the_server_is_shown_soon() {
+    let long = "long".repeat(3000);
+    let Some(drive) = Drive::new(&[("longer.txt", "old"), ("shorter.txt", &long)]) else { return };
+    drive.go("list", "", "");
+    nap(3000);
+    for (name, now) in [("longer.txt", long.as_str()), ("shorter.txt", "new")] {
+        let (id, new) = (drive.cloud.id(name).unwrap(), drive.at("").with_file_name("new"));
+        std::fs::write(&new, now).unwrap();
+        drive.cloud.replace(&id, name, &new, None).unwrap();
+        until("it is as on the server", 20, || drive.tell("read", name, "").is_ok_and(|text| text == now));
+    }
 }
 
 #[test]

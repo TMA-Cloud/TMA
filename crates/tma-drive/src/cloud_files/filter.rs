@@ -116,7 +116,17 @@ impl Filter {
         // Straight from the server into the placeholder: whole pages, the last one may be short.
         let mut pending: Vec<u8> = Vec::with_capacity(CHUNK);
         let mut offset = 0u64;
+        let outdated = |what: &str| {
+            // Someone saved it since: the next try finds it as it is now.
+            self.shared.relist(path.parent().unwrap_or(&self.shared.root));
+            format!("the server copy is {what} than the file")
+        };
         let flush = |pending: &mut Vec<u8>, offset: &mut u64| -> Result<(), String> {
+            // Windows refuses what does not end with the file, and after some such tries may not
+            // answer the programs that read it for a minute.
+            if *offset + pending.len() as u64 > size {
+                return Err(outdated("longer"));
+            }
             request.write(pending, *offset).map_err(|e| format!("transfer: {e}"))?;
             *offset += pending.len() as u64;
             pending.clear();
@@ -137,11 +147,11 @@ impl Filter {
             Ok(())
         };
         core.backend().download_with(&stamp.id, &mut sink).map_err(|e| unsuccessful("download", e))?;
+        if offset + (pending.len() as u64) < size {
+            return Err(unsuccessful("download", outdated("shorter")));
+        }
         if !pending.is_empty() {
             flush(&mut pending, &mut offset).map_err(|e| unsuccessful("download", e))?;
-        }
-        if offset < size {
-            return Err(unsuccessful("download", "the server copy is shorter than the file"));
         }
         Ok(())
     }
