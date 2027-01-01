@@ -323,8 +323,19 @@ fn signed_in(s: &mut State, request: &str, query: &str, body: &Value) -> Option<
             let ids =
                 std::iter::once(email.to_string()).chain((0..s.other_users).map(|n| format!("user{n}@example.test")));
             let user = |id: String| json!({ "id": id, "email": id, "createdAt": "2026-01-02T03:04:05Z" });
+            let mut users: Vec<Value> = ids.map(user).collect();
+            if s.people && first {
+                // One with a limit of its own, and one who uses the first account's storage.
+                let limited = json!({ "storageUsed": 900 << 20, "storageLimit": 1 << 30, "storageTotal": 1 << 30 });
+                let sub = json!({ "name": "Bartholomew Featherstonehaugh", "parentUserId": s.user.email });
+                for (id, more) in [("limited@example.test", limited), (LONG_EMAIL, sub)] {
+                    let mut one = user(id.into());
+                    one.as_object_mut()?.extend(more.as_object()?.clone());
+                    users.push(one);
+                }
+            }
             Some(json!({
-                "users": ids.map(user).collect::<Vec<_>>(),
+                "users": users,
                 "nextCursor": (first && s.more_users).then_some("grace"),
             }))
         }

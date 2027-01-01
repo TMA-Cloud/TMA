@@ -45,7 +45,8 @@ const ROW_PAD: f32 = 14.0;
 /// The columns of a table, or of the two lines each account takes on a phone.
 pub struct Columns {
     placed: Vec<Placed>,
-    stacked: bool,
+    /// The phone's two lines.
+    pub stacked: bool,
 }
 
 impl Columns {
@@ -125,6 +126,12 @@ pub fn row(ui: &mut Ui, cols: &Columns, sub: bool, mut cell: impl FnMut(&mut Ui,
     let line = (rect.left() + 8.0)..=(rect.right() - 8.0);
     ui.painter().hline(line, rect.top(), Stroke::new(1.0, theme::mix(t.separator, Color32::TRANSPARENT, hover)));
     for &(col, x, w) in &cols.placed {
+        // On a phone a sub-user's second line is one sentence about both.
+        let w = match col {
+            Col::Limit if sub && cols.stacked => continue,
+            Col::Storage if sub && cols.stacked => cols.placed[0].2,
+            _ => w,
+        };
         let left = rect.left() + ROW_PAD + x;
         let right = (left + w - 12.0).min(rect.right() - ROW_PAD);
         let middle = rect.top() + NAME_ROW;
@@ -155,6 +162,10 @@ fn stack(ui: &mut Ui, gap: f32, below: f32, add: impl FnOnce(&mut Ui)) {
     });
 }
 
+fn text_width(ui: &Ui, text: &str, font: FontId) -> f32 {
+    ui.painter().layout_no_wrap(text.to_string(), font, Color32::PLACEHOLDER).size().x
+}
+
 /// An avatar with initials, then the name over the email; sub-users sit
 /// indented under their owner with a smaller, quieter avatar.
 pub fn identity(ui: &mut Ui, user: &AdminUser, sub: bool) {
@@ -183,9 +194,15 @@ pub fn identity(ui: &mut Ui, user: &AdminUser, sub: bool) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let label = name.unwrap_or_else(|| "Unnamed".into());
+            // The arrow says it too, so the name goes first where both don't fit.
+            let tag = "· Sub-user";
+            let both = text_width(ui, &label, FontId::new(13.0, theme::medium()))
+                + 6.0
+                + text_width(ui, tag, FontId::proportional(12.0));
+            let tagged = sub && both <= ui.available_width();
             ui.add(egui::Label::new(RichText::new(label).size(13.0).medium().color(t.label)).truncate());
-            if sub {
-                ui.label(RichText::new("· Sub-user").size(12.0).color(t.label_tertiary));
+            if tagged {
+                ui.label(RichText::new(tag).size(12.0).color(t.label_tertiary));
             }
         });
         ui.add(egui::Label::new(RichText::new(&user.email).size(12.0).color(t.label_secondary)).truncate());
@@ -193,11 +210,12 @@ pub fn identity(ui: &mut Ui, user: &AdminUser, sub: bool) {
 }
 
 /// What an account stores, with a thin bar against its limit when it has one;
-/// a sub-user's files count toward the owner above it.
-pub fn storage(ui: &mut Ui, user: &AdminUser, sub: bool) {
+/// a sub-user's files count toward the owner above it. `stacked` is a phone's narrower place.
+pub fn storage(ui: &mut Ui, user: &AdminUser, sub: bool, stacked: bool) {
     let t = widgets::tokens(ui);
     if sub {
-        ui.label(RichText::new("Owner's storage").size(12.0).color(t.label_tertiary));
+        let text = if stacked { "Owner's storage and limit" } else { "Owner's storage" };
+        ui.label(RichText::new(text).size(12.0).color(t.label_tertiary));
         return;
     }
     let used = tma_core::format::file_size(user.storage_used);
@@ -209,8 +227,11 @@ pub fn storage(ui: &mut Ui, user: &AdminUser, sub: bool) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.label(RichText::new(used).size(13.0).color(t.label));
-            let of = format!("of {}", tma_core::format::file_size(total));
-            ui.label(RichText::new(of).size(12.0).color(t.label_tertiary));
+            // Stacked, the limit beside it says the same.
+            if !stacked {
+                let of = format!("of {}", tma_core::format::file_size(total));
+                ui.label(RichText::new(of).size(12.0).color(t.label_tertiary));
+            }
         });
         let share = (user.storage_used as f32 / total as f32).clamp(0.0, 1.0);
         let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().min(96.0), 4.0), Sense::hover());
