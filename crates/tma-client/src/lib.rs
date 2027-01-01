@@ -10,9 +10,19 @@ pub mod events;
 mod files;
 mod http;
 pub mod rt;
+#[cfg(not(target_arch = "wasm32"))]
+mod saving;
+#[cfg(not(target_arch = "wasm32"))]
+mod sending;
 mod transfer;
+#[cfg(target_arch = "wasm32")]
+mod web_sending;
 
-pub use error::{ApiError, ApiResult};
+pub use error::{ApiError, ApiResult, CANCELLED};
 pub use files::{ListQuery, Listing, View};
+#[cfg(not(target_arch = "wasm32"))]
+pub use http::Patience;
 pub use http::{Client, device_id, set_device_id};
 pub use transfer::{Progress, Source, UploadFile, UploadOptions};
+#[cfg(target_arch = "wasm32")]
+pub use web_sending::check_readable;

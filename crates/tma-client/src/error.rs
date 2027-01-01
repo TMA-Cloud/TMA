@@ -13,6 +13,9 @@ pub struct ApiError {
     pub body: Value,
 }
 
+/// The message of a transfer the user stopped.
+pub const CANCELLED: &str = "Cancelled";
+
 pub type ApiResult<T> = Result<T, ApiError>;
 
 impl ApiError {
@@ -27,6 +30,10 @@ impl ApiError {
 
     pub fn local(message: impl Into<String>) -> Self {
         Self { status: 0, message: message.into(), code: None, body: Value::Null }
+    }
+
+    pub fn cancelled() -> Self {
+        Self::local(CANCELLED)
     }
 
     /// Build from a failed response body: a validation detail, then `message`, then `error`.
@@ -69,16 +76,22 @@ impl ApiError {
 /// An error with what caused it ("tcp connect error: deadline has elapsed"): reqwest's
 /// own message never says why a request failed. hyper's "client error (...)" layer adds nothing.
 fn with_causes(err: &dyn std::error::Error) -> String {
-    let mut text = err.to_string();
+    let mut text = reason(&err.to_string());
     let mut cause = err.source();
     while let Some(c) = cause {
-        let part = c.to_string();
+        let part = reason(&c.to_string());
         if !part.starts_with("client error") && !text.ends_with(&part) {
             text = format!("{text}: {part}");
         }
         cause = c.source();
     }
     text
+}
+
+/// What a browser's error says, without the stack of the page's own code that follows it.
+fn reason(error: &str) -> String {
+    let first = error.lines().next().unwrap_or_default();
+    first.strip_prefix("JsValue(").map_or(first, |e| e.strip_suffix(')').unwrap_or(e)).to_string()
 }
 
 #[cfg(test)]
@@ -99,5 +112,17 @@ mod tests {
             ApiError::network(top).message,
             "Cannot reach the server: error sending request for url (http://x/api/profile): tcp connect error: connection refused"
         );
+    }
+
+    #[test]
+    fn a_browsers_error_comes_without_its_stack() {
+        let js = "JsValue(TypeError: Failed to fetch\nTypeError: Failed to fetch\n    at http://x/app.js:1977:22)";
+        for (thrown, said) in [(js, "TypeError: Failed to fetch"), ("JsValue(\"gone\")", "\"gone\"")] {
+            let top = Layer("error sending request", Some(Box::new(Layer(thrown, None))));
+            assert_eq!(
+                ApiError::network(top).message,
+                format!("Cannot reach the server: error sending request: {said}")
+            );
+        }
     }
 }

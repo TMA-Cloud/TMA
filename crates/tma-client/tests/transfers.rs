@@ -43,6 +43,18 @@ async fn download(Path(id): Path<String>) -> Response {
             let parts = futures::stream::repeat_with(move || Ok::<_, std::io::Error>(part.clone()));
             Body::from_stream(parts).into_response()
         }
+        // One letter over and over, slowly enough for two to run at once.
+        "slow-a" | "slow-b" => {
+            let part = Bytes::from(id[5..].repeat(1000));
+            let parts = futures::stream::unfold(0, move |n| {
+                let part = part.clone();
+                async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    (n < 8).then_some((Ok::<_, std::io::Error>(part), n + 1))
+                }
+            });
+            Body::from_stream(parts).into_response()
+        }
         // Promises more than it sends, as when the connection is lost half way.
         "cut" => {
             let parts = futures::stream::iter([Ok("half"), Err(std::io::Error::other("lost"))]);
@@ -99,7 +111,8 @@ async fn uploads_stream_from_disk_with_their_place_and_date() {
 
     let stopped = Progress::new(8);
     stopped.cancel();
-    assert!(client.upload(&file, &options, stopped).await.is_err(), "a cancelled upload is not a finished one");
+    let err = client.upload(&file, &options, stopped).await.unwrap_err();
+    assert_eq!(err.message, tma_client::CANCELLED, "a cancelled upload is neither finished nor failed");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -146,6 +159,74 @@ async fn downloads_land_whole_or_not_at_all() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Every multi-selection is suggested as download.zip, so two downloads often share a name.
+#[tokio::test]
+async fn downloads_to_one_name_never_mix() {
+    let (client, _) = serve(STORED).await;
+    let dir = temp("same-name");
+    let dest = dir.join("download.zip");
+    std::fs::write(dir.join("download.zip.part"), "the user's own").unwrap();
+    // Left by the app when it was closed during a download, and longer than what comes now.
+    std::fs::write(dir.join("download.zip.tma.part"), "x".repeat(50_000)).unwrap();
+    let (a, b) = tokio::join!(
+        client.download_to("slow-a", &dest, Progress::new(0)),
+        client.download_to("slow-b", &dest, Progress::new(0))
+    );
+    a.unwrap();
+    b.unwrap();
+    let saved = std::fs::read_to_string(&dest).unwrap();
+    assert!(saved == "a".repeat(8000) || saved == "b".repeat(8000), "one of them, whole");
+    assert_eq!(std::fs::read_to_string(dir.join("download.zip.part")).unwrap(), "the user's own");
+    let mut left = names(&dir);
+    left.sort();
+    assert_eq!(left, ["download.zip", "download.zip.part"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// On Windows and macOS these are one file.
+#[tokio::test]
+async fn downloads_to_names_that_differ_in_case_never_mix() {
+    let (client, _) = serve(STORED).await;
+    let dir = temp("same-name-but-case");
+    let (upper, lower) = (dir.join("Report.txt"), dir.join("report.txt"));
+    let (a, b) = tokio::join!(
+        client.download_to("slow-a", &upper, Progress::new(0)),
+        client.download_to("slow-b", &lower, Progress::new(0))
+    );
+    a.unwrap();
+    b.unwrap();
+    for name in names(&dir) {
+        let saved = std::fs::read_to_string(dir.join(&name)).unwrap();
+        assert!(saved == "a".repeat(8000) || saved == "b".repeat(8000), "{name} holds a mix of {} bytes", saved.len());
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The file it is written to first has a longer name than the download itself.
+#[tokio::test]
+async fn the_longest_names_can_be_downloaded() {
+    let (client, _) = serve(STORED).await;
+    let dir = temp("long");
+    // File systems count bytes on Linux: 125 letters of 2 are 250.
+    for name in [format!("{}.txt", "n".repeat(251)), format!("{}.txt", "\u{44f}".repeat(125))] {
+        client.download_to("whole", &dir.join(&name), Progress::new(0)).await.unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join(&name)).unwrap(), "all of it");
+    }
+    assert_eq!(names(&dir).len(), 2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_download_that_cannot_take_its_name_leaves_nothing() {
+    let (client, _) = serve(STORED).await;
+    let dir = temp("taken");
+    let dest = dir.join("a.txt");
+    std::fs::create_dir_all(dest.join("a folder")).unwrap();
+    assert!(client.download_to("whole", &dest, Progress::new(0)).await.is_err());
+    assert_eq!(names(&dir), ["a.txt"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[tokio::test]
 async fn a_restored_session_is_sent_and_read_back() {
     let (client, seen) = serve(STORED).await;
@@ -165,4 +246,64 @@ async fn reading_into_memory_stops_at_a_limit() {
     assert_eq!(client.file_bytes("whole").await.unwrap(), "all of it");
     let refused = client.file_bytes("endless").await.unwrap_err();
     assert!(refused.message.contains("too large"), "{}", refused.message);
+}
+
+/// Whether this process still has the file at `path` open.
+#[cfg(windows)]
+fn is_open(path: &std::path::Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).share_mode(0).open(path).is_err()
+}
+
+#[cfg(target_os = "linux")]
+fn is_open(path: &std::path::Path) -> bool {
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .flatten()
+        .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|p| p == path))
+}
+
+/// The connection cannot be given up before what it holds is sent, which such a server never lets happen.
+#[cfg(any(windows, target_os = "linux"))]
+#[tokio::test]
+async fn an_upload_that_ends_lets_go_of_the_file_though_the_server_reads_nothing() {
+    use std::time::Duration;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let held = tokio::spawn(async move {
+        let mut connections = Vec::new();
+        while let Ok((connection, _)) = listener.accept().await {
+            connections.push(connection);
+        }
+    });
+    let dir = std::fs::canonicalize(temp("held")).unwrap();
+    let path = dir.join("big.bin");
+    let size = 64 * 1024 * 1024;
+    std::fs::File::create(&path).unwrap().set_len(size).unwrap();
+    let source = Source::Path(path.clone());
+    let file = UploadFile { name: "big.bin".into(), size, source, modified_ms: None, relative_dir: None };
+
+    let stall = tma_client::Patience { stall: Duration::from_millis(500), ..Default::default() };
+    for (patience, cancel) in [(tma_client::Patience::default(), true), (stall, false)] {
+        let client = Client::with_patience(&address, patience).unwrap();
+        let progress = Progress::new(size);
+        let watched = progress.clone();
+        let (path, file) = (path.clone(), file.clone());
+        let upload = tokio::spawn(async move { client.upload(&file, &UploadOptions::default(), watched).await });
+        while progress.done.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(is_open(&path));
+        if cancel {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            progress.cancel();
+        }
+        assert!(upload.await.unwrap().is_err());
+        assert!(progress.done.load(Ordering::Relaxed) < size, "the server read nothing");
+        // A read under way is finished first.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!is_open(&path), "cancelled: {cancel}");
+    }
+    held.abort();
+    let _ = std::fs::remove_dir_all(dir);
 }

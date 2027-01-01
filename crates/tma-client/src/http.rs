@@ -2,8 +2,10 @@
 //! turning failed responses into `ApiError`.
 
 use std::sync::{Arc, OnceLock};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
 
-use reqwest::{Method, RequestBuilder, Response};
+use reqwest::{Method, RequestBuilder, Response, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -13,8 +15,35 @@ use crate::error::{ApiError, ApiResult};
 struct Inner {
     base: String,
     http: reqwest::Client,
+    /// Uploads: `send_form` watches them itself, because reqwest's read timeout runs
+    /// from the start of a request however fast its body goes out.
+    #[cfg(not(target_arch = "wasm32"))]
+    uploads: reqwest::Client,
+    #[cfg(not(target_arch = "wasm32"))]
+    patience: Patience,
     #[cfg(not(target_arch = "wasm32"))]
     jar: Arc<reqwest::cookie::Jar>,
+}
+
+/// How long the server may stay silent before a request is given up, so a connection
+/// lost half way (sleep, Wi-Fi change) fails instead of hanging the app or Cloud Drive.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy)]
+pub struct Patience {
+    /// Without a byte of an answer; well above the event stream's 30 s keep-alive.
+    pub read: Duration,
+    /// Without the connection taking another piece of an upload.
+    pub stall: Duration,
+    /// For the answer once a whole upload is sent: a proxy may only then pass it on, and the
+    /// bucket may take minutes to put a large file's parts together.
+    pub answer: Duration,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Default for Patience {
+    fn default() -> Self {
+        Self { read: Duration::from_secs(120), stall: Duration::from_secs(120), answer: Duration::from_secs(10 * 60) }
+    }
 }
 
 static DEVICE: OnceLock<String> = OnceLock::new();
@@ -39,23 +68,28 @@ impl Client {
     /// A client for `base_url` with its own cookie jar, identifying as the desktop app.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new(base_url: &str) -> ApiResult<Self> {
+        Self::with_patience(base_url, Patience::default())
+    }
+
+    /// `new` with other waiting times.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_patience(base_url: &str, patience: Patience) -> ApiResult<Self> {
         use reqwest::header::{HeaderMap, HeaderValue};
         let base = normalize_base(base_url)?;
         let jar = Arc::new(reqwest::cookie::Jar::default());
         let mut headers = HeaderMap::new();
         headers.insert("x-requested-with", HeaderValue::from_static("XMLHttpRequest"));
         headers.insert(tma_core::DESKTOP_HEADER_NAME, HeaderValue::from_static(tma_core::DESKTOP_HEADER_VALUE));
-        let http = reqwest::Client::builder()
-            .cookie_provider(jar.clone())
-            .default_headers(headers)
-            .user_agent(concat!("TMA-Cloud-Desktop/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(std::time::Duration::from_secs(15))
-            // A connection lost mid-request (sleep, Wi-Fi change) fails instead of hanging the
-            // app or Cloud Drive; well above the event stream's 30 s keep-alive.
-            .read_timeout(std::time::Duration::from_secs(120))
-            .build()
-            .map_err(ApiError::network)?;
-        Ok(Self { inner: Arc::new(Inner { base, http, jar }) })
+        let transport = || {
+            reqwest::Client::builder()
+                .cookie_provider(jar.clone())
+                .default_headers(headers.clone())
+                .user_agent(concat!("TMA-Cloud-Desktop/", env!("CARGO_PKG_VERSION")))
+                .connect_timeout(Duration::from_secs(15))
+        };
+        let http = transport().read_timeout(patience.read).build().map_err(ApiError::network)?;
+        let uploads = transport().build().map_err(ApiError::network)?;
+        Ok(Self { inner: Arc::new(Inner { base, http, uploads, patience, jar }) })
     }
 
     /// A client for the page's own origin, sending the page's cookies.
@@ -87,7 +121,7 @@ impl Client {
     /// The same server and sign-in on fresh connections, as after restarting the app.
     pub fn reconnected(&self) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Ok(fresh) = Self::new(&self.inner.base) {
+        if let Ok(fresh) = Self::with_patience(&self.inner.base, self.inner.patience) {
             if let Some(token) = self.session_token() {
                 fresh.restore_session(&token);
             }
@@ -134,8 +168,22 @@ impl Client {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn patience(&self) -> Patience {
+        self.inner.patience
+    }
+
+    /// A POST with a body that may take long to send; the caller bounds it by `patience`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn upload_request(&self, path: &str) -> RequestBuilder {
+        self.identified(self.inner.uploads.post(self.url(path)))
+    }
+
     pub(crate) fn request(&self, method: Method, path: &str) -> RequestBuilder {
-        let mut builder = self.inner.http.request(method, self.url(path));
+        self.identified(self.inner.http.request(method, self.url(path)))
+    }
+
+    fn identified(&self, mut builder: RequestBuilder) -> RequestBuilder {
         if let Some(id) = device_id() {
             builder = builder.header(tma_core::DEVICE_HEADER_NAME, id);
         }
@@ -151,16 +199,12 @@ impl Client {
             return Ok(response);
         }
         let status = response.status();
-        let fallback = status.canonical_reason().unwrap_or("Request failed").to_string();
-        let body: Value = response.json().await.unwrap_or(Value::Null);
-        Err(ApiError::from_body(status.as_u16(), body, &fallback))
+        Err(refusal(status, response.json().await.unwrap_or(Value::Null)))
     }
 
     pub(crate) async fn json<T: DeserializeOwned>(&self, builder: RequestBuilder) -> ApiResult<T> {
         let response = self.send(builder).await?;
-        let text = response.text().await.map_err(ApiError::network)?;
-        let text = if text.trim().is_empty() { "null" } else { text.as_str() };
-        serde_json::from_str(text).map_err(|e| ApiError::local(format!("Unexpected server response: {e}")))
+        parsed(&response.text().await.map_err(ApiError::network)?)
     }
 
     pub(crate) async fn get<T: DeserializeOwned>(&self, path: &str) -> ApiResult<T> {
@@ -177,6 +221,24 @@ impl Client {
 
     pub(crate) async fn delete<T: DeserializeOwned>(&self, path: &str) -> ApiResult<T> {
         self.json(self.request(Method::DELETE, path)).await
+    }
+}
+
+fn refusal(status: StatusCode, body: Value) -> ApiError {
+    ApiError::from_body(status.as_u16(), body, status.canonical_reason().unwrap_or("Request failed"))
+}
+
+fn parsed<T: DeserializeOwned>(text: &str) -> ApiResult<T> {
+    let text = if text.trim().is_empty() { "null" } else { text };
+    serde_json::from_str(text).map_err(|e| ApiError::local(format!("Unexpected server response: {e}")))
+}
+
+/// A whole answer read as `T`, or as the server's refusal.
+pub(crate) fn answered<T: DeserializeOwned>(status: StatusCode, text: &str) -> ApiResult<T> {
+    if status.is_success() {
+        parsed(text)
+    } else {
+        Err(refusal(status, serde_json::from_str(text).unwrap_or_default()))
     }
 }
 

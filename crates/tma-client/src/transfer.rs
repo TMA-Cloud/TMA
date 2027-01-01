@@ -1,4 +1,4 @@
-//! Uploads (streamed from disk on desktop, from memory on the web) and, on
+//! Uploads (streamed from disk on desktop, by the browser on the web) and, on
 //! desktop, downloads to a file, both with progress and cancellation.
 
 use std::sync::Arc;
@@ -8,6 +8,9 @@ use tma_core::api::{BulkUploadResponse, FileItem};
 
 use crate::error::{ApiError, ApiResult};
 use crate::http::Client;
+
+/// How often a transfer looks whether it was cancelled.
+pub(crate) const CANCEL_CHECK: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Shared counters a transfer updates and the UI reads.
 #[derive(Debug, Default)]
@@ -30,6 +33,24 @@ impl Progress {
         self.cancelled.load(Ordering::Relaxed)
     }
 
+    /// Ends once the transfer is cancelled, and never otherwise.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn cancelled(&self) {
+        while !self.is_cancelled() {
+            crate::rt::sleep(CANCEL_CHECK).await;
+        }
+    }
+
+    /// `work`, dropped as soon as the transfer is cancelled, whatever it is waiting for.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn unless_cancelled<T>(&self, work: impl Future<Output = ApiResult<T>>) -> ApiResult<T> {
+        tokio::select! {
+            biased;
+            () = self.cancelled() => Err(ApiError::cancelled()),
+            result = work => result,
+        }
+    }
+
     pub fn fraction(&self) -> f32 {
         let total = self.total.load(Ordering::Relaxed);
         if total == 0 { 0.0 } else { (self.done.load(Ordering::Relaxed) as f64 / total as f64).min(1.0) as f32 }
@@ -42,6 +63,9 @@ pub enum Source {
     Bytes(bytes::Bytes),
     #[cfg(not(target_arch = "wasm32"))]
     Path(std::path::PathBuf),
+    /// A picked or dropped file: the browser reads it as it sends it, so it never fills the page's memory.
+    #[cfg(target_arch = "wasm32")]
+    Blob(web_sys::Blob),
 }
 
 /// One file to upload.
@@ -62,52 +86,15 @@ pub struct UploadOptions {
     pub parent_id: Option<String>,
 }
 
-fn mime_for(name: &str) -> String {
+pub(crate) fn mime_for(name: &str) -> String {
     mime_guess::from_path(name).first_raw().unwrap_or("application/octet-stream").to_string()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-async fn file_part(file: &UploadFile, progress: Arc<Progress>) -> ApiResult<reqwest::multipart::Part> {
-    use futures::StreamExt;
-    let part = match &file.source {
-        Source::Bytes(bytes) => {
-            progress.done.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-            reqwest::multipart::Part::bytes(bytes.to_vec())
-        }
-        Source::Path(path) => {
-            let handle = tokio::fs::File::open(path)
-                .await
-                .map_err(|e| ApiError::local(format!("Cannot read {}: {e}", path.display())))?;
-            let stream = futures::stream::unfold((handle, progress), |(mut handle, progress)| async move {
-                use tokio::io::AsyncReadExt;
-                if progress.is_cancelled() {
-                    return Some((Err(std::io::Error::other("Upload cancelled")), (handle, progress)));
-                }
-                let mut buf = vec![0u8; 256 * 1024];
-                match handle.read(&mut buf).await {
-                    Ok(0) => None,
-                    Ok(n) => {
-                        buf.truncate(n);
-                        progress.done.fetch_add(n as u64, Ordering::Relaxed);
-                        Some((Ok(bytes::Bytes::from(buf)), (handle, progress)))
-                    }
-                    Err(err) => Some((Err(err), (handle, progress))),
-                }
-            })
-            .boxed();
-            reqwest::multipart::Part::stream_with_length(reqwest::Body::wrap_stream(stream), file.size)
-        }
-    };
-    part.file_name(file.name.clone()).mime_str(&mime_for(&file.name)).map_err(ApiError::network)
-}
-
-#[cfg(target_arch = "wasm32")]
-async fn file_part(file: &UploadFile, progress: Arc<Progress>) -> ApiResult<reqwest::multipart::Part> {
-    let Source::Bytes(bytes) = &file.source;
-    let part = reqwest::multipart::Part::bytes(bytes.to_vec()).file_name(file.name.clone());
-    // fetch reports no upload progress; the bar fills when the request completes.
-    let _ = progress;
-    part.mime_str(&mime_for(&file.name)).map_err(ApiError::network)
+/// An upload's form, in the order the server reads it: the text values, then the file.
+pub(crate) struct Form<'a> {
+    pub texts: Vec<(&'static str, String)>,
+    pub part: &'static str,
+    pub file: &'a UploadFile,
 }
 
 impl Client {
@@ -118,23 +105,20 @@ impl Client {
         options: &UploadOptions,
         progress: Arc<Progress>,
     ) -> ApiResult<FileItem> {
-        let mut form = reqwest::multipart::Form::new();
+        let mut texts = Vec::new();
         if let Some(parent) = &options.parent_id {
-            form = form.text("parentId", parent.clone());
+            texts.push(("parentId", parent.clone()));
         }
         let relative = match &file.relative_dir {
             Some(dir) if !dir.is_empty() => format!("{}/{}", dir.trim_matches('/'), file.name),
             _ => file.name.clone(),
         };
-        form = form.text("relativePaths", relative).text("clientIds", "0");
+        texts.extend([("relativePaths", relative), ("clientIds", "0".into())]);
         if let Some(ms) = file.modified_ms {
-            form = form.text("lastModifiedTimes", ms.to_string());
+            texts.push(("lastModifiedTimes", ms.to_string()));
         }
-        form = form.part("files", file_part(file, progress.clone()).await?);
-        let response: BulkUploadResponse =
-            self.json(self.request(reqwest::Method::POST, "/api/files/upload/bulk").multipart(form)).await?;
-        #[cfg(target_arch = "wasm32")]
-        progress.done.store(file.size, Ordering::Relaxed);
+        let form = Form { texts, part: "files", file };
+        let response: BulkUploadResponse = self.send_form("/api/files/upload/bulk", form, progress).await?;
         if let Some(item) = response.files.into_iter().next() {
             return Ok(item);
         }
@@ -160,16 +144,15 @@ impl Client {
         base: Option<i64>,
         progress: Arc<Progress>,
     ) -> ApiResult<FileItem> {
-        let mut form = reqwest::multipart::Form::new();
+        let mut texts = Vec::new();
         if let Some(ms) = file.modified_ms {
-            form = form.text("lastModifiedTimes", ms.to_string());
+            texts.push(("lastModifiedTimes", ms.to_string()));
         }
         if let Some(base) = base {
-            form = form.text("baseVersion", base.to_string());
+            texts.push(("baseVersion", base.to_string()));
         }
-        form = form.part("file", file_part(file, progress).await?);
         let path = format!("/api/files/{}/replace", crate::http::enc(id));
-        self.json(self.request(reqwest::Method::POST, &path).multipart(form)).await
+        self.send_form(&path, Form { texts, part: "file", file }, progress).await
     }
 
     /// Hand a file's bytes to `sink` as they arrive, without writing them anywhere first.
@@ -193,10 +176,8 @@ impl Client {
     /// Stream a download to `dest`.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn download_to(&self, id: &str, dest: &std::path::Path, progress: Arc<Progress>) -> ApiResult<()> {
-        let response = self
-            .send(self.request(reqwest::Method::GET, &format!("/api/files/{}/download", crate::http::enc(id))))
-            .await?;
-        stream_to(response, dest, progress).await
+        let path = format!("/api/files/{}/download", crate::http::enc(id));
+        self.save(self.request(reqwest::Method::GET, &path), dest, progress).await
     }
 
     /// Stream several items as one ZIP to `dest`.
@@ -209,7 +190,7 @@ impl Client {
     ) -> ApiResult<()> {
         let request =
             self.request(reqwest::Method::POST, "/api/files/download/bulk").json(&serde_json::json!({ "ids": ids }));
-        stream_to(self.send(request).await?, dest, progress).await
+        self.save(request, dest, progress).await
     }
 
     /// A one-minute ticket the browser posts to `bulk_download_form_url`, so its own
@@ -226,44 +207,5 @@ impl Client {
 
     pub fn bulk_download_form_url(&self) -> String {
         self.url("/api/files/download/bulk/form")
-    }
-}
-
-/// Write a response body to `dest` through a `.part` file renamed once complete.
-#[cfg(not(target_arch = "wasm32"))]
-async fn stream_to(response: reqwest::Response, dest: &std::path::Path, progress: Arc<Progress>) -> ApiResult<()> {
-    use futures::StreamExt;
-    use tokio::io::AsyncWriteExt;
-    if let Some(len) = response.content_length() {
-        progress.total.store(len, Ordering::Relaxed);
-    }
-    let mut part_name = dest.as_os_str().to_owned();
-    part_name.push(".part");
-    let part = std::path::PathBuf::from(part_name);
-    let mut out = tokio::fs::File::create(&part)
-        .await
-        .map_err(|e| ApiError::local(format!("Cannot write {}: {e}", part.display())))?;
-    let mut body = response.bytes_stream();
-    let result: ApiResult<()> = async {
-        while let Some(chunk) = body.next().await {
-            if progress.is_cancelled() {
-                return Err(ApiError::local("Download cancelled"));
-            }
-            let chunk = chunk.map_err(ApiError::network)?;
-            out.write_all(&chunk).await.map_err(|e| ApiError::local(format!("Cannot write file: {e}")))?;
-            progress.done.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-        }
-        out.flush().await.map_err(|e| ApiError::local(format!("Cannot write file: {e}")))
-    }
-    .await;
-    drop(out);
-    match result {
-        Ok(()) => tokio::fs::rename(&part, dest)
-            .await
-            .map_err(|e| ApiError::local(format!("Cannot save {}: {e}", dest.display()))),
-        Err(err) => {
-            let _ = tokio::fs::remove_file(&part).await;
-            Err(err)
-        }
     }
 }
