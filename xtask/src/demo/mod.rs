@@ -138,6 +138,13 @@ fn stop_recorded() {
         } else {
             Command::new("kill").arg(&pid).output()
         };
+        // It ends a moment later, and until then its Cloud Drive folder cannot be unregistered.
+        for _ in 0..50 {
+            if !is_demo_process(&pid) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
     let _ = std::fs::remove_file(PIDS);
     let _ = std::fs::remove_file(ui::CONTROL);
