@@ -104,8 +104,10 @@ pub async fn search(pool: &PgPool, owner: &str, query: &str, limit: i64) -> anyh
         )
     } else {
         (
-            "(lower(f.name) LIKE lower($4) OR lower(f.name) % lower($2))",
-            "CASE WHEN lower(f.name) = lower($2) THEN 1 WHEN lower(f.name) LIKE lower($4) THEN 2 ELSE 3 END,
+            // Similarity alone misses a word of a long name; both sides use the trigram index.
+            "(lower(f.name) LIKE '%' || lower($4) OR lower(f.name) % lower($2))",
+            "CASE WHEN lower(f.name) = lower($2) THEN 1 WHEN lower(f.name) LIKE lower($4) THEN 2
+                  WHEN lower(f.name) LIKE '%' || lower($4) THEN 3 ELSE 4 END,
              similarity(lower(f.name), lower($2)) DESC NULLS LAST, f.modified DESC",
         )
     };

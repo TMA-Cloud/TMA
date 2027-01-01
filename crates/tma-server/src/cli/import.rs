@@ -15,6 +15,7 @@ use crate::models::users;
 use crate::server::{self, Role};
 use crate::state::AppState;
 use crate::transfer::form::Pace;
+use crate::transfer::upload::{UploadedKeys, store_stream};
 
 const BATCH: usize = 250;
 
@@ -68,7 +69,8 @@ fn clean_name(name: &str) -> String {
         .chars()
         .map(|c| if matches!(c, '<' | '>' | ':' | '"' | '\\' | '/' | '|' | '?' | '*') { '_' } else { c })
         .collect();
-    let cleaned = cleaned.trim_matches('.').to_string();
+    // Windows cannot open a name that ends in a dot; one at the start marks a hidden file.
+    let cleaned = cleaned.trim_end_matches('.').to_string();
     if cleaned.is_empty() { format!("file_{}", jiff::Timestamp::now().as_millisecond()) } else { cleaned }
 }
 
@@ -78,9 +80,13 @@ async fn store_file(state: &AppState, item: &Item, max: u64, index: usize) -> an
         tokio::fs::File::open(&item.path).await.with_context(|| format!("Cannot read {}", item.path.display()))?;
     let mut chunks = tokio_util::io::ReaderStream::with_capacity(file, 1 << 20);
     let declared = mime_guess::from_path(&name).first_raw().map(String::from);
-    crate::transfer::upload::store_stream(state, &mut chunks, &mut Pace::default(), &name, declared, max, index)
+    let mut keys = UploadedKeys::new(state.clone());
+    let stored = store_stream(&mut keys, &mut chunks, &mut Pace::default(), &name, declared, max, index)
         .await
-        .map_err(|e| anyhow::anyhow!("{}: {e}", item.relative))
+        .map_err(|e| anyhow::anyhow!("{}: {e}", item.relative))?;
+    // From here on the import deletes it itself if it fails.
+    keys.keep_all();
+    Ok(stored)
 }
 
 pub async fn run(args: ImportArgs) -> anyhow::Result<()> {
@@ -247,5 +253,8 @@ mod tests {
         assert_eq!(parent_of("c.txt"), "");
         assert_eq!(depth("a/b"), 2);
         assert_eq!(clean_name("a:b?.txt"), "a_b_.txt");
+        assert_eq!(clean_name(".gitignore"), ".gitignore");
+        assert_eq!(clean_name("..notes.."), "..notes");
+        assert!([".", ".."].iter().all(|name| clean_name(name).starts_with("file_")));
     }
 }

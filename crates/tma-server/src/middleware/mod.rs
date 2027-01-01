@@ -4,7 +4,7 @@
 mod guards;
 mod headers;
 
-pub use guards::{csrf, desktop_only, share_domain};
+pub use guards::{csrf, desktop_only, is_share_host, share_domain};
 pub use headers::{SpaHashes, security_headers, site_policy};
 
 use std::net::{IpAddr, SocketAddr};
@@ -31,7 +31,7 @@ pub struct ReqCtx {
     pub method: String,
     pub path: String,
     pub host: Option<String>,
-    /// Every host the request names: what trusted proxies forwarded, and the `Host` header.
+    /// Every host the request names: what trusted proxies forwarded, the `Host` header and the request line.
     pub named_hosts: Vec<String>,
     pub forwarded_proto: Option<String>,
     pub user_id: Option<String>,
@@ -128,6 +128,8 @@ pub async fn context(State(state): State<AppState>, mut req: Request, next: Next
     let headers = req.headers();
     let trusted = peer_is_trusted(peer, &state.trusted_proxies);
     let ip = client_ip(peer, headers, &state.trusted_proxies);
+    // HTTP/2 names the host here and need not send a `Host` header.
+    let authority = req.uri().authority().map(|a| a.as_str().rsplit('@').next().unwrap_or("").to_string());
     let ctx = ReqCtx {
         request_id: request_id(headers),
         ip: ip.map(|ip| ip.to_string()),
@@ -139,11 +141,12 @@ pub async fn context(State(state): State<AppState>, mut req: Request, next: Next
         path: req.uri().path().to_string(),
         host: if trusted { header(headers, "x-forwarded-host") } else { None }
             .or_else(|| header(headers, "host"))
+            .or_else(|| authority.clone())
             .map(|h| h.split(',').next().unwrap_or("").trim().to_string()),
         named_hosts: {
             let forwarded = headers.get_all("x-forwarded-host").iter().filter(|_| trusted);
             let hosts = forwarded.chain(headers.get("host")).filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(','));
-            hosts.map(|h| h.trim().to_string()).collect()
+            hosts.map(|h| h.trim().to_string()).chain(authority).collect()
         },
         forwarded_proto: if trusted {
             header(headers, "x-forwarded-proto").map(|p| p.split(',').next().unwrap_or("").trim().to_string())

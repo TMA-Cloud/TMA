@@ -92,7 +92,7 @@ pub async fn add_folder(
             .meta(json!({ "folderName": name, "parentId": parent })),
     );
     state.events.publish(&auth.owner_id, types::FOLDER_CREATED, json!({ "id": folder.id, "name": folder.name, "type": "folder", "parentId": parent, "userId": auth.owner_id })).await;
-    cleanup::link_new_items(&state, &auth.owner_id, parent.as_deref(), vec![folder.id.clone()]).await;
+    cleanup::link_new_items(&state, &auth.owner_id, vec![folder.id.clone()]).await;
     Ok(Json(folder))
 }
 
@@ -144,7 +144,8 @@ pub async fn move_items(
 ) -> ApiResult<Json<serde_json::Value>> {
     auth::require(&state, &auth, &ctx, Permission::Edit).await?;
     let (ids, target, items, folder_name) = paste_context(&state, &auth, &body).await?;
-    ops::move_items(&state.pool, &ids, target.as_deref(), &auth.owner_id).await?;
+    let joined = ops::move_items(&state.pool, &ids, target.as_deref(), &auth.owner_id).await?;
+    shares::forget_tokens(&state.cache, joined).await;
     state.audit.log(
         &ctx,
         bulk_audit("file.move", &items, json!({ "targetParentId": target, "targetFolderName": folder_name })),
@@ -154,7 +155,8 @@ pub async fn move_items(
         .map(|i| (types::FILE_MOVED, json!({ "id": i.id, "name": i.name, "type": i.item_type, "parentId": target, "targetFolderName": folder_name, "userId": auth.owner_id })))
         .collect();
     state.events.publish_batch(&auth.owner_id, events).await;
-    cleanup::link_new_items(&state, &auth.owner_id, target.as_deref(), ids).await;
+    // A name already taken in the target gets a number.
+    shares::forget_links_of(&state.pool, &state.cache, &ids).await;
     Ok(message("Files moved successfully."))
 }
 
@@ -179,6 +181,7 @@ pub async fn rename(
     }
     let (file, old_name, parent) =
         crud::rename(&state.pool, id, name, &auth.owner_id).await?.ok_or_else(|| ApiError::not_found("Not found"))?;
+    shares::forget_links_of(&state.pool, &state.cache, std::slice::from_ref(&file.id)).await;
     state.audit.log(
         &ctx,
         Event::new("file.rename")
@@ -306,10 +309,14 @@ pub async fn restore(
         .await;
     }
     let run = {
-        let (pool, owner) = (state.pool.clone(), auth.owner_id.clone());
+        let (state, owner) = (state.clone(), auth.owner_id.clone());
         move |chunk: Vec<String>| {
-            let (pool, owner) = (pool.clone(), owner.clone());
-            async move { trash_model::restore(&pool, &chunk, &owner).await.map(|_| ()) }
+            let (state, owner) = (state.clone(), owner.clone());
+            async move {
+                let (_, joined) = trash_model::restore(&state.pool, &chunk, &owner).await?;
+                shares::forget_tokens(&state.cache, joined).await;
+                anyhow::Ok(())
+            }
         }
     };
     state.audit.log(&ctx, bulk_audit("file.restore", &items, json!({})));

@@ -2,6 +2,7 @@
 
 use reqwest::Method;
 use serde_json::{Value, json};
+use tma_server::cache::keys;
 
 use crate::harness::{ADMIN, BOB, PASSWORD, Server, eventually};
 
@@ -197,6 +198,32 @@ async fn an_event_stream_ends_with_its_session() {
     let rest = tokio::time::timeout(std::time::Duration::from_secs(10), stream.text()).await;
     let rest = rest.expect("the stream ends").unwrap();
     assert!(!rest.contains("After signing out"), "{rest}");
+}
+
+/// The apps drop the saved sign-in on a 401, so a database that does not answer must not give one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_error_signs_nobody_out() {
+    let Some(server) = Server::start("auth_db").await else { return };
+    let admin = server.sign_up("Ada", ADMIN).await;
+    let id = admin.profile().await.unwrap().id;
+    let mut stream = server.web(Some(&admin), Method::GET, "/api/files/events").send().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+
+    server.sql("ALTER TABLE users RENAME TO away").await;
+    let cached = [keys::token_version(&id), keys::account(&id)];
+    server.state.cache.invalidate(&cached).await;
+    assert_eq!(admin.stats().await.unwrap_err().status, 500);
+    server.state.events.publish(&id, "file.starred", json!({ "id": "meanwhile" })).await;
+    let mut seen = String::new();
+    let hears = async {
+        while !seen.contains("meanwhile") {
+            seen.push_str(&String::from_utf8_lossy(&stream.chunk().await.unwrap().expect("still open")));
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), hears).await.expect("the stream goes on");
+
+    server.sql("ALTER TABLE away RENAME TO users").await;
+    admin.stats().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

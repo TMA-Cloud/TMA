@@ -338,7 +338,6 @@ pub async fn rename(
     Ok(row.map(|r| (r.into(), old_name, parent)))
 }
 
-/// Point a file at freshly streamed bytes; returns the row and the superseded key.
 /// The row a replace locks: where the old contents are, and which version they are.
 #[derive(sqlx::FromRow)]
 struct Current {
@@ -353,6 +352,7 @@ pub const STALE_SAVE: &str = "Someone else saved this file after you opened it";
 
 /// Point a file at new contents. With `base`, the save is refused (a conflict)
 /// unless the file is still at that content version: someone else saved since.
+/// Returns the row and its folder.
 pub async fn replace_data(
     pool: &PgPool,
     id: &str,
@@ -361,7 +361,7 @@ pub async fn replace_data(
     modified: Option<Timestamp>,
     base: Option<i64>,
     actor: super::locks::Actor<'_>,
-) -> anyhow::Result<Option<(FileItem, Option<String>, Option<String>)>> {
+) -> anyhow::Result<Option<(FileItem, Option<String>)>> {
     let mut tx = pool.begin().await?;
     lock_account(&mut tx, owner).await?;
     let row: Option<Current> = sqlx::query_as(
@@ -391,8 +391,8 @@ pub async fn replace_data(
     }
     check_quota(&mut tx, owner, upload.size - old_size.unwrap_or(0)).await?;
     let sql = format!(
-        "UPDATE files SET size = $1, mime_type = $2, path = $3, modified = COALESCE($4, NOW()), accessed_at = NOW(),
-                dek_wrapped = $5, dek_kek_version = $6, content_version = content_version + 1
+        "UPDATE files SET size = $1, mime_type = $2, path = $3, modified = COALESCE($4, NOW()),
+                accessed_at = NOW(), accessed_by = $9, dek_wrapped = $5, dek_kek_version = $6, content_version = content_version + 1
           WHERE id = $7 AND user_id = $8 {RETURNING}"
     );
     let updated = sqlx::query_as::<_, ListRow>(sqlx::AssertSqlSafe(sql))
@@ -404,11 +404,13 @@ pub async fn replace_data(
         .bind(upload.dek_kek_version)
         .bind(id)
         .bind(owner)
+        .bind(actor.user)
         .fetch_one(&mut *tx)
         .await?;
-    tx.commit().await?;
     let superseded = old_path.filter(|p| p != &upload.storage_name);
-    Ok(Some((updated.into(), superseded, parent)))
+    super::trash::queue_objects(&mut tx, vec![superseded], "replaced-file-object").await?;
+    tx.commit().await?;
+    Ok(Some((updated.into(), parent)))
 }
 
 pub async fn set_starred(pool: &PgPool, ids: &[String], starred: bool, owner: &str) -> anyhow::Result<()> {

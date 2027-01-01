@@ -78,7 +78,13 @@ async fn two_step_sign_in() {
     admin.set_password_change(true).await.unwrap();
     let new = "an-entirely-new-password";
     assert_eq!(admin.change_password(PASSWORD, new, None).await.unwrap_err().status, 400);
-    assert_eq!(admin.change_password(PASSWORD, new, Some("000")).await.unwrap_err().status, 401);
+    assert_eq!(admin.change_password(PASSWORD, new, Some("000")).await.unwrap_err().status, 400, "still signed in");
+    // A backup code outlives a change that is refused for another reason.
+    for old in ["not-the-password", new] {
+        assert_eq!(admin.change_password(old, new, Some(&renewed[1])).await.unwrap_err().status, 400);
+    }
+    assert_eq!(admin.change_password(PASSWORD, PASSWORD, Some(&renewed[1])).await.unwrap_err().status, 400);
+    assert_eq!(admin.mfa_backup_count().await.unwrap(), 10);
 
     assert_eq!(admin.mfa_disable("nonsense").await.unwrap_err().status, 400);
     assert!(admin.mfa_status().await.unwrap().enabled);

@@ -1,21 +1,28 @@
 //! Public share links. A link points at a root item; every item in the root's
 //! subtree is a member (`share_link_files`), so the public page can never reach
-//! outside it. Items added to a shared folder later are linked by a job.
+//! outside it. Items added to a shared folder later are linked by a job, moved ones by the move.
+
+mod members;
+
+pub use members::{
+    any_parent_shared, join_shares, leave_old_shares, link_to_parent_shares, shares_to_join, unshare_roots,
+};
 
 use std::collections::BTreeMap;
 
 use base64::Engine as _;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::PgPool;
 use tma_core::api::{ItemType, SharedItem, SharedPage};
 
 use crate::cache::{self, Cache, DEFAULT_TTL};
 use crate::db::ToSqlx;
 use crate::util::generate_id;
 
-/// Create or extend links for the roots and add their whole subtrees in one statement.
-/// Returns tokens by root, member counts, and the roots that got a new link.
+/// Create links for the roots with their whole subtrees, in one statement. A root that has a link
+/// keeps it with a new expiry and no more: what was taken off it must not become public again.
+/// Returns tokens by root, member counts of the new links, and the roots that got one.
 pub async fn upsert_roots(
     pool: &PgPool,
     roots: &[String],
@@ -42,8 +49,8 @@ pub async fn upsert_roots(
     }
     let share_ids: Vec<String> = roots.iter().map(|r| tokens.get(r).cloned().unwrap_or_default()).collect();
     let counts: Vec<(String, String, i64)> = sqlx::query_as(
-        "WITH RECURSIVE mapping(root_id, share_id) AS (
-           SELECT u.root_id, u.share_id FROM unnest($1::text[], $2::text[]) AS u(root_id, share_id)
+        "WITH RECURSIVE mapping(root_id, share_id, is_new) AS (
+           SELECT u.root_id, u.share_id, u.root_id = ANY($5::text[]) FROM unnest($1::text[], $2::text[]) AS u(root_id, share_id)
              JOIN files f ON f.id = u.root_id AND f.user_id = $3 AND f.deleted_at IS NULL
          ), inserted_links AS (
            INSERT INTO share_links(id, file_id, user_id, expires_at)
@@ -52,7 +59,7 @@ pub async fn upsert_roots(
          ), updated_links AS (
            UPDATE share_links sl SET expires_at = $4 FROM mapping m WHERE sl.id = m.share_id RETURNING sl.id
          ), tree(root_id, id, visited) AS (
-           SELECT f.id, f.id, ARRAY[f.id] FROM files f WHERE f.id = ANY($1::text[]) AND f.user_id = $3 AND f.deleted_at IS NULL
+           SELECT m.root_id, m.root_id, ARRAY[m.root_id] FROM mapping m WHERE m.is_new
            UNION ALL
            SELECT tree.root_id, child.id, tree.visited || child.id FROM files child JOIN tree ON child.parent_id = tree.id
             WHERE child.user_id = $3 AND child.deleted_at IS NULL AND NOT child.id = ANY(tree.visited)
@@ -68,6 +75,7 @@ pub async fn upsert_roots(
     .bind(&share_ids)
     .bind(owner)
     .bind(expires_at.map(ToSqlx::to_sqlx))
+    .bind(&created)
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -83,145 +91,6 @@ pub async fn links_for(pool: &PgPool, ids: &[String], owner: &str) -> anyhow::Re
             .fetch_all(pool)
             .await?;
     Ok(rows.into_iter().collect())
-}
-
-/// Remove the roots' trees from every share; returns the tokens affected.
-pub async fn unshare_roots(pool: &PgPool, roots: &[String], owner: &str) -> anyhow::Result<Vec<String>> {
-    let mut tx = pool.begin().await?;
-    crate::models::files::crud::lock_account(&mut tx, owner).await?;
-    sqlx::query(
-        "CREATE TEMP TABLE unshare_stage ON COMMIT DROP AS
-         WITH RECURSIVE tree(id, visited) AS (
-           SELECT id, ARRAY[id] FROM files WHERE id = ANY($1::text[]) AND user_id = $2
-           UNION ALL
-           SELECT child.id, tree.visited || child.id FROM files child JOIN tree ON child.parent_id = tree.id
-            WHERE child.user_id = $2 AND NOT child.id = ANY(tree.visited)
-         ) SELECT DISTINCT id FROM tree",
-    )
-    .bind(roots)
-    .bind(owner)
-    .execute(&mut *tx)
-    .await?;
-    let affected: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT slf.share_id FROM share_link_files slf JOIN share_links sl ON sl.id = slf.share_id
-          WHERE sl.user_id = $1 AND slf.file_id IN (SELECT id FROM unshare_stage)",
-    )
-    .bind(owner)
-    .fetch_all(&mut *tx)
-    .await?;
-    sqlx::query(
-        "DELETE FROM share_link_files slf USING share_links sl WHERE slf.share_id = sl.id AND sl.user_id = $1
-            AND slf.file_id IN (SELECT id FROM unshare_stage)",
-    )
-    .bind(owner)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query("DELETE FROM share_links WHERE user_id = $1 AND file_id = ANY($2::text[])")
-        .bind(owner)
-        .bind(roots)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(
-        "UPDATE files f SET shared = EXISTS (SELECT 1 FROM share_link_files slf WHERE slf.file_id = f.id),
-                shared_at = CASE WHEN EXISTS (SELECT 1 FROM share_link_files slf WHERE slf.file_id = f.id) THEN COALESCE(f.shared_at, NOW()) END
-          WHERE f.user_id = $1 AND f.id IN (SELECT id FROM unshare_stage)",
-    )
-    .bind(owner)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(affected)
-}
-
-/// One indexed lookup: is this folder itself a member of any share?
-pub async fn parent_has_shares(pool: &PgPool, parent: &str, owner: &str) -> anyhow::Result<bool> {
-    let found: Option<i32> = sqlx::query_scalar(
-        "SELECT 1 FROM share_link_files slf JOIN share_links sl ON sl.id = slf.share_id AND sl.user_id = $2 WHERE slf.file_id = $1 LIMIT 1",
-    )
-    .bind(parent)
-    .bind(owner)
-    .fetch_optional(pool)
-    .await?;
-    Ok(found.is_some())
-}
-
-/// Take items that were just given another parent, with all they hold, out of the shares
-/// of folders they are no longer in. A share rooted at one of them, or inside it, moves along.
-pub async fn leave_old_shares(tx: &mut Transaction<'_, Postgres>, moved: &[String], owner: &str) -> anyhow::Result<()> {
-    let left: Vec<String> = sqlx::query_scalar(
-        "WITH RECURSIVE tree(root_id, id, visited) AS (
-           SELECT id, id, ARRAY[id] FROM files WHERE id = ANY($1::text[]) AND user_id = $2
-              AND EXISTS (SELECT 1 FROM share_links WHERE user_id = $2)
-           UNION ALL
-           SELECT tree.root_id, child.id, tree.visited || child.id FROM files child JOIN tree ON child.parent_id = tree.id
-            WHERE child.user_id = $2 AND NOT child.id = ANY(tree.visited)
-         ), above(root_id, id, visited) AS (
-           SELECT id, parent_id, ARRAY[id] FROM files WHERE id = ANY($1::text[]) AND user_id = $2 AND parent_id IS NOT NULL
-           UNION ALL
-           SELECT above.root_id, f.parent_id, above.visited || f.id FROM files f JOIN above ON f.id = above.id
-            WHERE f.parent_id IS NOT NULL AND NOT f.id = ANY(above.visited)
-         )
-         DELETE FROM share_link_files slf USING share_links sl, tree
-          WHERE sl.id = slf.share_id AND slf.file_id = tree.id
-            AND NOT EXISTS (SELECT 1 FROM tree own WHERE own.root_id = tree.root_id AND own.id = sl.file_id)
-            AND NOT EXISTS (SELECT 1 FROM above WHERE above.root_id = tree.root_id AND above.id = sl.file_id)
-         RETURNING slf.file_id",
-    )
-    .bind(moved)
-    .bind(owner)
-    .fetch_all(&mut **tx)
-    .await?;
-    if !left.is_empty() {
-        sqlx::query(
-            "UPDATE files f SET shared = FALSE, shared_at = NULL WHERE f.id = ANY($1::text[])
-                AND NOT EXISTS (SELECT 1 FROM share_link_files slf WHERE slf.file_id = f.id)",
-        )
-        .bind(&left)
-        .execute(&mut **tx)
-        .await?;
-    }
-    Ok(())
-}
-
-/// Add items (and their subtrees) to every share containing their parent.
-/// Returns (root id, share id) pairs that changed.
-pub async fn link_to_parent_shares(
-    pool: &PgPool,
-    roots: &[String],
-    owner: &str,
-) -> anyhow::Result<Vec<(String, String)>> {
-    let mut tx = pool.begin().await?;
-    // So a move out of the shared folder cannot slip in between reading it and joining its shares.
-    crate::models::files::crud::lock_account(&mut tx, owner).await?;
-    sqlx::query(
-        "CREATE TEMP TABLE link_stage ON COMMIT DROP AS
-         WITH RECURSIVE r(root_id, id, parent_id, visited) AS (
-           SELECT f.id, f.id, f.parent_id, ARRAY[f.id] FROM files f WHERE f.id = ANY($1::text[]) AND f.user_id = $2 AND f.deleted_at IS NULL
-           UNION ALL
-           SELECT r.root_id, child.id, child.parent_id, r.visited || child.id FROM files child JOIN r ON child.parent_id = r.id
-            WHERE child.user_id = $2 AND child.deleted_at IS NULL AND NOT child.id = ANY(r.visited)
-         ), parent_shares AS (
-           SELECT root.id AS root_id, slf.share_id FROM files root
-             JOIN share_link_files slf ON slf.file_id = root.parent_id
-             JOIN share_links sl ON sl.id = slf.share_id AND sl.user_id = $2
-            WHERE root.id = ANY($1::text[]) AND root.user_id = $2
-         ) SELECT DISTINCT r.root_id, r.id AS file_id, parent_shares.share_id FROM r JOIN parent_shares ON parent_shares.root_id = r.root_id",
-    )
-    .bind(roots)
-    .bind(owner)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query("INSERT INTO share_link_files(share_id, file_id) SELECT share_id, file_id FROM link_stage ON CONFLICT DO NOTHING").execute(&mut *tx).await?;
-    sqlx::query("UPDATE files f SET shared = TRUE, shared_at = COALESCE(shared_at, NOW()) WHERE f.user_id = $1 AND f.id IN (SELECT file_id FROM link_stage)")
-        .bind(owner)
-        .execute(&mut *tx)
-        .await?;
-    let mappings: Vec<(String, String)> =
-        sqlx::query_as("SELECT DISTINCT root_id, share_id FROM link_stage ORDER BY root_id, share_id")
-            .fetch_all(&mut *tx)
-            .await?;
-    tx.commit().await?;
-    Ok(mappings)
 }
 
 /// The root a token points at.
@@ -278,6 +147,19 @@ pub async fn by_token(pool: &PgPool, cache: &Cache, token: &str) -> anyhow::Resu
 pub async fn forget_tokens<T: AsRef<str>>(cache: &Cache, tokens: impl IntoIterator<Item = T>) {
     let keys: Vec<String> = tokens.into_iter().map(|t| cache::keys::share_by_token(t.as_ref())).collect();
     cache.invalidate(&keys).await;
+}
+
+/// Drop what is cached about the links of these items, whose name, size or type has changed.
+pub async fn forget_links_of(pool: &PgPool, cache: &Cache, ids: &[String]) {
+    match sqlx::query_scalar::<_, String>("SELECT id FROM share_links WHERE file_id = ANY($1::text[])")
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+    {
+        Ok(tokens) if tokens.is_empty() => {}
+        Ok(tokens) => forget_tokens(cache, tokens).await,
+        Err(err) => tracing::warn!(error = %err, "Share links show an old name for up to five minutes"),
+    }
 }
 
 #[derive(Serialize, Deserialize)]

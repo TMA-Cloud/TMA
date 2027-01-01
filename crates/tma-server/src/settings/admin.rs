@@ -84,7 +84,11 @@ pub async fn set_share_base_url(pool: &PgPool, user_id: &str, url: Option<String
             return Err(DomainError::BadRequest("Share base URL must be a non-empty string or null".into()).into());
         }
         Some(u) => {
-            url::Url::parse(&u).map_err(|_| DomainError::BadRequest("Invalid URL format".into()))?;
+            // `share.example.com:8443` parses too, as a scheme with a path.
+            let web = |url: &url::Url| matches!(url.scheme(), "http" | "https") && url.has_host();
+            if !url::Url::parse(&u).is_ok_and(|parsed| web(&parsed)) {
+                return Err(DomainError::BadRequest("Share base URL must start with https:// or http://".into()).into());
+            }
             Some(u)
         }
         None => None,

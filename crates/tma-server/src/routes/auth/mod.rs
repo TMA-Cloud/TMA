@@ -291,15 +291,6 @@ async fn change_password(
         failed("session_not_recent");
         return Err(ApiError::forbidden("For your security, please log in again before changing your password."));
     }
-    if mfa::state(&state.pool, &auth.user_id).await?.is_some_and(|m| m.enabled()) {
-        let Some(code) = body.mfa_code.as_deref().filter(|c| !c.is_empty()) else {
-            return Err(ApiError::bad_request("MFA verification code is required to change your password."));
-        };
-        if !mfa::verify_code(&state.pool, &auth.user_id, code).await? {
-            failed("invalid_mfa_code");
-            return Err(ApiError::unauthorized("Invalid MFA code."));
-        }
-    }
     let user = users::with_password(&state.pool, &auth.user_id)
         .await?
         .ok_or_else(|| ApiError::not_found("User not found!!"))?;
@@ -312,6 +303,16 @@ async fn change_password(
     }
     if body.old_password == body.new_password {
         return Err(ApiError::bad_request("New password must be different from the current password!!"));
+    }
+    // Last, so that a backup code is not spent on a change that is refused anyway.
+    if mfa::state(&state.pool, &auth.user_id).await?.is_some_and(|m| m.enabled()) {
+        let Some(code) = body.mfa_code.as_deref().filter(|c| !c.is_empty()) else {
+            return Err(ApiError::bad_request("MFA verification code is required to change your password."));
+        };
+        if !mfa::verify_code(&state.pool, &auth.user_id, code).await? {
+            failed("invalid_mfa_code");
+            return Err(ApiError::bad_request("Invalid MFA code."));
+        }
     }
     users::set_password(&state, &auth.user_id, &password::hash(&body.new_password).await?).await?;
     let version = users::invalidate_all_sessions(&state, &auth.user_id).await?;

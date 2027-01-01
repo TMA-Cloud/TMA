@@ -123,27 +123,28 @@ pub async fn rewrap_to_primary(pool: &PgPool, keyring: &Keyring) -> Result<Rewra
         .await?;
         let Some(last) = rows.last() else { break };
         cursor = last.0.clone();
-        let (mut ids, mut wrapped, mut from) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut ids, mut wrapped, mut before) = (Vec::new(), Vec::new(), Vec::new());
         for (id, dek, version) in rows {
             match keyring.rewrap_to_primary(&dek, version) {
                 Ok(Some((next, _))) => {
                     ids.push(id);
                     wrapped.push(next);
-                    from.push(version);
+                    before.push(dek);
                 }
                 Ok(None) => {}
                 Err(err) => report.failures.push((id, version, err.to_string())),
             }
         }
         if !ids.is_empty() {
+            // A save meanwhile gave its file another key, maybe under the same old version.
             report.rewrapped += sqlx::query(
                 "UPDATE files AS f SET dek_wrapped = v.dw, dek_kek_version = $4
-                   FROM unnest($1::text[], $2::bytea[], $3::int[]) AS v(id, dw, old)
-                  WHERE f.id = v.id AND f.dek_kek_version = v.old",
+                   FROM unnest($1::text[], $2::bytea[], $3::bytea[]) AS v(id, dw, old)
+                  WHERE f.id = v.id AND f.dek_wrapped = v.old",
             )
             .bind(&ids)
             .bind(&wrapped)
-            .bind(&from)
+            .bind(&before)
             .bind(primary)
             .execute(pool)
             .await?

@@ -77,15 +77,15 @@ pub async fn start_session(state: &AppState, user_id: &str, ctx: &ReqCtx, versio
     jwt::issue(&state.config.jwt_secret, user_id, version, &sid, idle_secs(state).await)
 }
 
-/// Whether the session behind an open connection could still make a request.
-pub async fn still_signed_in(state: &AppState, auth: &AuthUser) -> bool {
+/// Whether the session behind an open connection could still make a request; an error says nothing.
+pub async fn still_signed_in(state: &AppState, auth: &AuthUser) -> anyhow::Result<bool> {
     let (version, account) =
         tokio::join!(users::token_version(state, &auth.user_id), users::account(state, &auth.user_id));
-    if !matches!(version, Ok(Some(v)) if v == auth.token_version) || !matches!(account, Ok(Some(_))) {
-        return false;
+    if version? != Some(auth.token_version) || account?.is_none() {
+        return Ok(false);
     }
     let idle = idle_secs(state).await;
-    sessions::is_valid(state, &auth.session_id, &auth.user_id, auth.token_version, idle).await.unwrap_or(false)
+    sessions::is_valid(state, &auth.session_id, &auth.user_id, auth.token_version, idle).await
 }
 
 fn reject(message: &str) -> Response {
@@ -102,9 +102,14 @@ pub async fn require_auth(State(state): State<AppState>, mut req: Request, next:
     // One that names no session could never be signed out.
     let Some(sid) = claims.sid.clone() else { return reject("Session expired. Please login again.") };
     let (version, account) = tokio::join!(users::token_version(&state, &claims.id), users::account(&state, &claims.id));
-    let Ok(Some(current_version)) = version else {
-        tracing::warn!(user_id = %claims.id, "Token validation failed: user not found");
-        return reject("Invalid token");
+    // Only a missing account is a 401: the apps answer that by dropping the saved sign-in.
+    let (current_version, account) = match (version, account) {
+        (Ok(Some(version)), Ok(Some(account))) => (version, account),
+        (Err(err), _) | (_, Err(err)) => return ApiError::internal(err).into_response(),
+        _ => {
+            tracing::warn!(user_id = %claims.id, "Token validation failed: user not found");
+            return reject("Invalid token");
+        }
     };
     let token_version = claims.v.unwrap_or(1);
     if token_version != current_version {
@@ -128,7 +133,6 @@ pub async fn require_auth(State(state): State<AppState>, mut req: Request, next:
             }
         });
     }
-    let Ok(Some(account)) = account else { return reject("Invalid token") };
     let auth = AuthUser {
         user_id: claims.id.clone(),
         session_id: sid,

@@ -54,7 +54,7 @@ async fn file_operation(state: &AppState, job: &Job) -> anyhow::Result<Value> {
         let new_ids =
             ops::copy_items(&state.pool, &state.storage, &ids, parent, owner, Some((job.id, job.retry_count))).await?;
         let copied = listing::briefs(&state.pool, &new_ids, owner, false).await?;
-        cleanup::link_new_items(state, owner, parent, new_ids.clone()).await;
+        cleanup::link_new_items(state, owner, new_ids.clone()).await;
         let events = copied
             .iter()
             .map(|f| (types::FILE_COPIED, json!({ "id": f.id, "name": f.name, "type": f.item_type, "parentId": parent, "targetFolderName": folder_name, "userId": owner })))
@@ -68,7 +68,11 @@ async fn file_operation(state: &AppState, job: &Job) -> anyhow::Result<Value> {
             shares::forget_tokens(&state.cache, trash::shares_containing(&state.pool, &trashed).await?).await;
             (trashed.len() as i64, types::FILE_DELETED)
         }
-        "restore" => (trash::restore(&state.pool, &ids, owner).await?, types::FILE_RESTORED),
+        "restore" => {
+            let (restored, joined) = trash::restore(&state.pool, &ids, owner).await?;
+            shares::forget_tokens(&state.cache, joined).await;
+            (restored, types::FILE_RESTORED)
+        }
         "delete-permanently" => {
             (trash::delete_forever(&state.pool, &ids, owner, false).await?, types::FILE_PERMANENTLY_DELETED)
         }

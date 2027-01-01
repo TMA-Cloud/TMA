@@ -187,6 +187,75 @@ async fn trash_takes_trees_and_frees_space() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_finds_a_word_anywhere_in_a_name() {
+    let Some(server) = Server::start("search").await else { return };
+    let admin = server.sign_up("Ada", ADMIN).await;
+    for name in [
+        "Quarterly financial report 2024.pdf",
+        "Budget 2024 final version.xlsx",
+        "Report card.pdf",
+        "report",
+        "reprot.txt",
+        "100% done_now.txt",
+        "100 days done now.txt",
+    ] {
+        admin.create_folder(name, None).await.unwrap();
+    }
+    let found = async |term: &str| -> Vec<String> {
+        admin.search(term, 10).await.unwrap().into_iter().map(|f| f.name).collect()
+    };
+    let report = found("REPORT").await;
+    assert_eq!(report[..3], ["report", "Report card.pdf", "Quarterly financial report 2024.pdf"], "best first");
+    let mut year = found("2024").await;
+    year.sort();
+    assert_eq!(year, ["Budget 2024 final version.xlsx", "Quarterly financial report 2024.pdf"]);
+    assert_eq!(found("% done_").await, ["100% done_now.txt"], "signs stand for themselves");
+    assert!(found("ar").await.is_empty(), "one or two letters match from the start only");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recent_files_name_who_saved_last() {
+    let Some((server, admin)) = Server::with_storage("recent_saver").await else { return };
+    let file = put(&admin, "note.txt", "first", None).await.id;
+    let (sam, _) = server.sub_user(&admin, "sam@example.test", &["files.edit"]).await;
+    sam.replace(&file, &text_file("note.txt", "second", None), Progress::new(0)).await.unwrap();
+    let recent = admin.recent(10).await.unwrap().remove(0);
+    assert_eq!(recent.opened_by.map(|by| by.name).as_deref(), Some("sam"));
+}
+
+/// A folder's size comes out right when it moves together with something inside it.
+#[tokio::test(flavor = "multi_thread")]
+async fn moving_a_folder_and_what_is_in_it_counts_once() {
+    let Some(server) = Server::start("move_totals").await else { return };
+    let admin = server.sign_up("Ada", ADMIN).await;
+    let me = admin.profile().await.unwrap().id;
+    // Which of the two rows comes first must not matter: by id, as stored, or as asked for.
+    for n in 0..8 {
+        let id = |start: char| format!("{start}{n:015}");
+        let (outer, inner) = if n & 1 == 0 { (id('a'), id('b')) } else { (id('b'), id('a')) };
+        let target = id('c');
+        server
+            .sql(&format!(
+                "INSERT INTO files(id, name, type, user_id) VALUES('{outer}', 'outer {n}', 'folder', '{me}'), ('{target}', 'target {n}', 'folder', '{me}');
+                 INSERT INTO files(id, name, type, size, parent_id, user_id) VALUES('{inner}', 'inner', 'file', 100, '{outer}', '{me}')"
+            ))
+            .await;
+        let last = if n & 2 == 0 { &outer } else { &inner };
+        server.sql(&format!("UPDATE files SET modified = NOW() WHERE id = '{last}'")).await;
+        let ids = if n & 4 == 0 { [outer, inner] } else { [inner, outer] };
+        admin.move_items(&ids, Some(&target)).await.unwrap();
+        let totals: (i64, i32, i32) = sqlx::query_as(
+            "SELECT aggregate_size, aggregate_file_count, aggregate_folder_count FROM files WHERE id = $1",
+        )
+        .bind(&target)
+        .fetch_one(&server.state.pool)
+        .await
+        .unwrap();
+        assert_eq!(totals, (100, 1, 1), "{n}");
+    }
+}
+
 /// What someone takes out of the trash while it is being emptied keeps its row and its bytes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restore_wins_over_a_deletion_under_way() {
@@ -228,6 +297,59 @@ async fn a_restore_wins_over_a_deletion_under_way() {
     };
     tokio::join!(trash, commit);
     assert_eq!(server.count("SELECT COUNT(*) FROM files WHERE type = 'folder' AND deleted_at IS NULL").await, 0);
+}
+
+/// What comes back beside an item of the same name, whatever its case, is renamed. Two of the same
+/// name keep it once. A large folder takes seconds, as the account's other changes wait for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_renames_what_would_clash() {
+    let Some(server) = Server::start("restore_names").await else { return };
+    let admin = server.sign_up("Ada", ADMIN).await;
+    let add = async |name: &str, parent: Option<&str>| admin.create_folder(name, parent).await.unwrap().id;
+    let live = add("Live", None).await;
+    let gone = add("Gone", None).await;
+    let (top, inner) = (add("Notes", None).await, add("Notes", Some(&live)).await);
+    let (one, two) = (add("Twice", Some(&gone)).await, add("Free", Some(&live)).await);
+    for ids in [vec![top.clone(), inner.clone()], vec![one.clone(), two.clone()]] {
+        admin.trash(&ids).await.unwrap();
+    }
+    admin.trash(std::slice::from_ref(&gone)).await.unwrap();
+    let twin = add("twice", None).await;
+    admin.trash(std::slice::from_ref(&twin)).await.unwrap();
+    add("NOTES", None).await;
+    add("notes", Some(&live)).await;
+
+    let me = admin.profile().await.unwrap().id;
+    // A folder that went with all it holds.
+    server
+        .sql(&format!(
+            "INSERT INTO files(id, name, type, parent_id, user_id, deleted_at)
+             SELECT 'many' || lpad(n::text, 12, '0'), 'Item ' || n, 'folder',
+                    CASE WHEN n > 0 THEN 'many000000000000' END, '{me}', now()
+               FROM generate_series(0, 12000) n"
+        ))
+        .await;
+    let ids = [&top, &inner, &one, &two, &twin].map(String::from);
+    admin.restore(&ids).await.unwrap();
+    let renamed = |name: &str, id: &str| format!("{name} (restored-{id})");
+    let (first, second) =
+        if one < twin { ("Twice".into(), renamed("twice", &twin)) } else { (renamed("Twice", &one), "twice".into()) };
+    let mut expected = vec!["Live".into(), "NOTES".into(), renamed("Notes", &top), first, second];
+    let mut found = names(&admin, View::Folder(None)).await;
+    expected.sort();
+    found.sort();
+    assert_eq!(found, expected);
+    let mut found = names(&admin, View::Folder(Some(live))).await;
+    found.sort();
+    let mut expected = vec!["Free".into(), "notes".into(), renamed("Notes", &inner)];
+    expected.sort();
+    assert_eq!(found, expected);
+
+    let started = std::time::Instant::now();
+    let queued = admin.restore(&["many000000000000".into()]).await.unwrap();
+    admin.wait_for_job(&queued.job_id.unwrap()).await.unwrap();
+    assert_eq!(server.count("SELECT COUNT(*) FROM files WHERE id LIKE 'many%' AND deleted_at IS NULL").await, 12001);
+    assert!(started.elapsed().as_secs() < 10, "it took {:?}", started.elapsed());
 }
 
 /// The apps draw a progress bar from these lines while many items are moved to the trash.

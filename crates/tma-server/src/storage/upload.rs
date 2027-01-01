@@ -54,7 +54,6 @@ pub struct UploadSink {
     in_flight: JoinSet<Result<CompletedPart>>,
     parts: Vec<CompletedPart>,
     written: u64,
-    finished: bool,
 }
 
 impl UploadSink {
@@ -70,7 +69,6 @@ impl UploadSink {
             in_flight: JoinSet::new(),
             parts: Vec::new(),
             written: 0,
-            finished: false,
         }
     }
 
@@ -143,7 +141,6 @@ impl UploadSink {
 
     /// Flush the tail and commit the object.
     pub async fn finish(mut self) -> Result<u64> {
-        self.finished = true;
         let result = self.finish_inner().await;
         if result.is_err() {
             self.abort().await;
@@ -195,34 +192,114 @@ impl UploadSink {
 
     /// Give up: stop in-flight parts and abort the multipart upload, if any.
     pub async fn abort(&mut self) {
-        self.finished = true;
         self.in_flight.abort_all();
         while self.in_flight.join_next().await.is_some() {}
-        if let Some(id) = self.upload_id.take() {
-            let _ = self
-                .active
-                .client
-                .abort_multipart_upload()
-                .bucket(&self.active.bucket)
-                .key(&self.key)
-                .upload_id(id)
-                .send()
-                .await;
+        if let Some(aborting) = self.abort_multipart() {
+            let _ = aborting.await;
         }
+    }
+
+    /// Abort the multipart upload, if one is open, in a task that outlives whoever asked for it.
+    fn abort_multipart(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        let id = self.upload_id.take()?;
+        let (client, bucket, key) = (self.active.client.clone(), self.active.bucket.clone(), self.key.clone());
+        Some(tokio::spawn(async move {
+            let _ = client.abort_multipart_upload().bucket(bucket).key(key).upload_id(id).send().await;
+        }))
     }
 }
 
 impl Drop for UploadSink {
     fn drop(&mut self) {
-        // A sink dropped mid-upload (the client hung up) must not leave parts billed forever.
-        if !self.finished
-            && let Some(id) = self.upload_id.take()
-        {
-            let (client, bucket, key) = (self.active.client.clone(), self.active.bucket.clone(), self.key.clone());
-            self.in_flight.abort_all();
-            tokio::spawn(async move {
-                let _ = client.abort_multipart_upload().bucket(bucket).key(key).upload_id(id).send().await;
-            });
+        // A sink dropped before its upload was completed (the client hung up, even while the last
+        // parts went out) must not leave parts billed forever.
+        self.in_flight.abort_all();
+        self.abort_multipart();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use axum::extract::Request;
+
+    use super::*;
+
+    /// An object store that answers everything but the request `hangs_on`, and the requests it got.
+    async fn store(hangs_on: &'static str) -> (Active, Arc<Mutex<Vec<String>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let app = axum::Router::new().fallback(move |request: Request| {
+            let what = match (request.method().as_str(), request.uri().query().unwrap_or_default()) {
+                ("POST", query) if query.contains("uploadId") => "complete",
+                ("POST", _) => "create",
+                ("DELETE", _) => "abort",
+                _ => "part",
+            };
+            log.lock().unwrap().push(what.to_string());
+            async move {
+                if what == hangs_on {
+                    std::future::pending::<()>().await;
+                }
+                let body = match what {
+                    "create" => {
+                        "<InitiateMultipartUploadResult><UploadId>one</UploadId></InitiateMultipartUploadResult>"
+                    }
+                    "complete" => "<CompleteMultipartUploadResult><ETag>e</ETag></CompleteMultipartUploadResult>",
+                    _ => "",
+                };
+                ([("etag", "\"e\"")], body)
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = super::super::StorageConfig {
+            provider: "s3".into(),
+            endpoint: format!("http://{}", listener.local_addr().unwrap()),
+            region: "us-east-1".into(),
+            bucket: "bucket".into(),
+            force_path_style: true,
+            access_key_id: "id".into(),
+            secret_access_key: "secret".into(),
+            version: 1,
+        };
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (Active { version: 1, client: super::super::build_client(&config, None), bucket: "bucket".into() }, seen)
+    }
+
+    async fn sent(seen: &Mutex<Vec<String>>, what: &str) -> bool {
+        for _ in 0..100 {
+            if seen.lock().unwrap().iter().any(|s| s == what) {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+        false
+    }
+
+    /// The client hangs up while the last part, or the request that puts them together, is under way.
+    #[tokio::test]
+    async fn an_upload_cut_off_at_its_end_is_aborted() {
+        for stage in ["part", "complete"] {
+            let (active, seen) = store(stage).await;
+            let mut sink = UploadSink::new(active, "key".into(), 8);
+            sink.write(b"more than one part").await.unwrap();
+            let finishing = tokio::spawn(sink.finish());
+            assert!(sent(&seen, stage).await);
+            // Long enough for `finish` to be waiting for the answer.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            finishing.abort();
+            assert!(sent(&seen, "abort").await, "cut off during {stage}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_completed_upload_is_not_aborted() {
+        let (active, seen) = store("nothing").await;
+        let mut sink = UploadSink::new(active, "key".into(), 8);
+        sink.write(b"more than one part").await.unwrap();
+        assert_eq!(sink.finish().await.unwrap(), 18);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!seen.lock().unwrap().iter().any(|s| s == "abort"));
     }
 }

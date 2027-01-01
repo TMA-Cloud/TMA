@@ -24,7 +24,7 @@ pub async fn csrf(req: Request, next: Next) -> Response {
 }
 
 /// Whether a request's host is the share domain, however the port or the root dot is written.
-fn is_share_host(host: &str, share_host: &str) -> bool {
+pub fn is_share_host(host: &str, share_host: &str) -> bool {
     let plain = |host: &str| {
         let host = host.trim().to_ascii_lowercase();
         let host = host.strip_suffix(":443").or_else(|| host.strip_suffix(":80")).unwrap_or(&host);

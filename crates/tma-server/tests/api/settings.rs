@@ -3,6 +3,7 @@
 use reqwest::Method;
 use serde_json::{Value, json};
 use tma_core::api::ActivitySettings;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::harness::{ADMIN, PASSWORD, Server, eventually, plain_http, put, read};
 
@@ -126,6 +127,58 @@ async fn a_share_domain_serves_only_links() {
     ] {
         assert_eq!(through(host, forwarded).await, 404, "{host} {forwarded}");
     }
+}
+
+/// The status of a GET sent as cleartext HTTP/2, which carries the host as `:authority` alone.
+async fn over_http2(server: &Server, host: &str, path: &str) -> u16 {
+    let mut socket = tokio::net::TcpStream::connect(server.base.trim_start_matches("http://")).await.unwrap();
+    // Indexed `:method: GET` and `:scheme: http`, then `:path` and `:authority` as plain text.
+    let mut block = vec![0x82, 0x86, 0x04, path.len() as u8];
+    block.extend(path.bytes());
+    block.extend([0x01, host.len() as u8]);
+    block.extend(host.bytes());
+    let mut sent = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    sent.extend([0, 0, 0, 4, 0, 0, 0, 0, 0]);
+    sent.extend([0, 0, block.len() as u8, 1, 0x5, 0, 0, 0, 1]);
+    sent.extend(block);
+    socket.write_all(&sent).await.unwrap();
+    loop {
+        let mut head = [0; 9];
+        socket.read_exact(&mut head).await.unwrap();
+        let mut frame = vec![0; u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize];
+        socket.read_exact(&mut frame).await.unwrap();
+        if head[3] == 1 {
+            return match frame[0] {
+                0x88 => 200,
+                0x8d => 404,
+                other => panic!("a status the test does not know: {other:#x}"),
+            };
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_share_domain_holds_over_http2() {
+    let Some(server) = Server::start("share_http2").await else { return };
+    let admin = server.sign_up("Ada", ADMIN).await;
+    admin.save_share_base_url("https://share.test").await.unwrap();
+    assert_eq!(over_http2(&server, "cloud.test", "/api/signup-status").await, 200);
+    assert_eq!(over_http2(&server, "share.test", "/api/signup-status").await, 404);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_share_address_that_cannot_work_is_refused() {
+    let Some(server) = Server::start("share_address").await else { return };
+    let admin = server.sign_up("Ada", ADMIN).await;
+    let own = server.base.clone();
+    for bad in ["share.example.com:8443", "ftp://share.test", "nonsense", &own, &format!("{own}/s/")] {
+        assert_eq!(admin.save_share_base_url(bad).await.unwrap_err().status, 400, "{bad}");
+    }
+    let unfinished = admin.save_share_base_url("share.example.com").await.unwrap_err();
+    assert_eq!((unfinished.status, unfinished.message.contains("https://")), (400, true), "{unfinished:?}");
+    assert_eq!(admin.share_base_url().await.unwrap().url, None);
+    admin.save_share_base_url("https://share.test:8443").await.unwrap();
+    admin.profile().await.unwrap();
 }
 
 /// A forwarded address counts only when it comes from a proxy the first user named.

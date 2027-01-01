@@ -35,7 +35,8 @@ pub async fn stream(State(state): State<AppState>, user: AuthUser) -> Response {
             loop {
                 let next = tokio::time::timeout(IDLE_RECHECK, sub.rx.recv()).await;
                 if checked.elapsed() >= RECHECK {
-                    if !auth::still_signed_in(&state, &user).await {
+                    // Only a clear no ends it; a database that did not answer is asked again.
+                    if matches!(auth::still_signed_in(&state, &user).await, Ok(false)) {
                         break;
                     }
                     checked = Instant::now();

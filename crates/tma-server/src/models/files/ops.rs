@@ -9,6 +9,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use super::{allocate_name, assert_live_folders, clash_pattern};
 use crate::error::DomainError;
 use crate::jobs::{JobQueue, queues};
+use crate::models::shares;
 use crate::storage::Storage;
 
 /// A free name in the target folder for each incoming item, in order; files and
@@ -58,8 +59,13 @@ async fn allocate_target_names(
 }
 
 /// Move items under `parent` (root when `None`). Hierarchy changes of one
-/// account are serialised across processes by an advisory lock.
-pub async fn move_items(pool: &PgPool, ids: &[String], parent: Option<&str>, owner: &str) -> anyhow::Result<()> {
+/// account are serialised across processes by an advisory lock. Returns the shares some joined.
+pub async fn move_items(
+    pool: &PgPool,
+    ids: &[String],
+    parent: Option<&str>,
+    owner: &str,
+) -> anyhow::Result<Vec<String>> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))").bind(owner).execute(&mut *tx).await?;
     super::crud::lock_account(&mut tx, owner).await?;
@@ -109,28 +115,41 @@ pub async fn move_items(pool: &PgPool, ids: &[String], parent: Option<&str>, own
     // Items already in the target stay put, like a paste back into the same folder.
     let moving: Vec<&(String, Option<String>, String, String)> =
         rows.iter().filter(|r| r.1.as_deref() != parent).collect();
+    let mut joining = Vec::new();
     if !moving.is_empty() {
         let levels = super::depth::levels(&mut tx, ids, owner).await?;
         super::depth::check(&mut tx, parent, levels).await?;
         let items: Vec<(Option<String>, String, String)> =
             moving.iter().map(|r| (Some(r.0.clone()), r.3.clone(), r.2.clone())).collect();
         let names = allocate_target_names(&mut tx, owner, parent, &items).await?;
-        let move_ids: Vec<&str> = moving.iter().map(|r| r.0.as_str()).collect();
-        sqlx::query(
-            "UPDATE files f SET parent_id = $1, name = incoming.name FROM unnest($2::text[], $3::text[]) AS incoming(id, name)
-              WHERE f.id = incoming.id AND f.user_id = $4",
-        )
-        .bind(parent)
-        .bind(&move_ids)
-        .bind(&names)
-        .bind(owner)
-        .execute(&mut *tx)
-        .await?;
         let moved: Vec<String> = moving.iter().map(|r| r.0.clone()).collect();
-        crate::models::shares::leave_old_shares(&mut tx, &moved, owner).await?;
+        // Before the move: a share the item is already under may lack it for a reason.
+        joining = shares::shares_to_join(&mut tx, &moved, parent, owner).await?;
+        // One old folder per statement. A folder and something inside it in the same one would
+        // count that twice in the target, where the inner row happens to come first.
+        let mut by_folder: HashMap<Option<&str>, (Vec<&str>, Vec<&str>)> = HashMap::new();
+        for (row, name) in moving.iter().zip(&names) {
+            let (ids, new_names) = by_folder.entry(row.1.as_deref()).or_default();
+            ids.push(&row.0);
+            new_names.push(name);
+        }
+        for (ids, new_names) in by_folder.values() {
+            sqlx::query(
+                "UPDATE files f SET parent_id = $1, name = incoming.name FROM unnest($2::text[], $3::text[]) AS incoming(id, name)
+                  WHERE f.id = incoming.id AND f.user_id = $4",
+            )
+            .bind(parent)
+            .bind(ids)
+            .bind(new_names)
+            .bind(owner)
+            .execute(&mut *tx)
+            .await?;
+        }
+        shares::leave_old_shares(&mut tx, &moved, owner).await?;
+        shares::join_shares(&mut tx, &joining, owner).await?;
     }
     tx.commit().await?;
-    Ok(())
+    Ok(joining.into_iter().map(|(_, share)| share).collect())
 }
 
 /// Reserve quota for a long object copy without holding the account row lock during I/O. An
@@ -275,20 +294,10 @@ async fn copy_staged(
         sqlx::query_scalar("SELECT COALESCE(MAX(depth) + 1, 0)::bigint FROM copy_stage WHERE type = 'folder'")
             .fetch_one(&mut *conn)
             .await?;
+    // Before anything is stored, and once more below: the target may be moved meanwhile.
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
     super::depth::check(&mut tx, parent, levels).await?;
-    let items: Vec<(Option<String>, String, String)> = roots.iter().map(|r| (None, r.2.clone(), r.3.clone())).collect();
-    let names = allocate_target_names(&mut tx, owner, parent, &items).await?;
     tx.commit().await?;
-    let orders: Vec<i32> = roots.iter().map(|r| r.0).collect();
-    sqlx::query(
-        "UPDATE copy_stage stage SET new_name = incoming.name FROM unnest($1::int[], $2::text[]) AS incoming(root_order, name)
-          WHERE stage.depth = 0 AND stage.root_order = incoming.root_order",
-    )
-    .bind(&orders)
-    .bind(&names)
-    .execute(&mut *conn)
-    .await?;
     let bytes: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(size), 0)::bigint FROM copy_stage WHERE type = 'file'")
         .fetch_one(&mut *conn)
         .await?;
@@ -312,6 +321,8 @@ async fn copy_staged(
         super::crud::lock_account(&mut tx, owner).await?;
         // The target may have been trashed while the job waited in the queue.
         assert_live_folders(&mut *tx, &[parent.map(String::from)], owner).await?;
+        super::depth::check(&mut tx, parent, levels).await?;
+        name_copies(&mut tx, owner, parent, &roots).await?;
         sqlx::query(
             "INSERT INTO files (id, name, type, size, mime_type, path, parent_id, user_id, starred, shared, modified, dek_wrapped, dek_kek_version)
              SELECT new_id, new_name, type, size, mime_type, new_path, new_parent_id, $1, starred, FALSE, modified,
@@ -350,6 +361,28 @@ async fn copy_staged(
             Err(err)
         }
     }
+}
+
+/// Give the staged roots (order, id, name, type) names that are free in the target. Under the
+/// account's lock and only now: copying the objects took a while, in which others were taken.
+async fn name_copies(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: &str,
+    parent: Option<&str>,
+    roots: &[(i32, String, String, String)],
+) -> anyhow::Result<()> {
+    let items: Vec<(Option<String>, String, String)> = roots.iter().map(|r| (None, r.2.clone(), r.3.clone())).collect();
+    let names = allocate_target_names(tx, owner, parent, &items).await?;
+    let orders: Vec<i32> = roots.iter().map(|r| r.0).collect();
+    sqlx::query(
+        "UPDATE copy_stage stage SET new_name = incoming.name FROM unnest($1::int[], $2::text[]) AS incoming(root_order, name)
+          WHERE stage.depth = 0 AND stage.root_order = incoming.root_order",
+    )
+    .bind(&orders)
+    .bind(&names)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// Queue what killed attempts at this copy stored; none of them can commit after this one.

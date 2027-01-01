@@ -69,15 +69,20 @@ pub struct PartFailure {
     pub error: String,
 }
 
+/// How long the store may take over an upload nobody waits for any more.
+const LANDING_SECS: i64 = 60;
+
 /// Objects written by a request; deleted (via the worker) unless disarmed.
 pub struct UploadedKeys {
     state: AppState,
     keys: Vec<String>,
+    /// Those whose last request was sent and not answered: they may yet turn up in the bucket.
+    landing: Vec<String>,
 }
 
 impl UploadedKeys {
-    fn new(state: AppState) -> Self {
-        Self { state, keys: Vec::new() }
+    pub fn new(state: AppState) -> Self {
+        Self { state, keys: Vec::new(), landing: Vec::new() }
     }
 
     /// The handler stored rows for these keys; they are no longer orphans.
@@ -92,15 +97,19 @@ impl UploadedKeys {
 
 impl Drop for UploadedKeys {
     fn drop(&mut self) {
-        if self.keys.is_empty() {
-            return;
+        for (keys, delay) in [(std::mem::take(&mut self.keys), 0), (std::mem::take(&mut self.landing), LANDING_SECS)] {
+            if keys.is_empty() {
+                continue;
+            }
+            let state = self.state.clone();
+            tokio::spawn(async move {
+                tracing::info!(
+                    count = keys.len(),
+                    "[StreamUpload] Cleaning up objects of a failed or abandoned upload"
+                );
+                cleanup::enqueue_object_cleanup(&state, keys, "stream-upload-abandoned", delay).await;
+            });
         }
-        let keys = std::mem::take(&mut self.keys);
-        let state = self.state.clone();
-        tokio::spawn(async move {
-            tracing::info!(count = keys.len(), "[StreamUpload] Cleaning up objects of a failed or abandoned upload");
-            cleanup::enqueue_object_cleanup(&state, keys, "stream-upload-abandoned").await;
-        });
     }
 }
 
@@ -189,10 +198,9 @@ pub async fn receive(
         let this_index = index;
         index += 1;
         let allowed = space.map_or(max_bytes, |left| left.min(max_bytes));
-        match store_stream(state, &mut field, &mut pace, &file_name, declared, allowed, this_index).await {
+        match store_stream(&mut out.keys, &mut field, &mut pace, &file_name, declared, allowed, this_index).await {
             Ok(upload) => {
                 space = space.map(|left| left.saturating_sub(upload.size.max(0) as u64));
-                out.keys.keys.push(upload.storage_name.clone());
                 out.uploads.push(upload);
             }
             Err(reason) => {
@@ -213,9 +221,9 @@ pub async fn receive(
     Ok(out)
 }
 
-/// Stream `chunks` into a new encrypted object; the shared core of every upload.
+/// Stream `chunks` into a new encrypted object, noted in `keys`; the shared core of every upload.
 pub async fn store_stream<S, E>(
-    state: &AppState,
+    keys: &mut UploadedKeys,
     chunks: &mut S,
     pace: &mut Pace,
     file_name: &str,
@@ -227,6 +235,7 @@ where
     S: futures::Stream<Item = Result<Bytes, E>> + Unpin,
     E: std::fmt::Display,
 {
+    let state = keys.state.clone();
     let id = generate_id();
     let storage_name = format!("{id}{}", tma_core::names::extname(file_name));
     let dek = state.keyring.new_dek().map_err(|e| e.to_string())?;
@@ -272,7 +281,10 @@ where
     for part in encryptor.finish().map_err(|e| e.to_string())? {
         sink.write(&part).await.map_err(unavailable)?;
     }
+    // Noted first: cut off here, or answered with an error, the object may still be stored.
+    keys.landing.push(storage_name.clone());
     sink.finish().await.map_err(unavailable)?;
+    keys.keys.extend(keys.landing.pop());
     // The stored type comes from the content when it is recognisable, never just the client's word.
     let mime_type =
         detected.or(declared).filter(|m| !m.is_empty()).unwrap_or_else(|| "application/octet-stream".into());

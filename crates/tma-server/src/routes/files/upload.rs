@@ -14,7 +14,7 @@ use crate::error::{ApiError, ApiResult, DomainError};
 use crate::middleware::ReqCtx;
 use crate::models::files::crud::{self, PlannedUpload};
 use crate::models::files::locks::Actor;
-use crate::models::users;
+use crate::models::{shares, users};
 use crate::routes::{JsonBody, parent_id};
 use crate::services::audit::Event;
 use crate::services::events::types;
@@ -134,7 +134,7 @@ pub async fn single(
             .meta(json!({ "fileName": item.name, "fileSize": item.size })),
     );
     announce(&state, &auth.owner_id, &item, parent.as_deref(), types::FILE_UPLOADED).await;
-    cleanup::link_new_items(&state, &auth.owner_id, parent.as_deref(), vec![item.id.clone()]).await;
+    cleanup::link_new_items(&state, &auth.owner_id, vec![item.id.clone()]).await;
     Ok(Json(item))
 }
 
@@ -242,14 +242,15 @@ pub async fn bulk(
             }
         }
     }
+    // Also when no file made it: the folders made for them stay.
+    let mut new_items: Vec<String> = successful.iter().map(|f| f.id.clone()).collect();
+    new_items.extend(created_folders);
+    cleanup::link_new_items(&state, &auth.owner_id, new_items).await;
     if successful.is_empty() {
         return Err(ApiError::bad_request(
             failed.first().map(|f| f.error.clone()).unwrap_or_else(|| "All uploads failed".into()),
         ));
     }
-    let mut new_items: Vec<String> = successful.iter().map(|f| f.id.clone()).collect();
-    new_items.extend(created_folders);
-    cleanup::link_new_items(&state, &auth.owner_id, base.as_deref(), new_items).await;
     let total = outcome.uploads.len() + outcome.failures.len();
     state.audit.log(
         &ctx,
@@ -319,11 +320,9 @@ pub async fn replace(
         }
         other => other?,
     };
-    let (updated, superseded, parent) = replaced.ok_or_else(|| ApiError::not_found("File not found"))?;
+    let (updated, parent) = replaced.ok_or_else(|| ApiError::not_found("File not found"))?;
     outcome.keys.keep_all();
-    if let Some(old) = superseded {
-        cleanup::enqueue_object_cleanup(&state, vec![old], "replaced-file-object").await;
-    }
+    shares::forget_links_of(&state.pool, &state.cache, std::slice::from_ref(&updated.id)).await;
     state.audit.log(
         &ctx,
         Event::new("file.update")

@@ -8,7 +8,7 @@ use tma_core::api::{ActivitySettings, CloudDriveConfig, SignupStatus};
 
 use crate::auth::{AuthUser, require_first_user};
 use crate::error::{ApiError, ApiResult};
-use crate::middleware::ReqCtx;
+use crate::middleware::{ReqCtx, is_share_host};
 use crate::models::accounts;
 use crate::routes::JsonBody;
 use crate::services::audit::Event;
@@ -228,6 +228,13 @@ pub async fn save_share_base_url(
     )
     .await?;
     let url = body.get("url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    // The share domain serves nothing but links, so this would shut everyone out of the app.
+    let own = url.as_deref().and_then(settings::host_of);
+    if own.is_some_and(|own| ctx.named_hosts.iter().any(|host| is_share_host(host, &own))) {
+        return Err(ApiError::bad_request(
+            "This is the address of the app itself. Share links need an address of their own.",
+        ));
+    }
     settings::set_share_base_url(&state.pool, &auth.user_id, url.clone()).await?;
     state.settings_changed().await;
     audit_update(&state, &ctx, json!({ "setting": "share_base_url_config", "url": url }));

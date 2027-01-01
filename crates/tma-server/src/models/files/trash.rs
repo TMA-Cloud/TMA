@@ -6,6 +6,8 @@ use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::jobs::{JobQueue, queues};
 
+const DELETED: &str = "deleted-files";
+
 /// Move items and their subtrees to the trash; returns every trashed id.
 pub async fn trash(pool: &PgPool, ids: &[String], owner: &str) -> anyhow::Result<Vec<String>> {
     let mut tx = pool.begin().await?;
@@ -72,19 +74,20 @@ pub async fn count_tree(
 
 /// Restore trees to where they were (or the root when that folder is gone),
 /// renaming any item whose name is now taken.
-pub async fn restore(pool: &PgPool, ids: &[String], owner: &str) -> anyhow::Result<i64> {
+/// Returns how many came back and the shares some of them joined.
+pub async fn restore(pool: &PgPool, ids: &[String], owner: &str) -> anyhow::Result<(i64, Vec<String>)> {
     let mut tx = pool.begin().await?;
     super::crud::lock_account(&mut tx, owner).await?;
     sqlx::query(
         "CREATE TEMP TABLE restore_stage ON COMMIT DROP AS
-         WITH RECURSIVE sub(id, name, parent_id, depth, visited) AS (
-           SELECT id, name, parent_id, 0, ARRAY[id] FROM files WHERE id = ANY($1::text[]) AND user_id = $2 AND deleted_at IS NOT NULL
+         WITH RECURSIVE sub(id, name, parent_id, deleted_at, depth, visited) AS (
+           SELECT id, name, parent_id, deleted_at, 0, ARRAY[id] FROM files WHERE id = ANY($1::text[]) AND user_id = $2 AND deleted_at IS NOT NULL
            UNION ALL
-           SELECT child.id, child.name, child.parent_id, sub.depth + 1, sub.visited || child.id
+           SELECT child.id, child.name, child.parent_id, child.deleted_at, sub.depth + 1, sub.visited || child.id
              FROM files child JOIN sub ON child.parent_id = sub.id
             WHERE child.user_id = $2 AND child.deleted_at IS NOT NULL AND NOT child.id = ANY(sub.visited)
          )
-         SELECT DISTINCT ON (id) id, name, parent_id, depth, NULL::text AS new_parent_id, NULL::text AS new_name
+         SELECT DISTINCT ON (id) id, name, parent_id, deleted_at, depth, NULL::text AS new_parent_id, NULL::text AS new_name
            FROM sub ORDER BY id, depth",
     )
     .bind(ids)
@@ -94,7 +97,7 @@ pub async fn restore(pool: &PgPool, ids: &[String], owner: &str) -> anyhow::Resu
     let staged: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM restore_stage").fetch_one(&mut *tx).await?;
     if staged == 0 {
         tx.commit().await?;
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
     sqlx::query(
         "UPDATE restore_stage stage SET new_parent_id = CASE
@@ -108,12 +111,20 @@ pub async fn restore(pool: &PgPool, ids: &[String], owner: &str) -> anyhow::Resu
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "UPDATE restore_stage stage SET new_name = CASE WHEN
-           EXISTS (SELECT 1 FROM files active WHERE active.user_id = $1 AND active.deleted_at IS NULL
-                     AND active.parent_id IS NOT DISTINCT FROM stage.new_parent_id AND lower(active.name) = lower(stage.name))
-           OR EXISTS (SELECT 1 FROM restore_stage earlier WHERE earlier.new_parent_id IS NOT DISTINCT FROM stage.new_parent_id
-                        AND lower(earlier.name) = lower(stage.name) AND earlier.id < stage.id)
-         THEN left(stage.name, 225) || ' (restored-' || stage.id || ')' ELSE stage.name END",
+        // Each side is read once: compared row by row, a folder of 20,000 items took over a minute.
+        "UPDATE restore_stage stage
+            SET new_name = CASE WHEN named.taken
+                  THEN left(stage.name, 225) || ' (restored-' || stage.id || ')' ELSE stage.name END
+           FROM (WITH active AS (
+                   SELECT DISTINCT COALESCE(parent_id, '') AS parent, lower(name) AS name FROM files
+                    WHERE user_id = $1 AND deleted_at IS NULL
+                      AND (parent_id IS NULL OR parent_id IN (SELECT DISTINCT new_parent_id FROM restore_stage)))
+                 SELECT s.id, active.name IS NOT NULL
+                          OR row_number() OVER (PARTITION BY s.new_parent_id, lower(s.name) ORDER BY s.id) > 1 AS taken
+                   FROM restore_stage s
+                   LEFT JOIN active ON active.parent = COALESCE(s.new_parent_id, '') AND active.name = lower(s.name)
+                ) named
+          WHERE named.id = stage.id",
     )
     .bind(owner)
     .execute(&mut *tx)
@@ -130,16 +141,58 @@ pub async fn restore(pool: &PgPool, ids: &[String], owner: &str) -> anyhow::Resu
             .fetch_all(&mut *tx)
             .await?;
     crate::models::shares::leave_old_shares(&mut tx, &moved, owner).await?;
+    let joined = join_newer_shares(&mut tx, owner).await?;
     tx.commit().await?;
-    Ok(staged)
+    Ok((staged, joined))
 }
 
-/// Queue the objects of deleted rows for deletion, in the transaction that deletes the
-/// rows: whichever way it ends, no row is left without its bytes and no bytes are forgotten.
-async fn queue_objects(tx: &mut Transaction<'_, Postgres>, paths: Vec<Option<String>>) -> anyhow::Result<()> {
+/// Add what `restore` brings back to the shares its folder got while it was in the trash, be that
+/// folder restored with it or there already. An older share it is not in is one it was taken out
+/// of, and stays so, with all it holds. Returns the shares joined.
+async fn join_newer_shares(tx: &mut Transaction<'_, Postgres>, owner: &str) -> anyhow::Result<Vec<String>> {
+    let joined: Vec<(String, String)> = sqlx::query_as(
+        "WITH RECURSIVE inside(share_id, id, since) AS (
+           SELECT slf.share_id, folder.id, GREATEST(sl.created_at, folder.shared_at) FROM files folder
+             JOIN share_link_files slf ON slf.file_id = folder.id
+             JOIN share_links sl ON sl.id = slf.share_id AND sl.user_id = $1
+            WHERE folder.id IN (SELECT DISTINCT new_parent_id FROM restore_stage)
+           UNION ALL
+           SELECT inside.share_id, child.id, inside.since FROM restore_stage child
+             JOIN inside ON child.new_parent_id = inside.id
+            WHERE inside.since > child.deleted_at
+              AND NOT EXISTS (SELECT 1 FROM share_link_files slf
+                               WHERE slf.share_id = inside.share_id AND slf.file_id = child.id)
+         )
+         INSERT INTO share_link_files(share_id, file_id)
+         SELECT share_id, id FROM inside ON CONFLICT DO NOTHING RETURNING share_id, file_id",
+    )
+    .bind(owner)
+    .fetch_all(&mut **tx)
+    .await?;
+    let (mut shares, files): (Vec<String>, Vec<String>) = joined.into_iter().unzip();
+    if !files.is_empty() {
+        sqlx::query(
+            "UPDATE files SET shared = TRUE, shared_at = COALESCE(shared_at, NOW()) WHERE id = ANY($1::text[])",
+        )
+        .bind(&files)
+        .execute(&mut **tx)
+        .await?;
+    }
+    shares.sort();
+    shares.dedup();
+    Ok(shares)
+}
+
+/// Queue the objects of deleted or replaced rows for deletion, in the transaction that changes
+/// the rows: whichever way it ends, no row is left without its bytes and no bytes are forgotten.
+pub(super) async fn queue_objects(
+    tx: &mut Transaction<'_, Postgres>,
+    paths: Vec<Option<String>>,
+    reason: &str,
+) -> anyhow::Result<()> {
     let keys: Vec<String> = paths.into_iter().flatten().collect();
     if !keys.is_empty() {
-        let job = json!({ "keys": keys, "reason": "deleted-files" });
+        let job = json!({ "keys": keys, "reason": reason });
         JobQueue::send_with(&mut **tx, queues::OBJECT_CLEANUP, job, None, 0).await?;
     }
     Ok(())
@@ -199,7 +252,7 @@ pub async fn delete_forever(pool: &PgPool, ids: &[String], owner: &str, all_tras
             .fetch_all(&mut *tx)
             .await?;
             total += paths.len() as i64;
-            queue_objects(&mut tx, paths).await?;
+            queue_objects(&mut tx, paths, DELETED).await?;
             sqlx::query("DELETE FROM delete_stage WHERE id = ANY($1::text[])").bind(&batch).execute(&mut *tx).await?;
             tx.commit().await?;
         }
@@ -240,7 +293,7 @@ pub async fn cleanup_expired(pool: &PgPool) -> anyhow::Result<(i64, i64, bool)> 
         .fetch_all(&mut *tx)
         .await?;
         files += paths.len() as i64;
-        queue_objects(&mut tx, paths).await?;
+        queue_objects(&mut tx, paths, DELETED).await?;
         tx.commit().await?;
         batches += 1;
         if expired.len() < 500 {
@@ -262,7 +315,8 @@ pub async fn cleanup_expired(pool: &PgPool) -> anyhow::Result<(i64, i64, bool)> 
         tx.commit().await?;
         folders += deleted;
         batches += 1;
-        if expired.len() < 500 {
+        // Each pass empties the folders above, down to a pass that finds none.
+        if deleted == 0 {
             break;
         }
     }

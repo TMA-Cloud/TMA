@@ -1,7 +1,7 @@
 //! What the worker cleans up by itself, orphan review, and the audit log.
 
 use serde_json::{Value, json};
-use tma_client::View;
+use tma_client::{ListQuery, View};
 use tma_server::jobs::{Job, queues};
 use tma_server::models::files::{ops, trash};
 use tma_server::models::shares;
@@ -258,6 +258,23 @@ async fn a_copy_taken_over_twice_keeps_its_bytes() {
     assert_eq!(server.count(&active).await, 1);
 }
 
+/// A folder goes once it is empty, so a tree takes several passes; all of them are today's.
+#[tokio::test(flavor = "multi_thread")]
+async fn expired_folders_go_with_everything_in_them() {
+    let Some((server, admin)) = Server::with_storage("expired_tree").await else { return };
+    let mut folder = None;
+    for level in 0..4 {
+        folder = Some(admin.create_folder(&format!("Level {level}"), folder.as_deref()).await.unwrap().id);
+    }
+    put(&admin, "deep.txt", "deep", folder.as_deref()).await;
+    let top = admin.list(&View::Folder(None), &ListQuery::default()).await.unwrap().files.remove(0).id;
+    admin.trash(&[top]).await.unwrap();
+    server.sql("UPDATE files SET deleted_at = NOW() - INTERVAL '16 days'").await;
+    let done = run_task(&server, "cleanup-expired-trash").await;
+    assert_eq!(done, json!({ "files": 1, "folders": 4, "hasMore": false }));
+    assert_eq!(server.count("SELECT COUNT(*) FROM files").await, 0);
+}
+
 /// Every write waits for its account before it holds anything else, or two could wait for each other.
 #[tokio::test(flavor = "multi_thread")]
 async fn writes_lock_the_account_first() {
@@ -338,4 +355,21 @@ async fn a_worker_heard_of_in_time_keeps_its_job() {
     let (expired, ()) = tokio::join!(server.state.jobs.expire_stale(), heard);
     assert_eq!(expired.unwrap(), 0);
     assert_eq!(server.count("SELECT COUNT(*) FROM job_queue WHERE state = 'active' AND retry_count = 0").await, 1);
+}
+
+/// A save cut off right after its commit asks for its object to go; with the queue out of
+/// reach that happens at once, and must see the row like the worker does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cleanup_without_the_queue_spares_objects_in_use() {
+    let Some((server, admin)) = Server::with_storage("cleanup_inline").await else { return };
+    let kept = put(&admin, "kept.txt", "kept", None).await.id;
+    let used = server.objects().await;
+    assert_eq!(used.len(), 1);
+    server.s3().put_object().bucket(&server.services.bucket).key("nobodys").send().await.unwrap();
+    server.sql("ALTER TABLE job_queue RENAME TO job_queue_away").await;
+    let keys = server.objects().await.into_iter().collect();
+    tma_server::services::cleanup::enqueue_object_cleanup(&server.state, keys, "test", 0).await;
+    server.sql("ALTER TABLE job_queue_away RENAME TO job_queue").await;
+    assert_eq!(server.objects().await, used, "only the object nothing points at went");
+    assert_eq!(read(&admin, &kept).await, "kept");
 }

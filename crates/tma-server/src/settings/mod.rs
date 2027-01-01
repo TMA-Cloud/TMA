@@ -93,12 +93,7 @@ impl AppSettings {
 
     /// The share domain's host (`share.example.com:8443`), when one is configured.
     pub fn share_base_host(&self) -> Option<String> {
-        let url = url::Url::parse(self.share_base_url.as_deref()?.trim()).ok()?;
-        let host = url.host_str()?;
-        Some(match url.port() {
-            Some(port) => format!("{host}:{port}"),
-            None => host.to_string(),
-        })
+        host_of(self.share_base_url.as_deref()?)
     }
 
     /// The share domain's origin, used to build public links.
@@ -106,6 +101,16 @@ impl AppSettings {
         let url = url::Url::parse(self.share_base_url.as_deref()?.trim()).ok()?;
         Some(url.origin().ascii_serialization()).filter(|o| o != "null")
     }
+}
+
+/// The host a URL names, with its port unless that is the scheme's own.
+pub fn host_of(url: &str) -> Option<String> {
+    let url = url::Url::parse(url.trim()).ok()?;
+    let host = url.host_str()?;
+    Some(match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    })
 }
 
 const SELECT_SETTINGS: &str = "SELECT signup_enabled, first_user_id, share_base_url,

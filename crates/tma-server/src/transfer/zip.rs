@@ -10,15 +10,16 @@ use axum::response::Response;
 use bytes::{BufMut, Bytes, BytesMut};
 use flate2::Compression;
 use flate2::write::DeflateEncoder;
-use futures::{Stream, StreamExt};
+use futures::StreamExt;
 use jiff::Timestamp;
 use jiff::tz::Offset;
 use tma_core::names::{numbered_name, portable_name};
 
 use crate::crypto::Decryptor;
 use crate::error::ApiError;
-use crate::models::files::archive::ArchiveEntry;
+use crate::models::files::archive::{ArchiveEntry, CurrentFile, Selection};
 use crate::state::AppState;
+use crate::storage::ByteStreamBox;
 
 const FLAGS: u16 = 0x0008 | 0x0800; // data descriptor + UTF-8 names
 const U32_MAX: u64 = 0xFFFF_FFFF;
@@ -241,44 +242,57 @@ impl Names {
     }
 }
 
-/// Stream a ZIP of `entries`, calling `on_file` for each stored file added. `folders` are the
+/// Open a listed file as it is now; `None` leaves it out, because it is gone by now. A save or
+/// a deletion between reading the row and its object takes the object away: then look again.
+async fn open(state: &AppState, items: &Selection, id: &str) -> anyhow::Result<Option<(CurrentFile, ByteStreamBox)>> {
+    let mut missing: Option<String> = None;
+    loop {
+        let Some(file) = items.current(id).await? else { return Ok(None) };
+        let Some(key) = file.path.clone().filter(|k| super::download::is_valid_key(k)) else { return Ok(None) };
+        match state.storage.get(&key, None).await {
+            Ok(source) => return Ok(Some((file, source))),
+            Err(err) if missing.as_ref() == Some(&key) => return Err(err),
+            Err(_) => missing = Some(key),
+        }
+    }
+}
+
+/// Stream a ZIP of `items`, calling `on_file` for each stored file added. `folders` are the
 /// names of those picked together with files.
-pub fn response<S, F>(
+pub fn response<F>(
     state: &AppState,
     archive_name: &str,
     folders: &[&str],
-    entries: S,
+    items: Selection,
     on_file: F,
 ) -> Result<Response, ApiError>
 where
-    S: Stream<Item = anyhow::Result<ArchiveEntry>> + Send + 'static,
     F: Fn(&ArchiveEntry) + Send + 'static,
 {
     let state = state.clone();
     let mut names = Names::with_folders(folders.iter().copied());
     let body = async_stream::try_stream! {
         let mut zip = ZipWriter::default();
-        let mut entries = Box::pin(entries);
+        let mut entries = Box::pin(items.entries());
         while let Some(entry) = entries.next().await {
             let entry = entry?;
             let name = entry_name(&entry.archive_path, &entry.id);
-            let modified = entry.modified;
             if entry.item_type == "folder" {
                 if !names.folder(&name) {
                     continue;
                 }
-                yield zip.begin(&format!("{name}/"), 0, modified);
+                yield zip.begin(&format!("{name}/"), 0, entry.modified);
                 yield zip.end(0, 0, 0);
                 continue;
             }
-            let Some(key) = entry.path.clone().filter(|k| super::download::is_valid_key(k)) else { continue };
+            // Before the header, which cannot be taken back.
+            let Some((file, mut source)) = open(&state, &items, &entry.id).await? else { continue };
             on_file(&entry);
             let name = names.file(name);
-            let kind = tma_core::file_kind(&entry.archive_path, entry.mime_type.as_deref());
+            let kind = tma_core::file_kind(&entry.archive_path, file.mime_type.as_deref());
             let deflate = !kind.is_precompressed();
-            let ikm = state.keyring.resolve_ikm(entry.dek_wrapped.as_deref(), entry.dek_kek_version)?;
-            yield zip.begin(&name, if deflate { 8 } else { 0 }, modified);
-            let mut source = state.storage.get(&key, None).await?;
+            let ikm = state.keyring.resolve_ikm(file.dek_wrapped.as_deref(), file.dek_kek_version)?;
+            yield zip.begin(&name, if deflate { 8 } else { 0 }, file.modified);
             let mut decryptor = Some(Decryptor::new(ikm));
             let mut crc = crc32fast::Hasher::new();
             let mut encoder = deflate.then(|| DeflateEncoder::new(Vec::new(), Compression::fast()));
