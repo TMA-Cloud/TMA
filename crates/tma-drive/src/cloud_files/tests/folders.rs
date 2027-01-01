@@ -351,7 +351,7 @@ fn a_folder_renamed_just_as_it_is_marked_is_not_the_servers_one_of_its_old_name(
         let [from, to] = ["N", "M"].map(|name| format!("{name} {is_made_again}"));
         drive.go("mkdir", &from, "");
         let at = drive.at(&from);
-        let (id, opened) = (cfapi::file_id(&at).unwrap(), cfapi::Handle::open(&at, true, false).unwrap());
+        let (id, opened) = (cfapi::file_id(&at).unwrap(), cfapi::Handle::open_folder(&at).unwrap());
         drive.moves(&from, &to);
         if is_made_again {
             drive.go("mkdir", &from, "");

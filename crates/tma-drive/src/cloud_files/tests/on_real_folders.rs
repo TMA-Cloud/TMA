@@ -56,6 +56,27 @@ fn a_drive_whose_folder_is_given_by_its_short_name_works() {
     assert_eq!((&tree["P\\a.txt"], &tree["P\\b.txt"]), (&text("one"), &text("two")));
 }
 
+/// Windows takes it back when a program opens the file, and build 26100 after every change.
+#[test]
+fn a_handle_that_windows_took_back_is_opened_again_unless_the_file_changed() {
+    let Some(drive) = Drive::new(&[("a.txt", "one"), ("b.txt", "two")]) else { return };
+    drive.go("tree", "", "");
+    drive.cloud.down.store(true, Ordering::Relaxed);
+    let restamp = |file: &mut cfapi::Handle, id: &[u8]| {
+        file.update(&cfapi::Update { identity: Some(id), mark_in_sync: true, ..Default::default() })
+    };
+    let [mut a, mut b] = ["a.txt", "b.txt"].map(|name| cfapi::Handle::open(&drive.at(name), true, true).unwrap());
+    assert_eq!(drive.go("read", "a.txt", ""), "one");
+    drive.go("edit", "b.txt", "mine");
+    for id in [b"x\n2", b"x\n3"] {
+        restamp(&mut a, id).unwrap();
+        // Nor does a later step get at the edit.
+        assert!(restamp(&mut b, id).is_err());
+    }
+    assert_eq!(local::stamp(&drive.at("a.txt")).map(|stamp| stamp.version), Some(3));
+    assert!(!drive.is_synced("b.txt"));
+}
+
 #[test]
 fn a_shorter_version_from_the_server_is_shown_whole() {
     let Some(drive) = Drive::new(&[]) else { return };

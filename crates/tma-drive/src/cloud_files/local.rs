@@ -132,7 +132,7 @@ fn while_writable(path: &Path, work: impl FnOnce() -> std::io::Result<()>) -> st
 /// Windows does while something is moved into it.
 pub fn adopt_folder(path: &Path, stamp: &Stamp) -> std::io::Result<()> {
     let id = cfapi::file_id(path)?;
-    adopt_opened(Handle::open(path, true, false)?, id, path, stamp)
+    adopt_opened(Handle::open_folder(path)?, id, path, stamp)
 }
 
 /// Windows did not ask the drive about a rename until now: the server's folder of that name is
