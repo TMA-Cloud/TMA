@@ -173,7 +173,6 @@ pub fn show(ui: &mut egui::Ui, main: &mut Main, tasks: &Tasks, state: &mut Orpha
 
 /// How far back to look, and Rescan.
 fn controls(ui: &mut egui::Ui, main: &mut Main, tasks: &Tasks, state: &mut OrphanState, busy: bool) {
-    let scanning = main.settings.busy == Some("orphans");
     ui.horizontal_wrapped(|ui| {
         ui.set_row_height(32.0);
         ui.label("Ignore anything newer than");
@@ -190,8 +189,7 @@ fn controls(ui: &mut egui::Ui, main: &mut Main, tasks: &Tasks, state: &mut Orpha
                 }
             });
         });
-        let rescan = widgets::Button::secondary(if scanning { "Scanning…" } else { "Rescan" });
-        if ui.add_enabled(!busy, rescan).clicked() || grace != state.grace {
+        if ui.add_enabled(!busy, widgets::Button::secondary("Rescan")).clicked() || grace != state.grace {
             state.grace = grace;
             scan(main, tasks, state, Vec::new());
         }
@@ -205,8 +203,11 @@ fn tabs(ui: &mut egui::Ui, state: &mut OrphanState, report: Option<&OrphanReport
             (Tab::Storage, ph::HARD_DRIVES, "In storage, no record", report.map_or(0, |r| r.storage_orphans.count)),
             (Tab::Database, ph::DATABASE, "Record, no file", report.map_or(0, |r| r.database_orphans.count)),
         ];
+        // The narrowest phones have no room for the icon beside a count of several digits.
+        let icons = ui.available_width() >= 240.0;
         for (tab, icon, label, count) in tabs {
-            if ui.add(widgets::Button::choice(format!("{icon}  {label}  ({count})"), state.tab == tab)).clicked() {
+            let text = if icons { format!("{icon}  {label}  ({count})") } else { format!("{label}  ({count})") };
+            if ui.add(widgets::Button::choice(text, state.tab == tab)).clicked() {
                 state.tab = tab;
                 state.confirming = false;
             }

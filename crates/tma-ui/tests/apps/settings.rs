@@ -127,3 +127,17 @@ fn settings_that_do_not_come_can_be_asked_for_again() {
         window.see(loaded);
     }
 }
+
+/// On a slow connection the page can be open before the app knows that this is the first user.
+#[test]
+fn storage_opened_before_the_first_user_is_known_still_loads() {
+    let server = Server::start();
+    server.state().held = vec!["GET /api/user/signup-status"];
+    let mut window = Window::signed_in(HostKind::Web, &server);
+    window.click("Settings");
+    window.click("Storage");
+    window.see("of 1 GB used");
+    assert!(!window.shows("Storage bucket"), "only the first user sets it up");
+    server.state().held.clear();
+    window.see("a-long-account-name");
+}

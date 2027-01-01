@@ -438,6 +438,7 @@ pub fn load_instance(tasks: &Tasks, client: &Client, generation: u64) {
         },
         move |app, (status, storage, max)| {
             let Some(main) = app.main_mut(generation) else { return };
+            let before = main.instance.is_first_user;
             if let Ok(s) = status {
                 main.instance.hide_extensions = s.hide_file_extensions;
                 main.instance.is_first_user = s.can_toggle;
@@ -447,6 +448,13 @@ pub fn load_instance(tasks: &Tasks, client: &Client, generation: u64) {
                 main.instance.is_first_user |= s.can_configure;
             }
             main.instance.max_upload = max;
+            // A settings page opened before this was known has not asked for what only the first user sees.
+            let more = main.instance.is_first_user && !before && main.section == Section::Settings;
+            if let Screen::Main(main) = &mut app.screen
+                && more
+            {
+                crate::settings::opened(main, &app.tasks);
+            }
         },
     );
 }
