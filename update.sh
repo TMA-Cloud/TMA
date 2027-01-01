@@ -16,9 +16,9 @@
 #    3. Replaces the files, keeping the old ones in .update/backup-<time>/.
 #       A file you edited is left alone and the new one saved next to it as
 #       <name>.new. Put local compose changes in compose.override.yml instead.
-#    4. Adds settings that are new in .env.example to .env and refreshes the
+#    4. Adds settings that are new in this version to .env and refreshes the
 #       comments that came with it. Existing values and your own comments are
-#       never changed.
+#       never changed, and a setting you removed stays removed.
 #    5. Pulls the new image. When compose.yml moves to a new PostgreSQL major
 #       version, dumps the database, restores it into the new version and
 #       compares row counts; on any failure it goes back to the old version.
@@ -61,9 +61,60 @@ main() {
 
   # New files are private to the current user from the moment they exist.
   umask 077
-  cd "$dir"
+  # Started by itself (see TMA_UPDATE_REEXEC below) it is there already, and a
+  # relative TMA_DIR does not lead there again.
+  [[ -n "${TMA_UPDATE_REEXEC:-}" ]] || cd "$dir"
+  dir="$PWD"
   [[ -f compose.yml && -f .env ]] ||
     die "No compose.yml and .env in ${dir}. Run this in the install directory, set TMA_DIR, or install with setup.sh."
+
+  # 3.1.6 and older had a setting for each part of the two URLs, which nothing reads
+  # now. Not converted here: what .env allows in a password, a URL may not.
+  local -a url_lines=()
+  # The last KEY= in .env without quotes, or $2.
+  old_setting() {
+    local value
+    value="$(grep "^$1=" .env | tail -n1 | cut -d= -f2- | tr -d '\042\047\r' || true)"
+    printf '%s' "${value:-$2}"
+  }
+  if ! grep -q '^DATABASE_URL=.' .env && grep -qE '^DB_(HOST|USER|PASSWORD|NAME)=' .env; then
+    # The only value of DB_SSLMODE those versions acted on.
+    local db_params=""
+    [[ "$(old_setting DB_SSLMODE disable)" == require ]] && db_params="?sslmode=require"
+    url_lines+=("DATABASE_URL=postgresql://$(old_setting DB_USER postgres):<DB_PASSWORD>@$(old_setting DB_HOST postgres):$(old_setting DB_PORT 5432)/$(old_setting DB_NAME tma_cloud_storage)${db_params}")
+  fi
+  if ! grep -q '^REDIS_URL=.' .env && grep -qE '^REDIS_(HOST|PASSWORD)=' .env; then
+    local redis_auth=""
+    grep -q '^REDIS_PASSWORD=.' .env && redis_auth=":<REDIS_PASSWORD>@"
+    url_lines+=("REDIS_URL=redis://${redis_auth}$(old_setting REDIS_HOST redis):$(old_setting REDIS_PORT 6379)/$(old_setting REDIS_DB 0)")
+  fi
+  # Before 3.1.6 the master key was in .env; compose.yml mounts the file and cannot start without it.
+  key_steps() {
+    local old_keys
+    echo "Put the encryption key in a file of its own; without it no stored file opens. In ${dir}:"
+    echo "  mkdir -p secrets && chmod 700 secrets"
+    echo "  Write to secrets/file_encryption_key, with the value of each setting named in < >:"
+    echo "    $(old_setting FILE_KEK_VERSION 1):<FILE_ENCRYPTION_KEY>"
+    old_keys="$(sed -n 's/^FILE_ENCRYPTION_KEY_V\([0-9][0-9]*\)=..*/    \1:<FILE_ENCRYPTION_KEY_V\1>/p' .env)"
+    [[ -z "$old_keys" ]] || echo "$old_keys"
+    echo "  chmod 444 secrets/file_encryption_key"
+    echo "  Then leave FILE_ENCRYPTION_KEY= empty in .env"
+  }
+  local key_in_env=0
+  [[ ! -e secrets/file_encryption_key ]] && grep -q '^FILE_ENCRYPTION_KEY=.' .env && key_in_env=1
+
+  if ((${#url_lines[@]})); then
+    {
+      echo -e "${RED}[ERROR]${NC} This .env is from version 3.1.6 or older; newer versions read URLs instead of its DB_ and REDIS_ settings."
+      echo "Nothing in the stack was changed. Add to ${dir}/.env, with the value of each setting named in < >:"
+      printf '  %s\n' "${url_lines[@]}"
+      echo "A password may hold only letters, digits, - . _ and ~. If one holds anything else, change it first: https://tma-cloud.github.io/Wiki/docs/guides/operations/updating#updating-from-316-or-older"
+      ((key_in_env)) && key_steps
+      echo "Then run update.sh again."
+    } >&2
+    exit 1
+  fi
+
   command -v docker >/dev/null 2>&1 || die "Docker is required"
   docker compose version >/dev/null 2>&1 || die "Docker Compose v2 is required (the 'docker compose' command)"
   command -v curl >/dev/null 2>&1 || [[ -n "${TMA_LOCAL_SOURCE:-}" ]] || die "curl is required"
@@ -167,7 +218,7 @@ main() {
   for script in setup.sh rotate.sh update.sh scripts/db-backup-restore.sh; do
     name="${script##*/}"
     fetch "$script" "${staging}/${name}"
-    head -n1 "${staging}/${name}" | grep -q '^#!/usr/bin/env bash' || die "${name} is not a bash script"
+    grep -q '^#!/usr/bin/env bash' < <(head -n1 "${staging}/${name}") || die "${name} is not a bash script"
     bash -n "${staging}/${name}" || die "${name} has a syntax error; nothing was changed"
   done
   local -a compose_files=(-f "$new_compose")
@@ -176,11 +227,34 @@ main() {
     die "The new compose.yml does not load with this .env; nothing was changed"
   success "Downloaded and checked the new files"
 
+  # Whether $1, whose current checksum is $2, holds edits to keep.
+  has_edits() {
+    local name="$1" hash="$2" recorded
+    recorded="$(recorded_hash "$name")"
+    if grep -qxF "$hash offered:$name" "$manifest" 2>/dev/null ||
+      [[ "$name" == compose.yml && "$shipped_compose" == *" ${hash}"$'\n'* ]]; then
+      recorded="$hash"
+    fi
+    # No record means an install from before update.sh: nothing to compare, so update it.
+    [[ -n "$recorded" && "$hash" != "$recorded" && "${TMA_FORCE:-0}" != "1" ]]
+  }
+
+  # An edited compose.yml stays, and may well read the key from .env.
+  if ((key_in_env)) && ! has_edits compose.yml "$(file_hash compose.yml)"; then
+    {
+      echo -e "${RED}[ERROR]${NC} The new compose.yml reads the encryption key from secrets/file_encryption_key, and there is none."
+      echo "Nothing in the stack was changed."
+      key_steps
+      echo "Then run update.sh again."
+    } >&2
+    exit 1
+  fi
+
   # Copy a new file into place unless the current one has local edits.
   # Prints nothing when the file is already current.
   local -a replaced=() kept=()
   install_file() {
-    local src="$1" name="$2" mode="$3" new_hash current_hash recorded
+    local src="$1" name="$2" mode="$3" new_hash current_hash
     new_hash="$(file_hash "$src")"
     note_offered "$name" "$new_hash"
     if [[ -f "$name" ]]; then
@@ -190,13 +264,7 @@ main() {
         rm -f "${name}.new"
         return 0
       fi
-      recorded="$(recorded_hash "$name")"
-      if grep -qxF "$current_hash offered:$name" "$manifest" ||
-        [[ "$name" == compose.yml && "$shipped_compose" == *" ${current_hash}"$'\n'* ]]; then
-        recorded="$current_hash"
-      fi
-      # No record means an install from before update.sh: nothing to compare, so update it.
-      if [[ -n "$recorded" && "$current_hash" != "$recorded" && "${TMA_FORCE:-0}" != "1" ]]; then
+      if has_edits "$name" "$current_hash"; then
         cp "$src" "${name}.new"
         chmod "$mode" "${name}.new"
         kept+=("$name")
@@ -241,6 +309,16 @@ case "$h" in *:*@*)
   PGPASSWORD="$(printf '%b.' "$(printf %s "${a#*:}" | sed 's/\\/\\\\/g; s/%\(..\)/\\x\1/g')")"
   export PGPASSWORD="${PGPASSWORD%.}" ;;
 esac
+# A container of 3.1.6 or older has the image's own settings instead. With none of them,
+# its database is unknown, and an empty URL would reach the server all the same.
+if [ -z "$DATABASE_URL" ]; then
+  [ -z "$POSTGRES_USER_FILE" ] || POSTGRES_USER="$(cat "$POSTGRES_USER_FILE")"
+  [ -z "$POSTGRES_DB_FILE" ] || POSTGRES_DB="$(cat "$POSTGRES_DB_FILE")"
+  [ -n "$POSTGRES_USER$POSTGRES_DB" ] || exit 1
+  export PGUSER="${POSTGRES_USER:-postgres}"
+  export PGDATABASE="${POSTGRES_DB:-$PGUSER}"
+  PGURL=postgresql://
+fi
 EOF
 
   # A server that answers, not a container that is up: a refused one restarts in a loop.
@@ -253,17 +331,18 @@ EOF
   pg_exec() {
     if [[ -n "$pg_ctr" ]]; then
       # The one-off has no "postgres" alias, so the app can never reach it;
-      # inside it, the URL points at the server itself.
+      # inside it, the URL points at the server itself, and so does PGHOST without one.
       # shellcheck disable=SC2016 # expanded by the container's shell
       docker exec -i "$pg_ctr" sh -c 'u="${DATABASE_URL#*://}"; r="${u##*@}"
-export DATABASE_URL="postgresql://${u%@*}@127.0.0.1/${r#*/}"; exec "$@"' sh "$@"
+[ -z "$DATABASE_URL" ] || export DATABASE_URL="postgresql://${u%@*}@127.0.0.1/${r#*/}"
+export PGHOST=127.0.0.1; exec "$@"' sh "$@"
     else
       docker compose exec -T postgres "$@"
     fi
   }
 
   # Dump the running database to $1, written as $1.part and renamed once
-  # pg_restore can read it. Same options as scripts/db-backup-restore.sh: a
+  # pg_restore can read all of it. Same options as scripts/db-backup-restore.sh: a
   # consistent snapshot that does not block writers, restorable into a fresh database.
   dump_db() {
     mkdir -p backups
@@ -272,7 +351,7 @@ export DATABASE_URL="postgresql://${u%@*}@127.0.0.1/${r#*/}"; exec "$@"' sh "$@"
     if pg_exec sh -c "$pg_env"'exec pg_dump -d "$PGURL" "$@"' sh \
       --format=custom --compress=6 --lock-wait-timeout=15000 --no-owner --no-privileges --serializable-deferrable \
       </dev/null >"${1}.part" && [[ -s "${1}.part" ]] &&
-      pg_exec pg_restore --list <"${1}.part" >/dev/null; then
+      pg_exec pg_restore --file=/dev/null <"${1}.part"; then
       mv -f "${1}.part" "$1"
     else
       rm -f "${1}.part"
@@ -377,13 +456,24 @@ mv -f "$PG_MAJOR/.tma-upgraded.tmp" "$PG_MAJOR/.tma-upgraded" && rm -f ".tma-upg
 [ -s "$1/docker/PG_VERSION" ] || { echo "No PostgreSQL $1 data in the volume" >&2; exit 1; }
 rm -rf "$PG_MAJOR" && rm -f ".tma-upgrade-to-$PG_MAJOR"'
 
+  rename_setting() {
+    sed "s/^$1=/$2=/" .env >.env.tmp-update
+    chmod 600 .env.tmp-update
+    mv -f .env.tmp-update .env
+  }
+
   # Put back the compose.yml from before this update, so `docker compose up`
-  # keeps the old PostgreSQL. Returns 1 when this update did not replace it.
+  # keeps the old PostgreSQL, and the names it has for the settings renamed below.
+  # Returns 1 when this update did not replace it.
   restore_compose() {
     [[ -f "${backup}/compose.yml" ]] || return 1
     cp -p "${backup}/compose.yml" compose.yml.tmp-update
     mv -f compose.yml.tmp-update compose.yml
     record_hash compose.yml "$(file_hash compose.yml)"
+    local names
+    for names in ${renamed[@]+"${renamed[@]}"}; do
+      rename_setting "${names##* }" "${names%% *}"
+    done
     warn "compose.yml is back to the version from before this update"
   }
 
@@ -467,14 +557,43 @@ rm -rf "$PG_MAJOR" && rm -f ".tma-upgrade-to-$PG_MAJOR"'
     pg_volume "$pg_mark_sh" "$old" || return 1
   }
 
+  # Runs a function in a process group of its own, which Ctrl+C in the terminal does not reach.
+  # What the output is piped into (| tee) may be gone: lines then go to the terminal, or without
+  # one to the file $1.
+  shielded() {
+    local log="$1" pid line
+    shift
+    set -m
+    # Writing from there would stop it in a terminal that is set to tostop.
+    (trap '' TTOU; "$@" 2>&1 | while IFS= read -r line; do
+      { echo "$line"; } 2>/dev/null || { echo "$line" >/dev/tty; } 2>/dev/null || echo "$line" >>"$log"
+    done) &
+    pid=$!
+    set +m
+    # A signal that came before ends a wait early.
+    while :; do
+      wait "$pid"
+      kill -0 "$pid" 2>/dev/null || break
+    done
+  }
+
   # Back to the old server and its untouched data, and to the app images this
   # run's pull replaced, then stop the update.
   pg_rollback() {
+    trap '' INT TERM HUP PIPE
+    mkdir -p .update
+    # Ctrl+C ends a tee as well, if a moment later.
+    [[ ! -p /dev/fd/1 ]] || sleep 1
+    shielded ".update/interrupted-${stamp}.log" pg_go_back "$@" || true
+    exit 1
+  }
+  pg_go_back() {
     local old="$1" new="$2" dump="$3" pin="$4" entry ref before
-    trap '' INT TERM HUP
     warn "Going back to PostgreSQL ${old}"
     pg_stop_move || die "$(pg_stuck)"
-    docker compose "${compose_base[@]}" stop postgres </dev/null || true
+    # The app too: Docker goes on with a stop that was interrupted, and a container that still
+    # runs at the start below would not be started and end after it.
+    docker compose "${compose_base[@]}" stop app worker postgres </dev/null || true
     pg_volume "$pg_rollback_sh" "$old" ||
       die "Could not put the PostgreSQL ${old} data back in place; nothing was deleted. Look in the postgres-data volume under /var/lib/postgresql/.tma-upgrade, then run ./update.sh again."
     local -a files=("${compose_base[@]}")
@@ -551,11 +670,11 @@ rm -rf "$PG_MAJOR" && rm -f ".tma-upgrade-to-$PG_MAJOR"'
     # or a power cut is finished by the next run. Without a terminal, writing
     # would fail, so after a hangup the output goes to a file.
     # shellcheck disable=SC2064 # the values are fixed now
-    trap "echo >&2; pg_rollback '${old}' '${new}' '${dump}' '${pin}'" INT TERM
+    trap "trap '' PIPE; { echo >&2; } 2>/dev/null || true; pg_rollback '${old}' '${new}' '${dump}' '${pin}'" INT TERM PIPE
     # shellcheck disable=SC2064 # the values are fixed now
     trap "mkdir -p .update; exec </dev/null >>'.update/hangup-${stamp}.log' 2>&1; pg_rollback '${old}' '${new}' '${dump}' '${pin}'" HUP
     pg_move_data "$old" "$new" "$dump" "$pin" || pg_rollback "$old" "$new" "$dump" "$pin"
-    trap - INT TERM HUP
+    trap - INT TERM HUP PIPE
     success "The database is on PostgreSQL ${new}. Backup from ${old}: ${dir}/${dump}"
     info "The PostgreSQL ${old} data stays in the volume so you can go back. Once TMA Cloud works, remove it: ${drop}"
   }
@@ -588,38 +707,35 @@ exit 1'
       rm -f "${dumps[@]:0:${#dumps[@]}-keep_dumps}"
     fi
   elif ((start)) && ! ((running)); then
-    warn "PostgreSQL is not running, so the database was not backed up"
+    warn "PostgreSQL is not running, or its container does not name a database, so the database was not backed up"
   fi
 
   install_file "$new_compose" compose.yml 600
   install_file "${staging}/setup.sh" setup.sh 700
   install_file "${staging}/rotate.sh" rotate.sh 700
   install_file "${staging}/db-backup-restore.sh" db-backup-restore.sh 700
-  # The comments of the version being replaced, to tell them from the user's own.
+  # The settings and comments of the version being replaced, to tell what is new in
+  # this one, and what is the user's own.
   [[ -f .env.example ]] && cp .env.example "${staging}/env-shipped"
-  # Kept for reference: the comments explain each setting.
-  cp "${staging}/.env.example" .env.example.tmp-update
-  chmod 600 .env.example.tmp-update
-  mv -f .env.example.tmp-update .env.example
 
   # Renamed settings keep their values under the new name, unless .env already sets it.
   local -a renamed=()
   local pair old new
-  for pair in NODE_ENV=APP_ENV AUDIT_WORKER_CONCURRENCY=WORKER_CONCURRENCY; do
+  for pair in BPORT=PORT NODE_ENV=APP_ENV AUDIT_WORKER_CONCURRENCY=WORKER_CONCURRENCY; do
     old="${pair%%=*}" new="${pair#*=}"
     if grep -q "^${old}=" .env && ! grep -q "^${new}=" .env; then
       [[ -f "${backup}/.env" ]] || { mkdir -p "$backup" && cp -p .env "${backup}/.env"; }
-      sed "s/^${old}=/${new}=/" .env >.env.tmp-update
-      chmod 600 .env.tmp-update
-      mv -f .env.tmp-update .env
+      rename_setting "$old" "$new"
       renamed+=("${old} to ${new}")
     fi
   done
 
-  # Append settings the new .env.example has and .env lacks, each with the
-  # comment lines right above it. Existing lines are never touched.
+  # Append settings that are new since the .env.example this install had, each with
+  # the comment lines right above it. One it had already was taken out of .env on
+  # purpose, and its sample value may not be harmless: http:// in BACKEND_URL turns
+  # off secure cookies. Existing lines are never touched.
   local additions="${staging}/env-additions"
-  local -a added=()
+  local -a added=() unsure=()
   local line key
   local -a comments=()
   : >"$additions"
@@ -631,7 +747,12 @@ exit 1'
       comments+=("$line")
     elif [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)= ]]; then
       key="${BASH_REMATCH[1]}"
-      if ! grep -q "^${key}=" .env; then
+      # The server refuses a setting given both as KEY and as KEY_FILE.
+      if grep -qE "^${key}(_FILE)?=" .env; then
+        :
+      elif [[ ! -f "${staging}/env-shipped" ]]; then
+        unsure+=("$key")
+      elif ! grep -qE "^(# ?)?${key}=" "${staging}/env-shipped"; then
         ((${#comments[@]})) && printf '%s\n' "${comments[@]}" >>"$additions"
         printf '%s\n' "$line" >>"$additions"
         added+=("$key")
@@ -654,11 +775,23 @@ exit 1'
     mv -f .env.tmp-update .env
   fi
 
+  # Settings in .env that the new version does not read: the .env.example it replaces
+  # names them and the new one does not, or they are listed here because none ever did.
+  # Any other may be read by a script, a library, Docker Compose or the user's own
+  # compose file.
+  local dropped=" DB_HELD_CURSOR_LIMIT ONLYOFFICE_REJECT_UNAUTHORIZED "
+  local -a unused=()
+  while IFS= read -r key; do
+    [[ "$dropped" == *" ${key} "* ]] || grep -qsE "^(# ?)?${key}=" "${staging}/env-shipped" || continue
+    grep -qE "^(# ?)?${key}=" "${staging}/.env.example" && continue
+    grep -qwF "$key" compose.yml compose.override.yml 2>/dev/null || unused+=("$key")
+  done < <(grep -oE '^[A-Za-z_][A-Za-z0-9_]*=' .env | tr -d '=' | sort -u)
+
   # Lays .env out like the new .env.example, so its comments match this version.
   # Setting lines are copied as they are. Comments nobody shipped are the user's:
-  # they stay above the setting they belong to. Settings the example does not
-  # name go last. Leaves .env alone when unsure, and unless every setting is
-  # still there.
+  # they stay above the setting they belong to. A setting .env does not have is
+  # there as a comment. Settings the example does not name go last. Leaves .env
+  # alone when unsure, and unless every setting is still there.
   local refreshed=0
   refresh_env() {
     local shipped="${staging}/env-shipped" out="${staging}/env-refreshed"
@@ -718,10 +851,12 @@ SHIPPED
       function shipped_line(l) { return (l in shipped) || l ~ /^# Added by update.sh on / }
       function own(l) { return l ~ /^[ \t]*#/ && l !~ /^# -+$/ && !shipped_line(l) }
       FNR == 1 { file++ }
-      file == 1 { shipped[$0] = 1; next }
+      # A setting .env does not have was put there as a comment.
+      file == 1 { shipped[$0] = 1; shipped["# " $0] = 1; next }
       file == 2 {
         example[++examples] = $0
         if (/^#/) shipped[$0] = 1
+        else shipped["# " $0] = 1
         if (/^(# ?)?[A-Za-z_][A-Za-z0-9_]*=/) named[key($0)] = 1
         next
       }
@@ -750,7 +885,7 @@ SHIPPED
           if (l !~ /^(# ?)?[A-Za-z_][A-Za-z0-9_]*=/) { print l; continue }
           k = key(l)
           if (!(k in done)) printf "%s", note[k]
-          if (!(k in setting)) print l
+          if (!(k in setting)) print (l ~ /^#/ ? l : "# " l)
           else if (!(k in done)) printf "%s", setting[k]
           done[k] = 1
         }
@@ -779,11 +914,11 @@ SHIPPED
   }
   refresh_env
 
-  # Settings .env still sets that the new .env.example no longer lists.
-  local -a unused=()
-  while IFS= read -r key; do
-    grep -q "^#* *${key}=" "${staging}/.env.example" || unused+=("$key")
-  done < <(grep -oE '^[A-Za-z_][A-Za-z0-9_]*=' .env | tr -d '=' | sort -u)
+  # Kept for reference: the comments explain each setting. Replaced last, so a run
+  # stopped before this still finds what is new.
+  cp "${staging}/.env.example" .env.example.tmp-update
+  chmod 600 .env.example.tmp-update
+  mv -f .env.example.tmp-update .env.example
 
   local -a backups=(.update/backup-*)
   if [[ -d "${backups[0]}" ]] && ((${#backups[@]} > keep_backups)); then
@@ -795,7 +930,8 @@ SHIPPED
   ((${#renamed[@]})) && success "Renamed in .env: ${renamed[*]}"
   ((${#added[@]})) && success "Added to .env: ${added[*]}. Review them: ${dir}/.env"
   ((refreshed)) && success "Refreshed the comments in .env; every setting is as it was (previous file: ${backup}/.env)"
-  ((${#unused[@]})) && info "No longer used by this version (safe to remove from .env): ${unused[*]}"
+  ((${#unsure[@]})) && info "Not set in .env, and not added because there was no .env.example to tell what is new: ${unsure[*]}. .env.example describes them."
+  ((${#unused[@]})) && info "Not used by the new version; once you run it, you can remove them from .env: ${unused[*]}"
   local name
   for name in ${kept[@]+"${kept[@]}"}; do
     if [[ "$name" == compose.yml ]]; then

@@ -257,7 +257,7 @@ The wiki is a separate repo (TMA-Cloud/Wiki), checked out next to this one. Its
 | Web app            | `cd apps/tma-cloud-web && trunk build --release`                                             |
 | Desktop installers | `cargo xtask package`                                                                        |
 | Dependencies       | `cargo deny check` (advisories, licenses, sources; see `deny.toml`)                          |
-| Root scripts       | `shellcheck -x setup.sh update.sh rotate.sh scripts/*.sh packaging/*/test.sh`                |
+| Shell scripts      | `shellcheck -x` on the scripts `ci.yml` names and `packaging/*/test.sh`; `scripts/test-*.sh` |
 
 ## Demo instance: test every UI change in it
 

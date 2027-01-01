@@ -28,9 +28,22 @@ main() {
   RED='\033[0;31m'; GREEN='\033[0;32m'
   CYAN='\033[0;36m'; BOLD='\033[1m'; NC='\033[0m'
 
-  info()    { echo -e "${CYAN}[INFO]${NC}  $*"; }
-  success() { echo -e "${GREEN}[OK]${NC}    $*"; }
-  die()     { echo -e "${RED}[ERROR]${NC} $*" >&2; exit 1; }
+  # What the output is piped into (| tee, an SSH session without a terminal) can end before a
+  # rotation that must finish. Messages then go to the terminal, or without one to rotate.log.
+  local interrupted=0
+  say() {
+    # Ctrl+C ends a tee as well, if a moment later: do not count on it.
+    ((interrupted)) && [[ -p /dev/fd/1 ]] && { echo -e "$1" >/dev/tty; } 2>/dev/null && return 0
+    { echo -e "$1"; } 2>/dev/null || { echo -e "$1" >/dev/tty; } 2>/dev/null || echo -e "$1" >>rotate.log
+  }
+  # Says every line it reads.
+  relay() {
+    local line
+    while IFS= read -r line; do say "${line//\\/\\\\}"; done
+  }
+  info()    { say "${CYAN}[INFO]${NC}  $*"; }
+  success() { say "${GREEN}[OK]${NC}    $*"; }
+  die()     { say "${RED}[ERROR]${NC} $*" >&2; exit 1; }
 
   local command="${1:-}"
   local dir="${TMA_DIR:-$PWD}"
@@ -56,7 +69,8 @@ main() {
 
   # A key rotation works with the app stopped, as it is when it refuses a passphrase key.
   if [[ "$command" != "key" ]]; then
-    docker compose ps --status running --services 2>/dev/null | grep -qx app ||
+    # Not a pipe: grep stops at its match, and the listing it cuts short would count as a failure.
+    grep -qx app < <(docker compose ps --status running --services 2>/dev/null) ||
       die "The app container is not running. Start it with: docker compose up -d"
   fi
 
@@ -123,6 +137,38 @@ case "$h" in *:*@*)
 esac
 EOF
 
+  # Runs a command to its end in a process group of its own, which Ctrl+C in the terminal does
+  # not reach. That would end the docker command alone, halfway or while the container goes on.
+  shielded() {
+    local pid code
+    set -m
+    # Writing from there would stop it in a terminal that is set to tostop.
+    (trap '' TTOU; "$@" 2>&1 | relay) &
+    pid=$!
+    set +m
+    # A signal ends a wait early.
+    while :; do
+      code=0
+      wait "$pid" || code=$?
+      kill -0 "$pid" 2>/dev/null || break
+    done
+    ((code > 128)) && { code=0; wait "$pid" 2>/dev/null || code=$?; }
+    return "$code"
+  }
+  put_in_place() {
+    [[ ! -f "${key_file}.new" ]] || mv -f "${key_file}.new" "$key_file" || return 1
+    mv -f "$new_env" .env && chmod 600 .env
+  }
+  change_password() { printf '%s' "$1" | app_cli db-password --stdin; }
+
+  # Whether the DATABASE_URL in file $1 opens the database.
+  db_opens() {
+    # shellcheck disable=SC2016 # expanded by the container's shell
+    grep '^DATABASE_URL=' "$1" | tail -n1 | cut -d= -f2- | tr -d '\r' |
+      docker compose exec -T postgres sh -c 'IFS= read -r DATABASE_URL; '"$pg_env"'exec psql "$PGURL" "$@"' sh \
+        -tAc 'SELECT 1' >/dev/null 2>&1
+  }
+
   # Compose bind-mounts the key file with its host owner and mode, as setup.sh sets them.
   secure_key_file() {
     if [[ "$(id -u)" -eq 0 ]]; then
@@ -146,7 +192,7 @@ EOF
   # The backup is kept only when a run fails after it changed something.
   # Literal paths: the trap runs after main() returns, when its locals are gone.
   ROTATE_CHANGED=0
-  trap 'rm -rf .rotate.lock .env.rotate secrets/file_encryption_key.new; ((ROTATE_CHANGED)) || rm -rf .rotate-backup' EXIT
+  trap 'trap "" INT TERM HUP; rm -rf .rotate.lock .env.rotate secrets/file_encryption_key.new; ((ROTATE_CHANGED)) || rm -rf .rotate-backup' EXIT
   cp -p .env "${backup}/env"
   [[ -f "$key_file" ]] && cp -p "$key_file" "${backup}/file_encryption_key"
 
@@ -169,7 +215,7 @@ EOF
     if [[ "$(printf '%s\n' "$entries" | wc -l)" -eq 1 && ! "$entries" =~ ^[0-9]+: ]]; then
       entries="1:${entries}"
     fi
-    printf '%s\n' "$entries" | grep -qv '^[0-9][0-9]*:.' && die "${key_file} has a line that is not \"version:key\""
+    grep -qv '^[0-9][0-9]*:.' <<< "$entries" && die "${key_file} has a line that is not \"version:key\""
     local newest recorded
     newest="$(printf '%s\n' "$entries" | cut -d: -f1 | sort -n | tail -1)"
     # A version the app already recorded a check value for, from an earlier
@@ -197,39 +243,54 @@ EOF
     info "Prepared a new Redis password"
   fi
 
+  # From the first change until the containers run with it, nothing may stop this: not Ctrl+C,
+  # the end of what the output is piped into, or of an SSH session.
+  trap 'interrupted=1; say "Finishing the rotation first; it cannot stop halfway." >&2' INT TERM
+  trap 'interrupted=1; exec </dev/null >>rotate.log 2>&1' HUP
+  trap '' PIPE
+  restart() { shielded docker compose up -d --wait --wait-timeout 180 "$@" </dev/null; }
+
+  # Should .env not be replaced.
+  cp -p "$new_env" "${backup}/env.new"
   if ((do_db)); then
     local db_password
     db_password="$(random_hex 32)"
     set_url_password DATABASE_URL "$db_password" "$new_env"
+    cp -p "$new_env" "${backup}/env.new"
     # The running app changes its own role's password; .env follows right after.
     ROTATE_CHANGED=1
-    printf '%s' "$db_password" | app_cli db-password --stdin ||
-      { ROTATE_CHANGED=0; die "The database password was not changed. Nothing else was changed."; }
-    success "Database password changed"
+    local changed=1
+    shielded change_password "$db_password" || changed=0
+    if ((!changed)) && ! db_opens "$new_env"; then
+      if db_opens .env; then
+        ROTATE_CHANGED=0
+        die "The database password was not changed. Nothing else was changed."
+      fi
+      die "The database did not say whether it has the new password. If the app cannot sign in to it, use ${dir}/${backup}/env.new as .env and run: docker compose up -d. Then remove ${dir}/${backup}."
+    fi
   fi
 
   ROTATE_CHANGED=1
-  [[ -f "${key_file}.new" ]] && mv -f "${key_file}.new" "$key_file"
-  mv -f "$new_env" .env
-  chmod 600 .env
+  shielded put_in_place ||
+    die "Could not replace .env. Use ${dir}/${backup}/env.new as .env and run: docker compose up -d. The files from before are in ${dir}/${backup}"
+  ((do_db)) && success "Database password changed"
 
   info "Restarting containers"
   if ((do_db || do_redis)); then
     # New .env values recreate every service that uses them.
-    docker compose up -d --wait --wait-timeout 180 </dev/null || {
-      echo -e "${RED}[ERROR]${NC} Containers did not come back healthy. Check: docker compose logs app" >&2
-      echo "The previous .env is in ${dir}/${backup}" >&2
-      ((do_key)) && echo "Keep ${key_file} as it is: it holds every key version, including ${new_version}." >&2
-      exit 1
-    }
+    local keep=""
+    ((do_key)) && keep=" Keep ${key_file} as it is: it holds every key version, including ${new_version}."
+    restart ||
+      die "Containers did not come back healthy. Check: docker compose logs app. The previous .env is in ${dir}/${backup}.${keep}"
   fi
   if ((do_key && !do_db && !do_redis)); then
     # A single-file mount keeps the old file until the container is recreated.
     # On failure the new key file stays: it still holds every older key, and the
     # worker may already have wrapped file keys under the new version.
-    docker compose up -d --wait --wait-timeout 180 --no-deps --force-recreate app worker </dev/null ||
+    restart --no-deps --force-recreate app worker ||
       die "The app did not become healthy. ${key_file} keeps key version ${new_version}; do not remove it. Check: docker compose logs app. The previous key file is in ${dir}/${backup}"
   fi
+  trap - INT TERM HUP
   success "Containers are running"
   # The new values are in use, so the backup of the old ones goes (read by the EXIT trap).
   # shellcheck disable=SC2034
@@ -237,17 +298,17 @@ EOF
 
   if ((do_key)); then
     info "Rewrapping stored file keys under version ${new_version}"
-    app_cli rewrap </dev/null ||
+    app_cli rewrap </dev/null 2>&1 | relay ||
       die "Some file keys were not rewrapped. They still open with their old key, and the worker retries on its next start. Check: ./rotate.sh status"
     success "Master key rotated to version ${new_version}"
   fi
   ((do_redis)) && success "Redis password rotated"
 
-  echo
+  say ""
   if ((do_key)); then
-    echo "Back up the key file again now; it holds the new key:"
-    echo "  ${dir}/${key_file}"
-    echo "  ${backup_guide}"
+    say "Back up the key file again now; it holds the new key:"
+    say "  ${dir}/${key_file}"
+    say "  ${backup_guide}"
   fi
 }
 

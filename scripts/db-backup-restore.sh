@@ -151,7 +151,7 @@ main() {
   COMPOSE_PROJECT=false
 
   running_container() {
-    docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$1"
+    grep -qx "$1" < <(docker ps --format '{{.Names}}' 2>/dev/null)
   }
 
   # Docker Compose for the project in PROJECT_ROOT, without changing this shell's directory.
@@ -190,16 +190,28 @@ main() {
     fi
   }
 
+  # Read the dump $1 with pg_restore, in the container or on this machine.
+  read_dump() {
+    local file="$1"
+    shift
+    if ${USE_DOCKER}; then
+      # Read to its end: "docker exec" can fail when the command leaves some of its input.
+      docker exec -i "${CONTAINER_NAME}" sh -c 'pg_restore "$@" && cat >/dev/null' sh "$@" <"${file}" 2>/dev/null
+    else
+      pg_restore "$@" "${file}" 2>/dev/null
+    fi
+  }
+
   # Entries in a dump's table of contents; 0 when pg_restore cannot read it,
   # so a corrupt file reaches the caller's message instead of exiting via set -e.
   toc_entries() {
     local listing
-    if ${USE_DOCKER}; then
-      listing="$(docker exec -i -e PGPASSWORD "${CONTAINER_NAME}" pg_restore --list <"$1" 2>/dev/null)" || { echo 0; return 0; }
+    # The table of contents is at the start: only reading on finds a dump that was cut off.
+    if listing="$(read_dump "$1" --list)" && read_dump "$1" --file=/dev/null; then
+      printf '%s\n' "${listing}" | grep -c . || true
     else
-      listing="$(pg_restore --list "$1" 2>/dev/null)" || { echo 0; return 0; }
+      echo 0
     fi
-    printf '%s\n' "${listing}" | grep -c . || true
   }
 
   # ── Pre-flight checks ───────────────────────────────────────
@@ -252,25 +264,112 @@ main() {
   PARTIAL_FILE=""
   STOPPED_SERVICES=""
   SCRATCH_DB=""
+  # Which data DB_NAME holds while a restore runs: "unchanged", "swapping" or
+  # "restored". OLD_DB is the name the previous data has after the swap, until it is dropped.
+  RESTORE_STATE=""
+  OLD_DB=""
+  CACHE_CLEARED=false
 
+  # Ctrl+C also ends what the output is piped into (| tee), and writing to it then would end
+  # the script halfway. What is said from here on goes to the terminal, or without one to $1.
+  outlive_pipe() {
+    trap '' PIPE
+    [[ -p /dev/fd/1 || -p /dev/fd/2 ]] || return 0
+    # It may end a moment later than the command that ran.
+    sleep 1
+    local to=/dev/tty
+    { : >/dev/tty; } 2>/dev/null || to="$1"
+    { echo; } 2>/dev/null || exec >>"$to"
+    echo >&2 || exec 2>>"$to"
+  }
+
+  exec 3>&1 4>&2
   # Cleanup on exit / error
   cleanup() {
+    # It runs to its end: past a failing command (writing to a terminal that is gone is
+    # one) and a second Ctrl+C.
+    set +e
+    trap '' INT TERM HUP
+    # Stopped inside a command whose output is thrown away, this would be thrown away too.
+    exec 1>&3 2>&4
+    if [[ -n "${SCRATCH_DB}${RESTORE_STATE}${STOPPED_SERVICES}" ]]; then
+      outlive_pipe "${BACKUP_DIR}/restore-${TIMESTAMP}.log"
+    fi
     [[ -n "${PARTIAL_FILE}" ]] && rm -f "${PARTIAL_FILE}"
     if [[ -n "${SCRATCH_DB}" ]]; then
-      pg_exec psql -U "${DB_USER}" -d postgres -c "DROP DATABASE IF EXISTS \"${SCRATCH_DB}\" WITH (FORCE);" >/dev/null 2>&1 ||
-        warn "Drop the unused database '${SCRATCH_DB}' by hand."
-      # The live database was never touched, so the services can run on it again.
-      if [[ -n "${STOPPED_SERVICES}" ]]; then
-        # shellcheck disable=SC2086
-        compose start ${STOPPED_SERVICES} >/dev/null 2>&1 && STOPPED_SERVICES=""
-      fi
+      insist drop_scratch ||
+        warn "Drop the database '${SCRATCH_DB}' by hand if it is still there; it is unused."
     fi
+    [[ -z "${RESTORE_STATE}" ]] || report_unfinished_restore
+    # The swap is one transaction, so a whole database is in place, the old or the restored one.
     if [[ -n "${STOPPED_SERVICES}" ]]; then
-      warn "${STOPPED_SERVICES}stay stopped because the restore did not finish. Start them with: docker compose start ${STOPPED_SERVICES}"
+      # An interrupted stop goes on in Docker: started before it is over, they would stop after all.
+      # shellcheck disable=SC2086
+      insist compose stop ${STOPPED_SERVICES} || true
+      # shellcheck disable=SC2086
+      if insist compose start ${STOPPED_SERVICES}; then
+        info "Started ${STOPPED_SERVICES}again"
+      else
+        warn "${STOPPED_SERVICES}did not start again. Start them with: docker compose start ${STOPPED_SERVICES}"
+      fi
     fi
     release_lock
   }
   trap cleanup EXIT
+  # Interrupted by Ctrl+C, "docker exec" ends with 0, as if its command had finished.
+  trap 'exit 130' INT
+
+  # Another Ctrl+C stops the docker command that runs, though not the cleanup: try again.
+  insist() {
+    local _
+    for _ in 1 2 3 4 5; do
+      if "$@" >/dev/null 2>&1; then return 0; fi
+    done
+    return 1
+  }
+
+  # How many databases are named $1; nothing when PostgreSQL does not answer.
+  databases_named() {
+    pg_exec psql -U "${DB_USER}" -d postgres -tAc "SELECT count(*) FROM pg_database WHERE datname = '$1';" 2>/dev/null || true
+  }
+
+  # The count tells, not the exit code (see the trap on INT).
+  drop_scratch() {
+    pg_exec psql -U "${DB_USER}" -d postgres -c "DROP DATABASE IF EXISTS \"${SCRATCH_DB}\" WITH (FORCE);" &&
+      [[ "$(databases_named "${SCRATCH_DB}")" == 0 ]]
+  }
+
+  # Whether the swap was made, once PostgreSQL says so.
+  swap_known() {
+    case "$(databases_named "${OLD_DB}")" in
+      0) RESTORE_STATE=unchanged ;;
+      1) RESTORE_STATE=restored ;;
+      *) return 1 ;;
+    esac
+  }
+
+  # For a restore that failed or was stopped: says which data DB_NAME holds.
+  report_unfinished_restore() {
+    if [[ "${RESTORE_STATE}" == swapping ]]; then
+      # The swap may have worked although its answer never came. Dropping the scratch
+      # database above waited for one still running.
+      insist swap_known || true
+    fi
+    case "${RESTORE_STATE}" in
+      unchanged)
+        warn "The restore did not finish. '${DB_NAME}' was not changed." ;;
+      restored)
+        warn "The restore did not finish its last steps, but '${DB_NAME}' holds the restored data."
+        if [[ -n "${OLD_DB}" ]]; then
+          warn "The previous data is in database '${OLD_DB}' if that is still there; drop it once the restored data looks right."
+        fi
+        ${CACHE_CLEARED} || clear_cache ;;
+      *)
+        warn "PostgreSQL does not answer, so it is not known whether the restored data is in place."
+        warn "Look for a database '${OLD_DB}': if there is one, it holds the previous data and '${DB_NAME}' the restored data. If not, '${DB_NAME}' was not changed."
+        clear_cache ;;
+    esac
+  }
 
   # ── SHA-256 checksum helper ──────────────────────────────────
   compute_sha256() {
@@ -368,7 +467,7 @@ main() {
     [[ -s "${part_file}" ]] || die "Backup file is empty – pg_dump may have failed."
 
     # ── Verify dump is readable ──
-    info "Verifying backup integrity (pg_restore --list) …"
+    info "Verifying backup integrity (pg_restore) …"
     local toc_count
     toc_count="$(toc_entries "${part_file}")"
 
@@ -474,7 +573,7 @@ METAEOF
 
     # ── Confirmation ──
     warn "This will REPLACE the database '${DB_NAME}' with the backup."
-    warn "Its current data is lost once the restore succeeds; a failed restore leaves it unchanged."
+    warn "Its current data is lost once the backup has loaded in full; until then it stays unchanged."
     echo ""
     local confirm=""
     if ! read -rp "Type the database name to confirm: " confirm && [[ -r /dev/tty ]]; then
@@ -486,6 +585,7 @@ METAEOF
 
     local restore_start
     restore_start=$(date +%s)
+    RESTORE_STATE=unchanged
 
     # ── Step 1: Stop the app ──
     # A running API or worker reconnects at once and could write into the
@@ -495,9 +595,9 @@ METAEOF
       stopped_services="$(compose ps --status running --services 2>/dev/null | grep -xE 'app|worker' | tr '\n' ' ' || true)"
       if [[ -n "${stopped_services}" ]]; then
         info "Stopping ${stopped_services}…"
-        # shellcheck disable=SC2086
-        compose stop ${stopped_services} >/dev/null 2>&1
         STOPPED_SERVICES="${stopped_services}"
+        # shellcheck disable=SC2086
+        compose stop ${stopped_services} >/dev/null 2>&1 || die "Could not stop ${stopped_services}."
       fi
     else
       warn "Stop the API and the worker before restoring, or they may write to the database mid-restore."
@@ -508,9 +608,10 @@ METAEOF
     # failed restore (bad file, full disk) leaves it exactly as it was.
     local scratch="tma_restore_${TIMESTAMP}" old="tma_pre_restore_${TIMESTAMP}"
     info "Creating scratch database '${scratch}' …"
-    pg_exec psql -U "${DB_USER}" -d postgres -c \
-      "CREATE DATABASE \"${scratch}\" OWNER \"${DB_USER}\" ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0;" >/dev/null
     SCRATCH_DB="${scratch}"
+    pg_exec psql -U "${DB_USER}" -d postgres -c \
+      "CREATE DATABASE \"${scratch}\" OWNER \"${DB_USER}\" ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0;" >/dev/null ||
+      die "Could not create the scratch database."
 
     #   --single-transaction : all-or-nothing
     #   --no-owner/privs     : portable
@@ -528,33 +629,36 @@ METAEOF
         "${backup_file}" || restore_exit=$?
     fi
     if [[ ${restore_exit} -ne 0 ]]; then
-      die "pg_restore exited with code ${restore_exit}. '${DB_NAME}' was not changed."
+      die "pg_restore exited with code ${restore_exit}."
     fi
+    # Loaded in one transaction, so there are tables only once all of it is in.
+    local loaded
+    loaded="$(pg_exec psql -U "${DB_USER}" -d "${scratch}" -tAc \
+      "SELECT count(*) FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema');")" || loaded=0
+    [[ "${loaded}" =~ ^[1-9][0-9]*$ ]] || die "The backup loaded no tables."
 
     # ── Step 3: Swap the restored database in ──
     # Renames need the databases free of connections; the services are stopped,
-    # and anything else still connected is ended first.
+    # and anything else still connected is ended first. psql runs the statements of
+    # one -c in one transaction, so DB_NAME always names a whole database.
     info "Replacing '${DB_NAME}' with the restored database …"
-    local exists
-    exists="$(pg_exec psql -U "${DB_USER}" -d postgres -tAc \
-      "SELECT 1 FROM pg_database WHERE datname = '${DB_NAME}';")"
-    if [[ "${exists}" == "1" ]]; then
-      pg_exec psql -U "${DB_USER}" -d postgres -c \
-        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${DB_NAME}' AND pid <> pg_backend_pid();" >/dev/null
-      pg_exec psql -U "${DB_USER}" -d postgres -c "ALTER DATABASE \"${DB_NAME}\" RENAME TO \"${old}\";" >/dev/null ||
-        die "Could not set '${DB_NAME}' aside (is something still connected?). It was not changed."
-    fi
-    if ! pg_exec psql -U "${DB_USER}" -d postgres -c "ALTER DATABASE \"${scratch}\" RENAME TO \"${DB_NAME}\";" >/dev/null; then
-      [[ "${exists}" == "1" ]] &&
-        pg_exec psql -U "${DB_USER}" -d postgres -c "ALTER DATABASE \"${old}\" RENAME TO \"${DB_NAME}\";" >/dev/null
-      die "Could not put the restored database in place. '${DB_NAME}' was not changed."
-    fi
+    OLD_DB="${old}"
+    RESTORE_STATE=swapping
+    pg_exec psql -U "${DB_USER}" -d postgres -v ON_ERROR_STOP=1 -c \
+      "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${DB_NAME}' AND pid <> pg_backend_pid();
+       ALTER DATABASE \"${DB_NAME}\" RENAME TO \"${old}\";
+       ALTER DATABASE \"${scratch}\" RENAME TO \"${DB_NAME}\";" >/dev/null ||
+      die "Could not put the restored database in place (is something still connected to '${DB_NAME}'?)."
+    RESTORE_STATE=restored
     SCRATCH_DB=""
-    if [[ "${exists}" == "1" ]]; then
-      # WITH (FORCE) ends any connection that slipped in (PostgreSQL 13+).
-      pg_exec psql -U "${DB_USER}" -d postgres -c "DROP DATABASE IF EXISTS \"${old}\" WITH (FORCE);" >/dev/null ||
-        warn "The previous data is still in database '${old}'; drop it once the restore looks right."
-    fi
+    # At once: whatever happens next, the services start on the restored data.
+    clear_cache
+    CACHE_CLEARED=true
+
+    # WITH (FORCE) ends any connection that slipped in (PostgreSQL 13+).
+    pg_exec psql -U "${DB_USER}" -d postgres -c "DROP DATABASE IF EXISTS \"${old}\" WITH (FORCE);" >/dev/null ||
+      warn "The previous data is still in database '${old}'; drop it once the restored data looks right."
+    OLD_DB=""
 
     local restore_end elapsed
     restore_end=$(date +%s)
@@ -568,18 +672,20 @@ METAEOF
     restored_tables=$(pg_exec psql -U "${DB_USER}" -d "${DB_NAME}" -t -A -c "
       SELECT count(*) FROM information_schema.tables
       WHERE  table_schema NOT IN ('pg_catalog', 'information_schema');
-    " 2>/dev/null | tr -d '[:space:]')
+    " | tr -d '[:space:]') || die "Could not count the restored tables."
 
     # Check row counts
     local restored_rows
     restored_rows=$(pg_exec psql -U "${DB_USER}" -d "${DB_NAME}" -t -A -c "
       SELECT coalesce(sum(n_live_tup), 0)
       FROM   pg_stat_user_tables;
-    " 2>/dev/null | tr -d '[:space:]')
+    " | tr -d '[:space:]') || die "Could not count the restored rows."
 
     # Run ANALYZE to update planner statistics after bulk load
     info "Running ANALYZE to update query planner statistics …"
-    pg_exec psql -U "${DB_USER}" -d "${DB_NAME}" -c "ANALYZE;" >/dev/null 2>&1
+    pg_exec psql -U "${DB_USER}" -d "${DB_NAME}" -c "ANALYZE;" >/dev/null ||
+      die "ANALYZE failed; run it on '${DB_NAME}' by hand."
+    RESTORE_STATE=""
 
     # ── Summary ──
     header "Restore Complete"
@@ -588,11 +694,10 @@ METAEOF
     success "Rows (est) : ${restored_rows}"
     success "Duration   : ${elapsed}s"
     echo ""
-    clear_cache
     if [[ -n "${stopped_services}" ]]; then
       info "Starting ${stopped_services}…"
       # shellcheck disable=SC2086
-      compose start ${stopped_services} >/dev/null 2>&1
+      compose start ${stopped_services} >/dev/null 2>&1 || die "Could not start ${stopped_services}."
       STOPPED_SERVICES=""
       success "Started ${stopped_services}"
     else
@@ -609,7 +714,7 @@ METAEOF
       redis_id="$(compose ps -q redis 2>/dev/null || true)"
     fi
     if [[ -z "${redis_id}" ]]; then
-      warn "Clear the Redis cache with FLUSHDB, or entries from before the restore stay for up to 5 minutes."
+      warn "Clear the Redis cache with FLUSHDB, or entries from before the restore stay for up to 10 minutes."
       return
     fi
     local redis_password="" redis_db=0
@@ -623,7 +728,7 @@ METAEOF
     if [[ "${reply}" == "OK" ]]; then
       success "Cleared the Redis cache"
     else
-      warn "Could not clear the Redis cache; entries from before the restore expire within 5 minutes."
+      warn "Could not clear the Redis cache; entries from before the restore expire within 10 minutes."
     fi
   }
 
@@ -671,7 +776,7 @@ METAEOF
       warn "No .meta file found – SHA-256 check skipped."
     fi
 
-    # ── pg_restore --list ──
+    # ── pg_restore ──
     info "Inspecting dump TOC …"
     if ! ${USE_DOCKER} && ! command -v pg_restore >/dev/null 2>&1; then
       warn "pg_restore not available on host – cannot inspect TOC."
@@ -762,7 +867,7 @@ Backup strategy:
   - Uses pg_dump custom format (compressed, supports selective & parallel restore)
   - Serializable-deferrable snapshot (consistent without blocking writes)
   - SHA-256 checksum + metadata file alongside each backup
-  - Verified with pg_restore --list immediately after creation
+  - Verified with pg_restore, read to its end, immediately after creation
   - Automatic rotation: keeps the last BACKUP_RETAIN_COUNT (default 10)
 
 Restore strategy:
