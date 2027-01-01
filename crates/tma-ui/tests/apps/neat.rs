@@ -125,6 +125,8 @@ fn two_factor_on_a_phone_is_neat() {
         let server = Server::start();
         let mut window = Window::signed_in(HostKind::Web, &server);
         window.click("Settings");
+        // It moves the pages below it down when it comes.
+        window.see("Administration");
         window.click("Security");
         press(&mut window, "Manage");
         window.resize(width, 760.0);
@@ -144,6 +146,7 @@ fn two_factor_on_a_phone_is_neat() {
         window.key(egui::Modifiers::NONE, egui::Key::Escape);
         window.frames(10);
         press(&mut window, "Manage");
+        window.see("Turn off");
         look(&mut window, width, "two-factor is on", &mut found);
         for screen in ["Regenerate backup codes", "Turn off"] {
             press(&mut window, screen);
@@ -198,6 +201,7 @@ fn settings_on_a_phone_are_neat() {
             wide(&mut window, page);
             window.frames(20);
             press(&mut window, opens);
+            window.loaded();
             window.resize(room, 3000.0);
             look(&mut window, room, opens, &mut found);
             window.key(egui::Modifiers::NONE, egui::Key::Escape);

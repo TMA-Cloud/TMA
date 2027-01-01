@@ -345,6 +345,7 @@ fn signed_in(s: &mut State, request: &str, query: &str, body: &Value) -> Option<
         "GET /api/mfa/backup-codes/count" => Some(json!({ "count": 4 })),
         "POST /api/mfa/backup-codes/regenerate" => Some(json!({ "backupCodes": backup_codes() })),
         "POST /api/mfa/verify" => {
+            s.mfa = true;
             Some(json!({ "message": "On", "backupCodes": backup_codes(), "shouldPromptSessions": true }))
         }
         "GET /api/version" => Some(json!({ "server": "1.0.0", "web": "1.0.0", "desktop": "1.0.0" })),

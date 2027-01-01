@@ -354,12 +354,21 @@ fn mixed_links_and_missing_pages_answer() {
     }
 }
 
-/// Press the control a screen reader calls `name`.
+/// Press the control a screen reader calls `name`, once it is there and nothing lies over it: a
+/// notice may for a while.
 pub fn press(window: &mut Window, name: &str) {
-    let all = controls(window);
-    let names: Vec<&str> = all.iter().map(|c| c.name.as_str()).collect();
-    let control = all.iter().find(|c| c.name.contains(name)).unwrap_or_else(|| panic!("no {name:?} in {names:?}"));
-    press_control(window, control);
+    for _ in 0..4 {
+        window.until(&format!("a control called {name:?}"), |w| controls(w).iter().any(|c| c.name.contains(name)));
+        let control = controls(window).into_iter().find(|c| c.name.contains(name)).unwrap();
+        window.point(control.rect.center());
+        if hovered(window, control.id) {
+            return press_control(window, &control);
+        }
+        // A notice stays for as long as the pointer is on it, then for eight seconds at most.
+        window.point(AWAY);
+        window.frames(180);
+    }
+    panic!("{name:?} stays under something else");
 }
 
 /// Press the part of `control` that is on screen.
@@ -395,6 +404,8 @@ fn menus_and_file_dialogs_answer() {
     escape(&mut window);
     window.right_click("Budget.xlsx");
     window.click("Get info");
+    window.see("Location");
+    window.frames(20);
     audit(&mut window, "file details", &mut found);
     escape(&mut window);
     window.double_click("Holiday.png");
@@ -421,6 +432,7 @@ fn settings_dialogs_answer() {
         window.click(page);
         window.frames(20);
         press(&mut window, opens);
+        window.loaded();
         window.frames(20);
         audit(&mut window, opens, &mut found);
         window.key(egui::Modifiers::NONE, egui::Key::Escape);
@@ -547,6 +559,9 @@ fn enter_on_the_cross_is_not_a_yes() {
         }
         window.key(egui::Modifiers::NONE, egui::Key::Enter);
         window.see_gone("Move to trash?");
+        if deleted {
+            window.until("the deletion", |_| server.asked("POST /api/files/delete"));
+        }
         window.frames(20);
         assert_eq!(server.asked("POST /api/files/delete"), deleted);
     }

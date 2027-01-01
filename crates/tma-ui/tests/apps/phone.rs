@@ -18,6 +18,7 @@ fn all_reachable(window: &mut Window, width: f32, names: &[&str]) {
     window.frames(20);
     let mut areas: Vec<(&str, egui::Rect)> = Vec::new();
     for name in names {
+        window.until(&format!("a control called {name:?}"), |w| controls(w).iter().any(|c| c.name.contains(name)));
         let all = controls(window);
         let shown: Vec<&str> = all.iter().map(|c| c.name.as_str()).collect();
         // The page behind the dialog may hold one of the same name, out of reach.
@@ -26,7 +27,12 @@ fn all_reachable(window: &mut Window, width: f32, names: &[&str]) {
             named = all.iter().filter(|c| c.name.contains(name)).collect();
         }
         assert!(!named.is_empty(), "no {name:?} in {shown:?}");
-        let on_top = named.into_iter().find(|c| reaches(window, c));
+        let mut on_top = named.iter().find(|c| reaches(window, c));
+        if on_top.is_none() {
+            // A notice may lie over it for a while.
+            window.frames(180);
+            on_top = named.iter().find(|c| reaches(window, c));
+        }
         let area = on_top.unwrap_or_else(|| panic!("{width} wide: {name:?} lies under something else")).whole;
         assert!(area.left() >= 0.0 && area.right() <= width, "{width} wide: {name:?} runs off the side: {area:?}");
         if let Some((other, _)) = areas.iter().find(|(_, a)| a.expand(3.0).intersects(area)) {
@@ -39,9 +45,16 @@ fn all_reachable(window: &mut Window, width: f32, names: &[&str]) {
 fn settings(window: &mut Window, page: &str, opens: &str) {
     window.resize(1280.0, 1600.0);
     window.click("Settings");
+    // It moves the pages below it down when it comes.
+    window.see("Administration");
     window.click(page);
+    if page == "Storage" {
+        // A card does not open before its setting is there: what it says of the bucket, and the largest upload.
+        window.until("the settings", |w| w.shows("Not set up") && w.places("1 MB").len() == 2);
+    }
     window.frames(20);
     press(window, opens);
+    window.loaded();
     window.frames(20);
 }
 

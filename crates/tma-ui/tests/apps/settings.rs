@@ -44,6 +44,8 @@ fn new_backup_codes_take_a_code() {
     window.click("Settings");
     window.click("Security");
     window.click("Manage");
+    // This line moves the button down when it comes.
+    window.see("4 backup codes remaining");
     window.click("Regenerate backup codes");
     window.see("Your current ones will stop working");
     window.click("Regenerate");
@@ -113,6 +115,10 @@ fn settings_that_do_not_come_can_be_asked_for_again() {
         server.state().refused = vec![request];
         window.click(page);
         window.see(told);
+        if page == "Administration" {
+            // The totals above move the button when they come.
+            window.see("Unavailable");
+        }
         window.frames(20);
         let asked = server.sent(request).len();
         server.state().refused.clear();
