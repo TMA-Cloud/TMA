@@ -129,7 +129,7 @@ pub struct Shared {
     pub(super) lost: Mutex<Option<(Instant, Instant)>>,
     /// Folders renamed a moment ago, to look through for what is still to be sent.
     pub(super) renamed: Mutex<HashMap<PathBuf, Instant>>,
-    /// The old name in the last rename the watcher reported.
+    /// The old name, if the last thing the watcher reported was the first half of a rename or move.
     pub(super) renamed_from: Mutex<Option<PathBuf>>,
     pub(super) pins: Pins,
     wake: Condvar,

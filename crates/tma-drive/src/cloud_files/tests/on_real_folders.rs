@@ -89,6 +89,21 @@ fn a_shorter_version_from_the_server_is_shown_whole() {
     assert_eq!(drive.agree()["a.txt"], text("short"));
 }
 
+/// As when a program here saved into it where it was before: nothing tells of that.
+#[test]
+fn a_file_that_has_another_size_on_the_server_is_shown_soon() {
+    let long = "long".repeat(3000);
+    let Some(drive) = Drive::new(&[("longer.txt", "old"), ("shorter.txt", &long)]) else { return };
+    drive.go("list", "", "");
+    nap(3000);
+    for (name, now) in [("longer.txt", long.as_str()), ("shorter.txt", "new")] {
+        let (id, new) = (drive.cloud.id(name).unwrap(), drive.at("").with_file_name("new"));
+        std::fs::write(&new, now).unwrap();
+        drive.cloud.replace(&id, name, &new, None).unwrap();
+        until("it is as on the server", 20, || drive.tell("read", name, "").is_ok_and(|text| text == now));
+    }
+}
+
 #[test]
 fn a_backup_made_while_other_files_are_sent_does_not_take_the_new_text() {
     let Some(drive) = Drive::new(&[("a.txt", "old")]) else { return };
