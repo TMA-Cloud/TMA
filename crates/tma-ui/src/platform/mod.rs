@@ -1,14 +1,12 @@
 //! What differs between the browser and the desktop: picking files, saving
 //! downloads, dropped files and opening links.
 
-#[cfg(not(target_arch = "wasm32"))]
-use tma_client::Source;
-use tma_client::UploadFile;
+use tma_client::{Source, UploadFile};
 
 #[cfg(any(test, target_arch = "wasm32"))]
 mod browser;
 #[cfg(target_arch = "wasm32")]
-use browser::{browser_folder, browser_reason, read_in_browser};
+use browser::{browser_folder, browser_reason};
 
 /// Files one upload takes, and how many levels of subfolders.
 #[cfg(not(target_arch = "wasm32"))]
@@ -50,8 +48,7 @@ pub async fn pick_files() -> Picked {
         let mut picked = Picked::default();
         for handle in handles {
             // Not `handle.read()`: that waits forever for a file the browser cannot read.
-            let bytes = read_in_browser(handle.inner()).await;
-            picked.read(handle.file_name(), None, None, bytes);
+            picked.take(handle.inner(), None, None).await;
         }
         picked
     }
@@ -162,7 +159,7 @@ fn collect(paths: &[std::path::PathBuf], max_files: usize) -> Picked {
     walk.picked
 }
 
-/// Files dropped on the window: paths on desktop (folders keep their structure), read bytes on the web.
+/// Files dropped on the window: paths on desktop (folders keep their structure), the browser's files on the web.
 pub async fn dropped(files: Vec<egui::DroppedFileHandle>) -> Picked {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -173,18 +170,19 @@ pub async fn dropped(files: Vec<egui::DroppedFileHandle>) -> Picked {
     {
         let mut picked = Picked::default();
         for file in files {
+            if let Some(file) = file.web_file() {
+                picked.take(file, None, None).await;
+                continue;
+            }
+            // Only a host that does not hand over the browser's file gets here; eframe does.
             let name = file
                 .path()
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| "Untitled".into());
-            picked.read(
-                name,
-                None,
-                None,
-                file.bytes_async().await.map_err(|err| browser_reason(&err.to_string()).to_string()),
-            );
+            let bytes = file.bytes_async().await.map_err(|err| browser_reason(&err).to_string());
+            picked.add(name, None, None, bytes.map(|b| (b.len() as u64, Source::Bytes(b.into()))));
         }
         picked
     }

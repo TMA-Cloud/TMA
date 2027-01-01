@@ -4,9 +4,11 @@
 use std::future::Future;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
+use tma_client::ApiResult;
 use tma_client::rt::{self, MaybeSend};
 
-use crate::app::App;
+use crate::app::{App, Main, Screen};
+use crate::toast::Toasts;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub type Apply = Box<dyn FnOnce(&mut App) + Send>;
@@ -56,5 +58,26 @@ impl Tasks {
 
     pub fn drain(&self) -> Vec<Apply> {
         self.rx.try_iter().collect()
+    }
+}
+
+impl App {
+    /// Like `finish`, but `done` also hears of a failure, to say it where it happened; an ended
+    /// session still signs out.
+    pub(crate) fn settle<T>(
+        &mut self,
+        generation: u64,
+        result: ApiResult<T>,
+        done: impl FnOnce(&mut Main, &mut Toasts, ApiResult<T>),
+    ) {
+        if let Err(err) = &result
+            && err.is_unauthorized()
+        {
+            self.fail(generation, err);
+        } else if let Screen::Main(main) = &mut self.screen
+            && main.generation == generation
+        {
+            done(main, &mut self.toasts, result);
+        }
     }
 }

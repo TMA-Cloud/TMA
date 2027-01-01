@@ -12,6 +12,7 @@ mod marquee;
 mod menu;
 mod open;
 pub mod opening;
+mod pages;
 mod paste;
 mod sharing;
 mod thumbs;
@@ -20,7 +21,7 @@ mod view;
 
 pub(crate) use actions::items_label;
 pub use actions::{Action, download, run as run_action, stage_files, upload_files};
-pub(crate) use jobs::{move_to, settle_job, trash};
+pub(crate) use jobs::{job_finished, move_to, trash};
 pub use view::show;
 
 use std::collections::BTreeSet;
@@ -28,7 +29,7 @@ use std::collections::BTreeSet;
 use tma_client::{Client, ListQuery, View};
 use tma_core::api::{FileItem, SortBy, SortOrder};
 
-use crate::app::{App, Prefs};
+use crate::app::Prefs;
 use crate::tasks::Tasks;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,12 +59,18 @@ pub struct Browser {
     pub loading: bool,
     pub loading_more: bool,
     pub loaded: bool,
+    /// Something changed while a read was running, so the listing is read once more after it.
+    again: bool,
+    /// The next page was refused, so it is asked for only when the person says so.
+    pub more_failed: bool,
     pub error: Option<String>,
     pub selected: BTreeSet<String>,
     pub anchor: Option<String>,
     pub clip: Option<Clip>,
     /// Another app put files on the system clipboard (checked each frame).
     pub system_clip: bool,
+    /// A menu was open as the frame began, so the keyboard is its own (checked each frame).
+    pub menu_open: bool,
     /// Folder the pointer drags items onto.
     pub drop_target: Option<String>,
     /// Places visited before and after this one, for Back and Forward.
@@ -88,9 +95,18 @@ pub struct Browser {
     pub scroll: f32,
     /// An offset to scroll to on the next frame (top of a new place, or where Back left it).
     pub scroll_set: Option<f32>,
-    /// The folder just left, selected and scrolled to once a listing shows it.
-    reveal: Option<String>,
+    /// Selected and scrolled to by the first listing that can tell where it is.
+    reveal: Option<Reveal>,
+    /// An item the next place opened must show, however far down its list.
+    find: Option<String>,
     request: u64,
+}
+
+/// The folder just left, or an item looked for.
+struct Reveal {
+    id: String,
+    /// Read on until the item is among those loaded.
+    far: bool,
 }
 
 /// Where the browser is: the place and its folder crumbs.
@@ -108,11 +124,14 @@ impl Default for Browser {
             loading: false,
             loading_more: false,
             loaded: false,
+            again: false,
+            more_failed: false,
             error: None,
             selected: BTreeSet::new(),
             anchor: None,
             clip: None,
             system_clip: false,
+            menu_open: false,
             drop_target: None,
             back: Vec::new(),
             forward: Vec::new(),
@@ -127,6 +146,7 @@ impl Default for Browser {
             scroll: 0.0,
             scroll_set: None,
             reveal: None,
+            find: None,
             request: 0,
         }
     }
@@ -153,7 +173,7 @@ impl Browser {
         } else {
             (prefs.sort, prefs.order)
         };
-        ListQuery { sort: Some(sort), order: Some(order), cursor, limit: Some(200), background: false }
+        ListQuery { sort: Some(sort), order: Some(order), cursor, limit: Some(pages::PAGE), background: false }
     }
 
     /// Switch to a place and load it from the start.
@@ -207,20 +227,25 @@ impl Browser {
     ) {
         let leaving = self.cache_key(prefs);
         self.cache.remember_scroll(&leaving, self.scroll);
-        self.reveal = left_child(&self.place, &self.path, &place, &path);
+        let find = self.find.take();
+        let restore_scroll = restore_scroll && find.is_none();
+        self.reveal = match find {
+            Some(id) => Some(Reveal { id, far: true }),
+            None => left_child(&self.place, &self.path, &place, &path).map(|id| Reveal { id, far: false }),
+        };
         self.place = place;
         self.path = path;
         self.scroll_to = None;
         self.selected.clear();
         self.anchor = None;
         self.select_mode = false;
+        self.more_failed = false;
         match self.cache.get(&self.cache_key(prefs)) {
             Some(seen) => {
                 self.items = seen.items;
                 self.cursor = seen.cursor;
                 self.loaded = true;
                 self.scroll_set = Some(if restore_scroll { seen.scroll } else { 0.0 });
-                self.reveal_left_child(restore_scroll);
             }
             None => {
                 self.items.clear();
@@ -230,17 +255,19 @@ impl Browser {
             }
         }
         self.load(tasks, client, generation, prefs);
+        self.reveal_item(restore_scroll);
     }
 
-    /// Select the folder just left, as file managers do on the way up; scroll to
-    /// it unless a remembered offset already puts the view where it was.
-    fn reveal_left_child(&mut self, scrolled: bool) {
-        let Some(id) = self.reveal.clone() else { return };
+    /// Select the item looked for, or the folder just left, as file managers do on the way up;
+    /// scroll to it unless a remembered offset already puts the view where it was.
+    fn reveal_item(&mut self, scrolled: bool) {
+        let Some(id) = self.reveal.as_ref().map(|r| r.id.clone()) else { return };
         let Some(index) = self.items.iter().position(|i| i.id == id) else { return };
         self.reveal = None;
         self.select_only(&id);
         if !scrolled {
-            self.scroll_to = Some(index);
+            // In place of the jump to the top that a new place starts with.
+            (self.scroll_to, self.scroll_set) = (Some(index), None);
         }
     }
 
@@ -261,52 +288,6 @@ impl Browser {
         let mut path = if self.place == Place::Folder { self.path.clone() } else { Vec::new() };
         path.push((id.to_string(), name.to_string()));
         self.open(Place::Folder, path, tasks, client, generation, prefs);
-    }
-
-    /// Fetch the first page.
-    pub fn load(&mut self, tasks: &Tasks, client: &Client, generation: u64, prefs: &Prefs) {
-        self.request += 1;
-        self.loading = true;
-        self.error = None;
-        let request = self.request;
-        let client = client.clone();
-        match (self.view(), &self.place) {
-            (Some(view), _) => {
-                let query = self.query(prefs, None);
-                tasks.run(async move { client.list(&view, &query).await }, move |app: &mut App, result| {
-                    apply_page(app, generation, request, result, false)
-                });
-            }
-            (None, Place::Search(q)) => {
-                let q = q.clone();
-                tasks.run(
-                    async move {
-                        client.search(&q, 200).await.map(|files| tma_client::Listing { files, next_cursor: None })
-                    },
-                    move |app: &mut App, result| apply_page(app, generation, request, result, false),
-                );
-            }
-            (None, _) => {}
-        }
-    }
-
-    /// Reload after a change elsewhere, keeping the selection.
-    pub fn reload(&mut self, tasks: &Tasks, client: &Client, generation: u64, prefs: &Prefs) {
-        self.load(tasks, client, generation, prefs);
-    }
-
-    pub fn load_more(&mut self, tasks: &Tasks, client: &Client, generation: u64, prefs: &Prefs) {
-        let (Some(view), Some(cursor)) = (self.view(), self.cursor.clone()) else { return };
-        if self.loading_more || self.loading {
-            return;
-        }
-        self.loading_more = true;
-        let request = self.request;
-        let query = self.query(prefs, Some(cursor));
-        let client = client.clone();
-        tasks.run(async move { client.list(&view, &query).await }, move |app: &mut App, result| {
-            apply_page(app, generation, request, result, true)
-        });
     }
 
     pub fn selected_items(&self) -> Vec<FileItem> {
@@ -399,53 +380,6 @@ pub fn read_only_notice(item: &FileItem, me: &str) -> Option<String> {
 /// Shared, and the link has not expired.
 pub fn is_shared(item: &FileItem) -> bool {
     item.shared && item.expires_at.is_none_or(|at| at > jiff::Timestamp::now())
-}
-
-fn apply_page(
-    app: &mut App,
-    generation: u64,
-    request: u64,
-    result: tma_client::ApiResult<tma_client::Listing>,
-    append: bool,
-) {
-    let prefs = app.prefs.clone();
-    let Some(main) = app.main_mut(generation) else { return };
-    let browser = &mut main.browser;
-    if browser.request != request {
-        return;
-    }
-    browser.loading = false;
-    browser.loading_more = false;
-    match result {
-        Ok(page) => {
-            if append {
-                browser.items.extend(page.files);
-            } else {
-                browser.items = page.files;
-                for item in browser.items.iter().filter(|i| i.is_folder()) {
-                    if is_shared(item) {
-                        browser.shared_folders.insert(item.id.clone());
-                    } else {
-                        browser.shared_folders.remove(&item.id);
-                    }
-                }
-                let ids: BTreeSet<String> = browser.items.iter().map(|i| i.id.clone()).collect();
-                browser.selected.retain(|id| ids.contains(id));
-                // One look at the first page; a later reload must not select it out of nowhere.
-                browser.reveal_left_child(false);
-                browser.reveal = None;
-            }
-            browser.cursor = page.next_cursor;
-            browser.loaded = true;
-            let key = browser.cache_key(&prefs);
-            browser.cache.put(key, browser.items.clone(), browser.cursor.clone());
-        }
-        Err(err) => {
-            browser.error = Some(err.message.clone());
-            browser.loaded = true;
-            app.fail(generation, &err);
-        }
-    }
 }
 
 #[cfg(test)]

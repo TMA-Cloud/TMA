@@ -1,9 +1,7 @@
 //! Dialogs over the file browser: new folder, rename, confirmations, Get Info,
 //! sharing and the image viewer.
 
-use std::collections::BTreeMap;
-
-use egui::{Key, RichText};
+use egui::RichText;
 use tma_core::api::{FileInfo, FileItem};
 
 use crate::app::{App, Screen};
@@ -17,6 +15,9 @@ mod share;
 mod upload;
 mod viewer;
 
+pub use name::Name;
+pub use share::Share;
+pub(crate) use share::open_for as open_share;
 pub use upload::add as stage;
 pub use viewer::Viewer;
 use viewer::{decode, viewer_overlay};
@@ -48,32 +49,20 @@ impl Confirm {
     }
 }
 
-pub struct Share {
-    pub items: Vec<FileItem>,
-    pub links: BTreeMap<String, String>,
-    pub expiry: &'static str,
-    pub busy: bool,
-    /// Whether the links of items already shared have arrived; until then the
-    /// dialog waits instead of offering to share them again.
-    pub loaded: bool,
-}
-
 pub enum Modal {
     NewFolder {
-        name: String,
+        name: Name,
         parent: Option<String>,
-        /// Not drawn yet: the name is selected on the first frame.
-        fresh: bool,
     },
     Rename {
         item: FileItem,
-        name: String,
-        fresh: bool,
+        name: Name,
     },
     Confirm(Confirm),
     Info {
         item: Box<FileItem>,
-        info: Option<FileInfo>,
+        /// `None` until the server answers.
+        info: Option<Result<FileInfo, String>>,
     },
     Share(Share),
     Viewer(Viewer),
@@ -86,17 +75,16 @@ pub enum Modal {
 impl Modal {
     pub fn rename(item: &FileItem, hide_extensions: bool) -> Self {
         let name = tma_core::names::display_name(&item.name, !item.is_folder(), hide_extensions).to_string();
-        Self::Rename { item: item.clone(), name, fresh: true }
+        Self::Rename { item: item.clone(), name: Name::new(name) }
     }
 
     /// A new folder under `parent`, named "New folder" or the first free "New folder (n)".
     pub fn new_folder<'a>(parent: Option<String>, names: impl IntoIterator<Item = &'a str> + Clone) -> Self {
-        Self::NewFolder { name: tma_core::names::first_free("New folder", names, false), parent, fresh: true }
+        Self::NewFolder { name: Name::new(tma_core::names::first_free("New folder", names, false)), parent }
     }
 
     pub fn share(items: Vec<FileItem>) -> Self {
-        let loaded = !items.iter().any(|i| i.shared);
-        Self::Share(Share { items, links: BTreeMap::new(), expiry: "7d", busy: false, loaded })
+        Self::Share(Share::new(items))
     }
 
     pub fn viewer(items: Vec<FileItem>, index: usize) -> Self {
@@ -106,10 +94,12 @@ impl Modal {
 
 enum Outcome {
     Close,
-    CreateFolder(String, Option<String>),
-    Rename(String, String),
+    CreateFolder(String, Option<String>, name::Asking),
+    Rename(String, String, name::Asking),
     Confirmed(ConfirmAction),
     ShareSet(Vec<String>, bool, &'static str),
+    /// Ask for the share links again.
+    ReloadLinks,
     /// A share link was copied.
     Copied,
     LoadImage(String),
@@ -137,10 +127,10 @@ fn dialog_with(
     let mut closed = false;
     let width = widgets::dialog_width(ctx, width);
     let response = widgets::modal(ctx, id).show(ctx, |ui| {
-        ui.set_min_width(width);
-        ui.set_max_width(width);
-        closed = widgets::dialog_header_with(ui, title, subtitle);
-        add(ui);
+        widgets::dialog_body(ui, width, |ui| {
+            closed = widgets::dialog_header_with(ui, title, subtitle);
+            add(ui);
+        });
     });
     response.should_close() || closed
 }
@@ -152,24 +142,27 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let mut outcome = None;
     let hide_ext = main.instance.hide_extensions;
     match modal {
-        Modal::NewFolder { name: typed, parent, fresh } => {
+        Modal::NewFolder { name: typed, parent } => {
             // The open listing knows the folder's names only when it is that folder.
             let b = &main.browser;
             let here = b.place == crate::files::Place::Folder && b.folder_id() == *parent;
             let taken: Vec<&str> = if here { b.items.iter().map(|i| i.name.as_str()).collect() } else { Vec::new() };
             let folder = if here { b.title() } else { "My Files".to_string() };
             let place = name::Place { name: &folder, taken: &taken };
-            outcome = name::new_folder(ctx, typed, parent, fresh, &place);
+            outcome = name::new_folder(ctx, typed, parent, &place);
         }
-        Modal::Rename { item, name: typed, fresh } => {
-            let taken: Vec<&str> = main.browser.items.iter().map(|i| i.name.as_str()).collect();
-            outcome = name::rename(ctx, item, typed, fresh, hide_ext, &taken);
+        Modal::Rename { item, name: typed } => {
+            // Starred, Shared and a search list items of many folders, so their names say nothing about this one.
+            let b = &main.browser;
+            let siblings = if b.place == crate::files::Place::Folder { b.items.as_slice() } else { &[] };
+            let taken: Vec<&str> = siblings.iter().map(|i| i.name.as_str()).collect();
+            outcome = name::rename(ctx, item, typed, hide_ext, &taken);
         }
         Modal::Confirm(c) => {
             let close = dialog(ctx, "confirm", 400.0, &c.title.clone(), |ui| {
                 ui.label(widgets::muted(ui, &c.body));
                 // Enter is a yes only from the dialog itself; on a control, Tab brought it there.
-                let enter = ui.memory(|m| m.focused().is_none()) && ui.input(|i| i.key_pressed(Key::Enter));
+                let enter = ui.memory(|m| m.focused().is_none()) && widgets::new_enter(ui);
                 widgets::dialog_footer(ui, |ui| {
                     let button =
                         if c.danger { widgets::danger(ui, &c.button) } else { widgets::primary(ui, &c.button) };
@@ -196,8 +189,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 [one] => one.name.clone(),
                 many => crate::files::items_label(many.len()),
             };
-            let close =
-                dialog_with(ctx, "share", 440.0, "Share", &subtitle, |ui| share::share_body(ui, share, &mut outcome));
+            let close = dialog_with(ctx, "share", 440.0, "Share", &subtitle, |ui| share::body(ui, share, &mut outcome));
             if close && outcome.is_none() {
                 outcome = Some(Outcome::Close);
             }
@@ -264,26 +256,8 @@ fn apply(app: &mut App, outcome: Outcome) {
     match outcome {
         Outcome::Close => main.modal = None,
         Outcome::Copied => app.toasts.success("Link copied"),
-        Outcome::CreateFolder(name, parent) => {
-            main.modal = None;
-            app.tasks.run(async move { client.create_folder(&name, parent.as_deref()).await }, move |app, result| {
-                app.finish(generation, result, |main, toasts, folder| {
-                    toasts.success(format!("Created “{}”", folder.name));
-                    main.change_pending = true;
-                });
-            });
-        }
-        Outcome::Rename(id, name) => {
-            main.modal = None;
-            app.tasks.run(async move { client.rename(&id, &name).await }, move |app, result| {
-                app.finish(generation, result, |main, _, item| {
-                    if let Some(row) = main.browser.items.iter_mut().find(|i| i.id == item.id) {
-                        row.name = item.name;
-                    }
-                    main.change_pending = true;
-                });
-            });
-        }
+        Outcome::CreateFolder(name, parent, asking) => name::create(app, name, parent, asking),
+        Outcome::Rename(id, name, asking) => name::send_rename(app, id, name, asking),
         Outcome::Confirmed(ConfirmAction::Trash(items)) => {
             main.modal = None;
             crate::files::trash(app, items);
@@ -314,42 +288,30 @@ fn apply(app: &mut App, outcome: Outcome) {
                     }
                     Ok(queued.message)
                 },
-                move |app, result: tma_client::ApiResult<String>| {
-                    crate::files::settle_job(app, generation, row, &result);
-                    app.finish(generation, result, |main, _, _| main.change_pending = true);
-                },
+                move |app, result| crate::files::job_finished(app, generation, row, result),
             );
         }
-        Outcome::ShareSet(ids, shared, expiry) => {
-            app.tasks.run(async move { client.share(&ids, shared, Some(expiry)).await }, move |app, result| {
-                app.finish(generation, result, |main, toasts, links| {
-                    if shared {
-                        if let Some(Modal::Share(share)) = &mut main.modal {
-                            share.links = links.links;
-                            share.busy = false;
-                            share.loaded = true;
-                        }
-                    } else {
-                        main.modal = None;
-                        toasts.success("Stopped sharing");
-                    }
-                    main.change_pending = true;
-                });
-            });
+        Outcome::ShareSet(ids, shared, expiry) => share::set(app, ids, shared, expiry),
+        Outcome::ReloadLinks => {
+            if let Some(Modal::Share(share)) = main.modal.take() {
+                crate::files::run_action(app, crate::files::Action::Share(share.items));
+            }
         }
         Outcome::LoadImage(id) => {
             let ctx = app.tasks.ctx().clone();
+            let asked = id.clone();
             app.tasks.run(
                 async move {
-                    let bytes = client.file_bytes(&id).await.map_err(|e| e.message)?;
-                    decode(&bytes).map(|image| (id, image)).map_err(|e| e.to_string())
+                    let bytes = client.file_bytes(&asked).await.map_err(|e| e.message)?;
+                    decode(&bytes)
                 },
-                move |app, result: Result<(String, egui::ColorImage), String>| {
+                move |app, result: Result<egui::ColorImage, String>| {
                     let Some(main) = app.main_mut(generation) else { return };
                     let Some(Modal::Viewer(viewer)) = &mut main.modal else { return };
-                    let id = viewer.loading.take().unwrap_or_default();
+                    // Another picture may be loading by now; this answer is for the one asked about.
+                    viewer.loading.take_if(|loading| *loading == id);
                     match result {
-                        Ok((id, image)) => {
+                        Ok(image) => {
                             let texture = ctx.load_texture(format!("viewer-{id}"), image, egui::TextureOptions::LINEAR);
                             viewer.textures.insert(id, texture);
                         }

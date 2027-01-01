@@ -2,6 +2,7 @@
 
 use tma_ui::HostKind;
 
+use crate::feel::press;
 use crate::server::Server;
 use crate::window::Window;
 
@@ -91,5 +92,32 @@ fn a_missing_bucket_is_pointed_out_to_those_who_can_fix_it() {
         let mut window = Window::signed_in(HostKind::Web, &server);
         window.see(if first_user { "Connect a storage bucket" } else { "Ask your administrator to connect a bucket" });
         assert_eq!(window.shows("Set up storage"), first_user);
+    }
+}
+
+/// A setting that could not be read says so and can be asked for again where it is shown.
+#[test]
+fn settings_that_do_not_come_can_be_asked_for_again() {
+    for (page, request, told, loaded) in [
+        ("Security", "GET /api/user/signup-status", "Could not load", "Your admin has turned off"),
+        ("Administration", "GET /api/user/signup-status", "Could not load", "Sign-up is on"),
+        ("Storage", "GET /api/user/max-upload-size-config", "Could not load", "1 MB"),
+    ] {
+        let server = Server::start();
+        let mut window = Window::signed_in(HostKind::Web, &server);
+        window.until("the instance's facts", |_| server.asked("GET /api/user/max-upload-size-config"));
+        window.frames(20);
+        // Storage has two such cards; the other one is the bucket's, which the stand-in server does not know.
+        window.resize(1280.0, 1800.0);
+        window.click("Settings");
+        server.state().refused = vec![request];
+        window.click(page);
+        window.see(told);
+        window.frames(20);
+        let asked = server.sent(request).len();
+        server.state().refused.clear();
+        press(&mut window, if page == "Storage" { "Try again: Maximum upload size" } else { "Try again" });
+        window.until("the question", |_| server.sent(request).len() == asked + 1);
+        window.see(loaded);
     }
 }

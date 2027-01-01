@@ -5,8 +5,8 @@ use egui::RichText;
 
 use super::bucket_form::{self, BucketForm, CheckResult};
 use super::forms::{self, Unit};
-use super::parts::{self, FormAction, Tone};
-use super::{attempt, fetch, save, section};
+use super::parts::{self, CardClick, FormAction, Status, Tone};
+use super::{attempt, fetch_shown, save, section};
 use crate::app::Main;
 use crate::icons::ph;
 use crate::tasks::Tasks;
@@ -17,9 +17,19 @@ pub fn load(main: &mut Main, tasks: &Tasks) {
     if !main.instance.is_first_user {
         return;
     }
-    fetch(
+    load_bucket(main, tasks);
+    load_max_upload(main, tasks);
+}
+
+fn load_max_upload(main: &mut Main, tasks: &Tasks) {
+    fetch_shown(tasks, main, "max upload", |c| async move { c.max_upload().await }, |s, v| s.max_upload = Some(v));
+}
+
+fn load_bucket(main: &mut Main, tasks: &Tasks) {
+    fetch_shown(
         tasks,
         main,
+        "bucket",
         |c| async move { c.storage_config().await },
         |s, v| {
             s.forms.bucket = BucketForm::from_summary(&v);
@@ -30,7 +40,6 @@ pub fn load(main: &mut Main, tasks: &Tasks) {
             s.storage = Some(v);
         },
     );
-    fetch(tasks, main, |c| async move { c.max_upload().await }, |s, v| s.max_upload = Some(v));
 }
 
 pub fn show(main: &mut Main, ui: &mut egui::Ui, tasks: &Tasks) {
@@ -62,12 +71,13 @@ fn upload_card(main: &mut Main, ui: &mut egui::Ui, tasks: &Tasks) {
     let open = main.settings.open.contains("upload");
     let busy = main.settings.busy == Some("max-upload");
     let mut action = None;
+    let failed = main.settings.not_loaded.contains("max upload");
     let clicked = parts::config_card(
         ui,
         ph::UPLOAD_SIMPLE,
         "Maximum upload size",
         "The largest file anyone can upload",
-        status,
+        Status::new(status, failed),
         open,
         |ui| {
             let f = &mut main.settings.forms;
@@ -88,7 +98,10 @@ fn upload_card(main: &mut Main, ui: &mut egui::Ui, tasks: &Tasks) {
             action = parts::form_actions(ui, busy, "Save", "Saving…");
         },
     );
-    if clicked
+    if clicked == Some(CardClick::LoadAgain) {
+        return load_max_upload(main, tasks);
+    }
+    if clicked.is_some()
         && main.settings.toggle_card("upload")
         && let Some(m) = main.settings.max_upload
     {
@@ -172,36 +185,45 @@ fn bucket_card(main: &mut Main, ui: &mut egui::Ui, tasks: &Tasks) {
     let mut save_now = false;
     let mut cancel = false;
     let description = "Files are encrypted before they are stored";
-    let clicked = parts::config_card(ui, ph::DATABASE, "Storage bucket", description, status, open, |ui| {
-        let f = &mut main.settings.forms;
-        let before = f.bucket.clone();
-        if !configured {
-            parts::note(
-                ui,
-                Tone::Warning,
-                "No storage bucket is connected, so files can't be uploaded or opened. Create a private bucket and an access key restricted to it, then enter the details below.",
-            );
-            ui.add_space(4.0);
-        }
-        let masked = summary.as_ref().and_then(|s| s.access_key_id_masked.clone());
-        bucket_fields(ui, &mut f.bucket, configured, masked);
-        if f.bucket != before {
-            f.bucket_result = None;
-        }
-        if let Some(result) = &f.bucket_result {
-            ui.add_space(4.0);
-            result_box(ui, result);
-        }
-        widgets::dialog_footer(ui, |ui| {
-            let saving = if busy == Some("storage-save") { "Verifying and saving…" } else { "Save" };
-            save_now = widgets::primary_enabled(ui, !working, saving).clicked();
-            let testing = if busy == Some("storage-test") { "Testing…" } else { "Test connection" };
-            test = ui.add_enabled_ui(!working, |ui| widgets::secondary(ui, testing)).inner.clicked();
-            if configured {
-                cancel = ui.add_enabled_ui(!working, |ui| widgets::secondary(ui, "Cancel")).inner.clicked();
+    let failed = main.settings.not_loaded.contains("bucket");
+    let clicked = parts::config_card(
+        ui,
+        ph::DATABASE,
+        "Storage bucket",
+        description,
+        Status::new(status, failed),
+        open,
+        |ui| {
+            let f = &mut main.settings.forms;
+            let before = f.bucket.clone();
+            if !configured {
+                parts::note(
+                    ui,
+                    Tone::Warning,
+                    "No storage bucket is connected, so files can't be uploaded or opened. Create a private bucket and an access key restricted to it, then enter the details below.",
+                );
+                ui.add_space(4.0);
             }
-        });
-    });
+            let masked = summary.as_ref().and_then(|s| s.access_key_id_masked.clone());
+            bucket_fields(ui, &mut f.bucket, configured, masked);
+            if f.bucket != before {
+                f.bucket_result = None;
+            }
+            if let Some(result) = &f.bucket_result {
+                ui.add_space(4.0);
+                result_box(ui, result);
+            }
+            widgets::dialog_footer(ui, |ui| {
+                let saving = if busy == Some("storage-save") { "Verifying and saving…" } else { "Save" };
+                save_now = widgets::primary_enabled(ui, !working, saving).clicked();
+                let testing = if busy == Some("storage-test") { "Testing…" } else { "Test connection" };
+                test = ui.add_enabled(!working, widgets::Button::secondary(testing)).clicked();
+                if configured {
+                    cancel = ui.add_enabled(!working, widgets::Button::secondary("Cancel")).clicked();
+                }
+            });
+        },
+    );
     if !open && let Some(s) = summary.as_ref().filter(|s| s.configured) {
         let endpoint = s.endpoint.clone().unwrap_or_default();
         let key = s.access_key_id_masked.clone().unwrap_or_default();
@@ -211,7 +233,10 @@ fn bucket_card(main: &mut Main, ui: &mut egui::Ui, tasks: &Tasks) {
             ui.label(RichText::new(line).size(12.0).color(widgets::tokens(ui).label_tertiary));
         });
     }
-    if clicked
+    if clicked == Some(CardClick::LoadAgain) {
+        return load_bucket(main, tasks);
+    }
+    if clicked.is_some()
         && main.settings.toggle_card("bucket")
         && let Some(s) = &summary
     {

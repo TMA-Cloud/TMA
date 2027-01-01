@@ -34,6 +34,8 @@ fn lifetime(level: Level) -> f64 {
 const FADE_IN: f64 = 0.18;
 const FADE_OUT: f64 = 0.28;
 const MAX_WIDTH: f32 = 300.0;
+/// The room left between a notice and the edges of the window.
+const EDGE: f32 = 18.0;
 
 impl Toasts {
     pub fn info(&mut self, text: impl Into<String>) {
@@ -69,13 +71,14 @@ impl Toasts {
         let panel = ctx.data(|d| d.get_temp::<f32>(egui::Id::unique(crate::transfers::PANEL_HEIGHT))).unwrap_or(0.0);
         let tabs = if widgets::mobile(ctx) { widgets::TAB_BAR } else { 0.0 };
         let lift = tabs + if panel > 0.0 { panel + 10.0 } else { 0.0 };
+        let width = MAX_WIDTH.min(ctx.content_rect().width() - 2.0 * EDGE);
         let mut dismissed = None;
         let area = egui::Area::new(egui::Id::unique("toasts"))
-            .anchor(Align2::RIGHT_BOTTOM, [-18.0, -18.0 - lift])
+            .anchor(Align2::RIGHT_BOTTOM, [-EDGE, -EDGE - lift])
             .order(egui::Order::Tooltip)
             .show(ctx, |ui| {
                 // Compact: long notices wrap onto a second line instead of stretching across the window.
-                ui.set_max_width(MAX_WIDTH);
+                ui.set_max_width(width);
                 for (index, toast) in self.items.iter().enumerate() {
                     let age = now - toast.shown_at;
                     let left = lifetime(toast.level) - age;
@@ -106,7 +109,7 @@ impl Toasts {
                                 color: Color32::from_black_alpha(40),
                             })
                             .show(ui, |ui| {
-                                ui.set_max_width(MAX_WIDTH - 24.0);
+                                ui.set_max_width(width - 24.0);
                                 ui.horizontal_top(|ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
                                     ui.label(RichText::new(icon).size(16.0).color(color));

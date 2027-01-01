@@ -28,6 +28,10 @@ fn divider(ui: &mut Ui) {
     ui.painter().vline(rect.center().x, rect.y_range(), Stroke::new(1.0, t.separator));
 }
 
+/// The Back and Forward pill's own space and line around its buttons.
+const HISTORY_EDGE: i8 = 3;
+const HISTORY_HEIGHT: f32 = widgets::HEIGHT + 2.0 * (HISTORY_EDGE as f32 + 1.0);
+
 /// Back and forward in a small segmented pill, shown once there is history.
 fn history(main: &Main, ui: &mut Ui, actions: &mut Vec<Action>) {
     let t = widgets::tokens(ui);
@@ -39,7 +43,7 @@ fn history(main: &Main, ui: &mut Ui, actions: &mut Vec<Action>) {
         .fill(t.fill_quaternary)
         .stroke(Stroke::new(1.0, t.separator))
         .corner_radius(CornerRadius::same(crate::theme::RADIUS_MD))
-        .inner_margin(egui::Margin::same(3))
+        .inner_margin(egui::Margin::same(HISTORY_EDGE))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             ui.add_enabled_ui(!b.back.is_empty(), |ui| {
@@ -70,9 +74,13 @@ fn crumb(ui: &mut Ui, text: &str, current: bool) -> egui::Response {
     ui.add(widgets::Button::quiet(rich))
 }
 
+/// A chevron's room, with the drawing in its middle so the names on both sides are as far from it.
+const CHEVRON: f32 = 12.0;
+
 fn chevron(ui: &mut Ui) {
     let t = widgets::tokens(ui);
-    ui.label(RichText::new(ph::CARET_RIGHT).size(12.0).color(t.label_tertiary));
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(CHEVRON), Sense::hover());
+    crate::icons::glyph(ui.painter(), rect.center(), ph::CARET_RIGHT, CHEVRON, t.label_tertiary);
 }
 
 /// Home, then the folders down to the open one; other places show their name.
@@ -84,6 +92,8 @@ fn crumbs(main: &Main, ui: &mut Ui, actions: &mut Vec<Action>) {
     if tool(ui, ph::HOUSE, "My Files", false, None).clicked() && !(b.place == Place::Folder && b.path.is_empty()) {
         actions.push(Action::Crumb(None));
     }
+    // The house stands in a button wider than itself; the names do not.
+    ui.add_space(-8.0);
     chevron(ui);
     if b.place != Place::Folder {
         crumb(ui, &b.title(), true);
@@ -151,8 +161,7 @@ fn measure(ui: &Ui, path: &[(String, String)]) -> CrumbWidths {
     CrumbWidths {
         root: width("My Files", false),
         more: width("…", false),
-        chevron: ui.painter().layout_no_wrap(ph::CARET_RIGHT.into(), FontId::proportional(12.0), t.label).size().x
-            + gap,
+        chevron: CHEVRON + gap,
         names: path.iter().enumerate().map(|(i, (_, name))| width(name, i == last)).collect(),
     }
 }
@@ -350,7 +359,8 @@ pub fn show(main: &Main, ui: &mut Ui, prefs: &Prefs, actions: &mut Vec<Action>) 
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.set_min_height(34.0);
+                // As tall with Back and Forward as without, so the list stays put when they appear.
+                ui.set_min_height(if phone { 34.0 } else { HISTORY_HEIGHT });
                 // A phone shows the place in its header and has the system Back; the room goes to the tools.
                 if !phone {
                     history(main, ui, actions);

@@ -123,3 +123,89 @@ fn shortcuts_need_the_permission_too() {
     window.frames(20);
     assert!(!server.asked("POST /api/files/move"));
 }
+
+#[test]
+fn dragging_onto_a_folder_needs_edit() {
+    for (permission, moves) in [("files.edit", true), ("files.download", false)] {
+        let (_server, mut window) = with_permissions(HostKind::Web, &[permission]);
+        window.drag("Backup.zip", "Projects");
+        window.frames(10);
+        assert_eq!(window.shows("Move item?"), moves, "{permission}");
+    }
+}
+
+#[test]
+fn dropping_files_needs_upload() {
+    for (permission, may) in [("files.upload", true), ("files.edit", false)] {
+        let (server, mut window) = with_permissions(HostKind::Web, &[permission]);
+        window.files_over = true;
+        window.frames(2);
+        assert_eq!(window.shows("Drop to upload"), may, "{permission}");
+        window.files_over = false;
+        let path = std::env::temp_dir().join(format!("tma-ui-drop-{}-{may}.txt", std::process::id()));
+        std::fs::write(&path, "dropped").unwrap();
+        window.drop_files(std::slice::from_ref(&path));
+        window.see(if may { "Upload 1 file" } else { "You don't have permission to upload files." });
+        assert_eq!(window.shows("Upload 1 file"), may, "{permission}");
+        let _ = std::fs::remove_file(path);
+
+        window.key(egui::Modifiers::NONE, egui::Key::Escape);
+        server.state().files.retain(|f| f.id != "inner");
+        window.double_click("Projects");
+        window.see("This folder is empty");
+        assert_eq!(window.shows("Drop files here"), may, "{permission}");
+    }
+}
+
+/// Files another app copied after a Cut are an upload, which Edit alone does not allow.
+#[test]
+fn pasting_needs_what_it_does() {
+    let (server, mut window) = with_permissions(HostKind::Desktop, &["files.edit"]);
+    window.right_click_beside_files();
+    window.see("Refresh");
+    assert!(!window.shows_line("Paste"), "nothing was cut");
+    window.key(egui::Modifiers::NONE, egui::Key::Escape);
+    window.click("Backup.zip");
+    window.key(egui::Modifiers::COMMAND, egui::Key::X);
+    window.computer.lock().unwrap().clipboard = (vec!["copied-later.txt".into()], 1);
+    window.key(egui::Modifiers::COMMAND, egui::Key::V);
+    window.see("You don't have permission to upload files.");
+    window.computer.lock().unwrap().clipboard = (Vec::new(), 1);
+    window.double_click("Projects");
+    window.see("Plan.docx");
+    window.right_click_beside_files();
+    window.see("Refresh");
+    assert!(!window.shows_line("New folder"));
+    window.click("Paste");
+    window.until("the move", |_| server.asked("POST /api/files/move"));
+}
+
+#[test]
+fn replacing_an_uploaded_file_needs_edit() {
+    let path = std::env::temp_dir().join(format!("tma-ui-replace-{}", std::process::id()));
+    std::fs::create_dir_all(&path).unwrap();
+    let file = path.join("Backup.zip");
+    std::fs::write(&file, "newer").unwrap();
+    for (permissions, may) in [(&["files.upload", "files.edit"][..], true), (&["files.upload"][..], false)] {
+        let (server, mut window) = with_permissions(HostKind::Web, permissions);
+        window.drop_files(std::slice::from_ref(&file));
+        window.click("Upload 1 file");
+        window.see("A file with this name already exists");
+        assert_eq!(window.shows_line("Replace"), may, "{permissions:?}");
+        assert_eq!(window.shows("You don't have permission to replace files"), !may, "{permissions:?}");
+        window.click("Upload");
+        window.until("the upload", |_| server.asked("POST /api/files/upload/bulk"));
+    }
+    let _ = std::fs::remove_dir_all(path);
+}
+
+#[test]
+fn recent_files_offer_download_to_those_who_may() {
+    for (permission, may) in [("files.download", true), ("files.edit", false)] {
+        let (_server, mut window) = with_permissions(HostKind::Web, &[permission]);
+        window.click("Dashboard");
+        window.right_click("Budget.xlsx");
+        window.see("Show in folder");
+        assert_eq!(window.shows_line("Download"), may, "{permission}");
+    }
+}

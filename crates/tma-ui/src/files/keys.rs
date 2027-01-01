@@ -80,9 +80,19 @@ fn next_match(names: &[String], current: Option<usize>, typed: &str) -> Option<u
     (0..count).map(|k| (start + k) % count).find(|&i| names[i].starts_with(&prefix))
 }
 
-pub fn handle(main: &mut Main, ui: &mut Ui, desktop: bool, actions: &mut Vec<Action>) {
-    // Nothing reaches the listing under a dialog, such as the desktop app's update card.
-    if ui.ctx().memory(|m| m.top_modal_layer().is_some()) {
+/// The item `rows` below (or above) `at`, in the same column. Below a row's end the last item is
+/// next; past the first or the last row there is nowhere to go.
+fn vertical(at: usize, count: usize, per_row: usize, rows: isize) -> usize {
+    let last_row = count.saturating_sub(1) / per_row;
+    let row = (at / per_row).saturating_add_signed(rows).min(last_row);
+    (row * per_row + at % per_row).min(count.saturating_sub(1))
+}
+
+/// `per_row` is how many items stand beside each other: 1 in the list, more in the grid.
+pub fn handle(main: &mut Main, ui: &mut Ui, desktop: bool, per_row: usize, actions: &mut Vec<Action>) {
+    let menu = main.browser.menu_open || egui::Popup::is_any_open(ui.ctx());
+    // Nothing reaches the listing under a dialog, such as the desktop app's update card, or an open menu.
+    if ui.ctx().memory(|m| m.top_modal_layer().is_some()) || menu {
         return;
     }
     // Mouse back and forward buttons work anywhere over the listing.
@@ -105,10 +115,15 @@ pub fn handle(main: &mut Main, ui: &mut Ui, desktop: bool, actions: &mut Vec<Act
     let user = &main.user;
     let can_delete = user.can(if trash { Permission::Purge } else { Permission::Delete });
     let can_copy = user.can(Permission::Upload) || (desktop && user.can(Permission::Download));
-    let (can_edit, can_upload) = (user.can(Permission::Edit), user.can(Permission::Upload));
+    let can_edit = user.can(Permission::Edit);
+    let can_paste = super::paste::can_paste(user, &main.browser);
     let count = main.browser.items.len();
     let now = ui.input(|i| i.time);
-    let arrows = ui.input(|i| i.key_pressed(Key::ArrowUp) || i.key_pressed(Key::ArrowDown));
+    let grid = per_row > 1;
+    let arrows = ui.input(|i| {
+        let sideways = i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::ArrowRight);
+        i.key_pressed(Key::ArrowUp) || i.key_pressed(Key::ArrowDown) || grid && sideways
+    });
     if arrows {
         // egui would also move focus with the arrow, landing in the search field on the next press.
         ui.memory_mut(|m| {
@@ -126,19 +141,25 @@ pub fn handle(main: &mut Main, ui: &mut Ui, desktop: bool, actions: &mut Vec<Act
         let shift = i.modifiers.shift;
         if count > 0 {
             let at = current(b);
-            let next =
-                |delta: isize| at.map(|a| (a as isize + delta).clamp(0, count as isize - 1) as usize).unwrap_or(0);
+            let next = |rows: isize| at.map_or(0, |a| vertical(a, count, per_row, rows));
+            let page = (PAGE / per_row).max(1) as isize;
             if i.key_pressed(Key::ArrowDown) {
                 move_to(b, next(1), shift);
             }
             if i.key_pressed(Key::ArrowUp) {
                 move_to(b, next(-1), shift);
             }
+            if grid && !i.modifiers.alt && i.key_pressed(Key::ArrowRight) {
+                move_to(b, at.map_or(0, |a| (a + 1).min(count - 1)), shift);
+            }
+            if grid && !i.modifiers.alt && i.key_pressed(Key::ArrowLeft) {
+                move_to(b, at.map_or(0, |a| a.saturating_sub(1)), shift);
+            }
             if i.key_pressed(Key::PageDown) {
-                move_to(b, next(PAGE as isize), shift);
+                move_to(b, next(page), shift);
             }
             if i.key_pressed(Key::PageUp) {
-                move_to(b, next(-(PAGE as isize)), shift);
+                move_to(b, next(-page), shift);
             }
             if i.key_pressed(Key::Home) {
                 move_to(b, 0, shift);
@@ -178,9 +199,7 @@ pub fn handle(main: &mut Main, ui: &mut Ui, desktop: bool, actions: &mut Vec<Act
         if !selection.is_empty() && folder && can_edit && i.consume_key(Modifiers::COMMAND, Key::X) {
             actions.push(Action::Clip(selection.iter().map(|x| x.id.clone()).collect(), true));
         }
-        // Pasting a Cut is a move, which takes Edit alone.
-        let can_paste = can_upload || can_edit && b.clip.as_ref().is_some_and(|c| c.cut);
-        if folder && can_paste && (b.clip.is_some() || b.system_clip) && i.consume_key(Modifiers::COMMAND, Key::V) {
+        if can_paste && i.consume_key(Modifiers::COMMAND, Key::V) {
             actions.push(Action::Paste);
         }
         if i.consume_key(Modifiers::NONE, Key::Backspace) {
@@ -207,7 +226,7 @@ pub fn handle(main: &mut Main, ui: &mut Ui, desktop: bool, actions: &mut Vec<Act
 
 #[cfg(test)]
 mod tests {
-    use super::{moving_end, next_match};
+    use super::{moving_end, next_match, vertical};
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|n| n.to_lowercase()).collect()
@@ -221,6 +240,19 @@ mod tests {
         // Picked one by one with Ctrl, or cleared with Escape: go on from the anchor.
         assert_eq!(moving_end(2, &[2, 5]), 2);
         assert_eq!(moving_end(2, &[]), 2);
+    }
+
+    #[test]
+    fn up_and_down_stay_in_their_column() {
+        // Eleven tiles, four to a row: rows of 4, 4 and 3.
+        assert_eq!(vertical(1, 11, 4, 1), 5);
+        assert_eq!(vertical(6, 11, 4, -1), 2);
+        assert_eq!(vertical(7, 11, 4, 1), 10, "nothing right below: the last one");
+        assert_eq!(vertical(9, 11, 4, 1), 9, "no row below");
+        assert_eq!(vertical(2, 11, 4, -1), 2, "no row above");
+        assert_eq!(vertical(1, 11, 4, 9), 9);
+        // The list is a grid one item wide.
+        assert_eq!((vertical(3, 5, 1, 1), vertical(4, 5, 1, 1), vertical(3, 5, 1, -10)), (4, 4, 0));
     }
 
     #[test]

@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use tma_client::{Client, Progress, UploadFile, UploadOptions};
+use tma_client::{CANCELLED, Client, Progress, UploadFile, UploadOptions};
 
 use crate::app::{App, Main};
 use crate::tasks::Tasks;
@@ -74,7 +74,7 @@ fn outcome(state: &State) -> crate::transfer_text::Outcome {
     match state {
         State::Queued | State::Running => Outcome::Pending,
         State::Done => Outcome::Done,
-        State::Failed(reason) if reason == "Cancelled" => Outcome::Cancelled,
+        State::Failed(reason) if reason == CANCELLED => Outcome::Cancelled,
         State::Failed(_) => Outcome::Failed,
     }
 }
@@ -167,7 +167,7 @@ impl Transfers {
             match item.state {
                 State::Queued => {
                     item.progress.cancel();
-                    item.state = State::Failed("Cancelled".into());
+                    item.state = State::Failed(CANCELLED.into());
                 }
                 State::Running => item.progress.cancel(),
                 State::Done | State::Failed(_) => {}
@@ -220,7 +220,7 @@ fn unreported_failures(transfers: &mut Transfers) -> Vec<(String, String)> {
         if let (Direction::Up, State::Failed(reason), false) = (item.direction, &item.state, item.reported) {
             item.reported = true;
             // Cancelling is the user's own choice, not an issue to report.
-            if reason != "Cancelled" {
+            if reason != CANCELLED {
                 out.push((item.name.clone(), reason.clone()));
             }
         }

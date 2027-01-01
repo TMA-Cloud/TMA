@@ -6,19 +6,28 @@ use egui::RichText;
 
 use super::dialogs::Dialog;
 use super::parts;
-use super::{attempt, fetch, section};
+use super::{attempt, fetch_shown, section};
 use crate::app::Main;
 use crate::icons::ph;
 use crate::tasks::Tasks;
 use crate::widgets;
 
 pub fn load(main: &mut Main, tasks: &Tasks) {
-    fetch(tasks, main, |c| async move { c.signup_status().await }, |s, v| s.signup = Some(v));
-    fetch(tasks, main, |c| async move { c.active_clients().await }, |s, v| s.clients = Some(v));
-    fetch(tasks, main, |c| async move { c.known_proxies().await }, |s, v| s.proxies = Some(v));
-    fetch(tasks, main, |c| async move { c.activity_settings().await }, |s, v| s.activity = Some(v));
-    fetch(tasks, main, |c| async move { c.cloud_drive_config().await }, |s, v| s.cloud_drive = Some(v));
+    load_policies(main, tasks);
+    load_cloud_drive(main, tasks);
+    fetch_shown(tasks, main, "clients", |c| async move { c.active_clients().await }, |s, v| s.clients = Some(v));
+    super::admin_activity::load_proxies(main, tasks);
+    super::admin_activity::load_activity(main, tasks);
     super::share_address::load(main, tasks);
+}
+
+pub fn load_policies(main: &mut Main, tasks: &Tasks) {
+    fetch_shown(tasks, main, "policies", |c| async move { c.signup_status().await }, |s, v| s.signup = Some(v));
+}
+
+fn load_cloud_drive(main: &mut Main, tasks: &Tasks) {
+    let call = |c: tma_client::Client| async move { c.cloud_drive_config().await };
+    fetch_shown(tasks, main, "cloud drive", call, |s, v| s.cloud_drive = Some(v));
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,9 +89,13 @@ fn policy(
     allowed: bool,
 ) {
     let Some(mut value) = policy_value(main, policy, None) else {
-        widgets::setting_row(ui, title, description, |ui| {
-            ui.spinner();
-        });
+        let (what, load): (_, fn(&mut Main, &Tasks)) = match policy {
+            Policy::SaveOnly => ("cloud drive", load_cloud_drive),
+            _ => ("policies", load_policies),
+        };
+        if parts::awaited_row(ui, title, description, main.settings.not_loaded.contains(what)) {
+            load(main, tasks);
+        }
         return;
     };
     let busy = main.settings.busy == Some("policy");
@@ -127,30 +140,34 @@ fn policy(
 
 fn stats(main: &Main, ui: &mut egui::Ui) {
     let status = main.settings.signup.as_ref();
-    let width = parts::tile_width(ui, 3);
-    ui.horizontal_wrapped(|ui| {
-        let total = status.map(|s| s.total_users.map_or("Unavailable".into(), |n| n.to_string()));
-        parts::stat(ui, width, ph::USERS, "Total users", total, "Including your account");
-        let other = status.map(|s| match s.additional_users {
-            Some(0) => "None yet".into(),
-            Some(n) => n.to_string(),
-            None => "Unavailable".into(),
-        });
-        let open = status.is_some_and(|s| s.signup_enabled);
-        parts::stat(
-            ui,
-            width,
-            ph::USER_PLUS,
-            "Other users",
-            other,
-            if open { "Sign-up is on" } else { "Sign-up is off" },
-        );
-        let clients = main.settings.clients.as_ref().map(|c| match c.clients.len() {
-            0 => "None online".to_string(),
-            n => n.to_string(),
-        });
-        parts::stat(ui, width, ph::DESKTOP, "Active desktop clients", clients, "Active in the last 5 minutes");
+    let missing = |what: &str| main.settings.not_loaded.contains(what).then(|| "Unavailable".to_string());
+    let total = status.map(|s| s.total_users.map_or("Unavailable".into(), |n| n.to_string()));
+    let other = status.map(|s| match s.additional_users {
+        Some(0) => "None yet".into(),
+        Some(n) => n.to_string(),
+        None => "Unavailable".into(),
     });
+    let hint = match status.map(|s| s.signup_enabled) {
+        Some(true) => "Sign-up is on",
+        Some(false) => "Sign-up is off",
+        None => "Besides your account",
+    };
+    let clients = main.settings.clients.as_ref().map(|c| match c.clients.len() {
+        0 => "None online".to_string(),
+        n => n.to_string(),
+    });
+    let tile = |icon, label, value: Option<String>, what, hint| parts::Stat {
+        icon,
+        label,
+        value: value.or_else(|| missing(what)),
+        hint,
+    };
+    let tiles = vec![
+        tile(ph::USERS, "Total users", total, "policies", "Including your account"),
+        tile(ph::USER_PLUS, "Other users", other, "policies", hint),
+        tile(ph::DESKTOP, "Active desktop clients", clients, "clients", "Active in the last 5 minutes"),
+    ];
+    parts::stats(ui, tiles);
 }
 
 pub fn show(main: &mut Main, ui: &mut egui::Ui, tasks: &Tasks, desktop: bool) {

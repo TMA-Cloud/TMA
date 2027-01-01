@@ -29,7 +29,7 @@ pub(super) fn context_menu(main: &Main, ui: &mut Ui, items: &[FileItem], desktop
     ui.set_max_width(230.0);
     ui.spacing_mut().item_spacing.y = 1.0;
     let n = items.len();
-    let title = if n == 1 { "1 item selected".to_string() } else { format!("{n} items selected") };
+    let title = format!("{} selected", super::items_label(n));
     // In line with the rows' icons.
     egui::Frame::new().inner_margin(egui::Margin { left: 8, right: 8, top: 4, bottom: 0 }).show(ui, |ui| {
         ui.label(RichText::new(title).size(12.0).medium().color(t.label_tertiary));
@@ -107,17 +107,20 @@ pub(super) fn background_menu(main: &Main, ui: &mut Ui, actions: &mut Vec<Action
     ui.set_max_width(230.0);
     ui.spacing_mut().item_spacing.y = 1.0;
     let b = &main.browser;
-    let folder = b.place == Place::Folder && main.user.can(Permission::Upload);
-    if folder {
-        if (b.clip.is_some() || b.system_clip) && widgets::menu_row(ui, ph::CLIPBOARD_TEXT, "Paste", false) {
-            actions.push(Action::Paste);
-        }
+    let paste = super::paste::can_paste(&main.user, b);
+    let upload = b.place == Place::Folder && main.user.can(Permission::Upload);
+    if paste && widgets::menu_row(ui, ph::CLIPBOARD_TEXT, "Paste", false) {
+        actions.push(Action::Paste);
+    }
+    if upload {
         if widgets::menu_row(ui, ph::FOLDER_PLUS, "New folder", false) {
             actions.push(Action::NewFolder);
         }
         if widgets::menu_row(ui, ph::UPLOAD_SIMPLE, "Upload", false) {
             actions.push(Action::OpenUpload);
         }
+    }
+    if paste || upload {
         ui.separator();
     }
     if widgets::menu_row(ui, ph::ARROWS_CLOCKWISE, "Refresh", false) {

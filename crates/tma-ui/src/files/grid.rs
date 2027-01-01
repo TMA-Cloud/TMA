@@ -16,6 +16,11 @@ pub fn columns(width: f32, min: f32, gap: f32) -> (usize, f32) {
     (per_row, tile.floor())
 }
 
+/// How many tiles stand in a row of the listing about to be drawn in `ui`.
+pub(super) fn per_row(ui: &Ui) -> usize {
+    columns(ui.available_width(), TILE.x, ui.spacing().item_spacing.x).0
+}
+
 pub(super) fn grid(main: &mut Main, ui: &mut Ui, t: &Tokens, desktop: bool, actions: &mut Vec<Action>) {
     let width = ui.available_width();
     let gap = ui.spacing().item_spacing;
@@ -30,7 +35,8 @@ pub(super) fn grid(main: &mut Main, ui: &mut Ui, t: &Tokens, desktop: bool, acti
     let mut area =
         egui::ScrollArea::vertical().auto_shrink([false, false]).scroll_source(super::marquee::scroll_source(ui.ctx()));
     if let Some(index) = main.browser.scroll_to.take() {
-        area = area.vertical_scroll_offset(((index / per_row) as f32 * pitch.y - ui.available_height() / 2.0).max(0.0));
+        let at = (index / per_row) as f32 * pitch.y;
+        area = area.vertical_scroll_offset(crate::widgets::centred(ui, at, rows, pitch.y));
     }
     if let Some(offset) = main.browser.scroll_set.take() {
         area = area.vertical_scroll_offset(offset);
@@ -41,16 +47,15 @@ pub(super) fn grid(main: &mut Main, ui: &mut Ui, t: &Tokens, desktop: bool, acti
         let layout = super::marquee::Layout::Tiles { per_row, pitch, tile };
         let now = jiff::Timestamp::now();
         for row in range {
+            if row * per_row >= count {
+                super::view::more_row(main, ui, row_height, actions);
+                continue;
+            }
             ui.horizontal(|ui| {
                 ui.set_min_height(row_height);
                 for col in 0..per_row {
                     let index = row * per_row + col;
-                    let Some(item) = main.browser.items.get(index).cloned() else {
-                        if index == count && main.browser.cursor.is_some() {
-                            actions.push(Action::LoadMore);
-                        }
-                        break;
-                    };
+                    let Some(item) = main.browser.items.get(index).cloned() else { break };
                     let (rect, _) = ui.allocate_exact_size(tile, Sense::hover());
                     let response = interact(main, ui, rect, rect, &item, desktop, actions);
                     // Every tile is a card; selection and hover tint it.

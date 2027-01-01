@@ -6238,6 +6238,7 @@ dependencies = [
  "bytes",
  "data-encoding",
  "egui",
+ "futures",
  "image",
  "jiff",
  "js-sys",

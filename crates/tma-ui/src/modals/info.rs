@@ -15,7 +15,7 @@ fn info_row(ui: &mut egui::Ui, label: &str, value: String) {
     });
 }
 
-pub(super) fn info_body(ui: &mut egui::Ui, item: &FileItem, info: Option<&FileInfo>) {
+pub(super) fn info_body(ui: &mut egui::Ui, item: &FileItem, info: Option<&Result<FileInfo, String>>) {
     let t = widgets::tokens(ui);
     ui.horizontal(|ui| {
         icons::item_icon(ui, 44.0, item.is_folder(), &item.name, item.mime_type.as_deref(), &t);
@@ -31,9 +31,13 @@ pub(super) fn info_body(ui: &mut egui::Ui, item: &FileItem, info: Option<&FileIn
     });
     ui.add_space(10.0);
     widgets::separator(ui);
-    let Some(info) = info else {
-        ui.spinner();
-        return;
+    let info = match info {
+        Some(Ok(info)) => info,
+        Some(Err(why)) => return widgets::error_text(ui, why),
+        None => {
+            ui.spinner();
+            return;
+        }
     };
     let location = if info.location_path.is_empty() {
         "My Files".to_string()
@@ -43,7 +47,9 @@ pub(super) fn info_body(ui: &mut egui::Ui, item: &FileItem, info: Option<&FileIn
     info_row(ui, "Location", location);
     if let Some(folder) = &info.folder_info {
         info_row(ui, "Size", tma_core::format::file_size(folder.total_size));
-        info_row(ui, "Contains", format!("{} files, {} folders", folder.file_count, folder.folder_count));
+        let files = tma_core::format::count(folder.file_count as usize, "file", "files");
+        let folders = tma_core::format::count(folder.folder_count as usize, "folder", "folders");
+        info_row(ui, "Contains", format!("{files}, {folders}"));
     } else if let Some(size) = info.size {
         info_row(ui, "Size", tma_core::format::file_size(size));
     }

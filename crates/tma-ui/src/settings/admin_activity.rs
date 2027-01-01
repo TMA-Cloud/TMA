@@ -3,24 +3,34 @@
 
 use tma_core::api::ActivitySettings;
 
+use super::fetch_shown;
 use super::forms;
-use super::parts::{self, FormAction, Tone};
+use super::parts::{self, CardClick, FormAction, Status, Tone};
 use crate::app::Main;
 use crate::icons::ph;
 use crate::tasks::Tasks;
 use crate::widgets;
+
+pub(super) fn load_activity(main: &mut Main, tasks: &Tasks) {
+    fetch_shown(tasks, main, "activity", |c| async move { c.activity_settings().await }, |s, v| s.activity = Some(v));
+}
+
+pub(super) fn load_proxies(main: &mut Main, tasks: &Tasks) {
+    fetch_shown(tasks, main, "proxies", |c| async move { c.known_proxies().await }, |s, v| s.proxies = Some(v));
+}
 
 pub(super) fn session_card(main: &mut Main, ui: &mut egui::Ui, tasks: &Tasks) {
     let status = main.settings.activity.map(|a| (Tone::Neutral, forms::plural(i64::from(a.session_idle_days), "day")));
     let open = main.settings.open.contains("session");
     let busy = main.settings.busy == Some("session-timeout");
     let mut action = None;
+    let failed = main.settings.not_loaded.contains("activity");
     let clicked = parts::config_card(
         ui,
         ph::CLOCK,
         "Session timeout",
         "Sign people out after they've been inactive for a while",
-        status,
+        Status::new(status, failed),
         open,
         |ui| {
             let (min, max) = ActivitySettings::IDLE_DAYS;
@@ -34,7 +44,10 @@ pub(super) fn session_card(main: &mut Main, ui: &mut egui::Ui, tasks: &Tasks) {
             action = parts::form_actions(ui, busy, "Save", "Saving…");
         },
     );
-    if clicked
+    if clicked == Some(CardClick::LoadAgain) {
+        return load_activity(main, tasks);
+    }
+    if clicked.is_some()
         && main.settings.toggle_card("session")
         && let Some(a) = main.settings.activity
     {
@@ -72,12 +85,13 @@ pub(super) fn access_card(main: &mut Main, ui: &mut egui::Ui, tasks: &Tasks) {
     let open = main.settings.open.contains("access");
     let busy = main.settings.busy == Some("access-time");
     let mut action = None;
+    let failed = main.settings.not_loaded.contains("activity");
     let clicked = parts::config_card(
         ui,
         ph::CLOCK_COUNTER_CLOCKWISE,
         "Recently opened",
         "Keep track of when files and folders are opened",
-        status,
+        Status::new(status, failed),
         open,
         |ui| {
             let f = &mut main.settings.forms;
@@ -94,7 +108,10 @@ pub(super) fn access_card(main: &mut Main, ui: &mut egui::Ui, tasks: &Tasks) {
             action = parts::form_actions(ui, busy, "Save", "Saving…");
         },
     );
-    if clicked
+    if clicked == Some(CardClick::LoadAgain) {
+        return load_activity(main, tasks);
+    }
+    if clicked.is_some()
         && main.settings.toggle_card("access")
         && let Some(a) = main.settings.activity
     {
@@ -146,12 +163,13 @@ pub(super) fn proxies_card(main: &mut Main, ui: &mut egui::Ui, tasks: &Tasks) {
     let busy = main.settings.busy == Some("proxies");
     let restart = main.settings.restart_required;
     let mut action = None;
+    let failed = main.settings.not_loaded.contains("proxies");
     let clicked = parts::config_card(
         ui,
         ph::GLOBE_HEMISPHERE_WEST,
         "Known proxies",
         "Reverse proxies allowed to report the client IP address",
-        status,
+        Status::new(status, failed),
         open,
         |ui| {
             widgets::bordered_field(
@@ -171,7 +189,10 @@ pub(super) fn proxies_card(main: &mut Main, ui: &mut egui::Ui, tasks: &Tasks) {
     if restart {
         parts::note(ui, Tone::Warning, "Restart the server to apply the new proxy list.");
     }
-    if clicked
+    if clicked == Some(CardClick::LoadAgain) {
+        return load_proxies(main, tasks);
+    }
+    if clicked.is_some()
         && main.settings.toggle_card("proxies")
         && let Some(p) = &main.settings.proxies
     {

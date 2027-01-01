@@ -103,6 +103,11 @@ pub struct App {
 impl App {
     /// `system_font` is a TTF/OTF to prefer over egui's built-in face.
     pub fn new(ctx: &egui::Context, host: Box<dyn Host>, prefs: Prefs, system_font: Option<Vec<u8>>) -> Self {
+        // eframe brings back what the last run held, such as how far each page was scrolled.
+        ctx.memory_mut(|memory| {
+            memory.data.clear();
+            memory.reset_areas();
+        });
         theme::install_fonts(ctx, system_font);
         egui_extras_install(ctx);
         let mut app = Self {
@@ -145,9 +150,12 @@ impl App {
 
     /// Check a restored session: sign in on success, ask for the password only
     /// when the server refused it, and keep retrying when it could not be reached.
+    /// Only the screen that waits for the check takes its result: whoever chose to sign
+    /// in again meanwhile keeps the form, or the session they have since.
     pub(crate) fn check_session(&mut self, client: Client) {
         let c = client.clone();
         self.tasks.run(async move { c.profile().await }, move |app, result| match result {
+            _ if !app.is_checking() => {}
             Ok(user) => app.enter(client, user),
             Err(err) if err.is_unauthorized() || err.status == 403 => {
                 app.screen = Screen::Auth(Box::new(AuthState::new(client.base_url())));
@@ -166,6 +174,14 @@ impl App {
                 }));
             }
         });
+    }
+
+    fn is_checking(&self) -> bool {
+        match &self.screen {
+            Screen::Loading => true,
+            Screen::Reconnect(state) => state.trying,
+            Screen::Auth(_) | Screen::Main(_) => false,
+        }
     }
 
     /// Save the session token as it is now: the server renews it while the

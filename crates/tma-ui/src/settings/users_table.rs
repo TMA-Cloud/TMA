@@ -35,12 +35,40 @@ pub type Placed = (Col, f32, f32);
 
 /// The user column keeps at least this much before other columns are dropped.
 const USER_MIN: f32 = 200.0;
+/// With less than this for names, as on a phone, what is stored and its limit go below them.
+const NAME_MIN: f32 = 160.0;
+/// How much of a stacked row the account takes; the rest is for what goes below it.
+const NAME_ROW: f32 = 50.0;
 /// Space between a row's edge and its first and last column.
 const ROW_PAD: f32 = 14.0;
 
+/// The columns of a table, or of the two lines each account takes on a phone.
+pub struct Columns {
+    placed: Vec<Placed>,
+    stacked: bool,
+}
+
+impl Columns {
+    pub fn new(width: f32) -> Self {
+        let placed = layout(width);
+        if placed[0].2 >= NAME_MIN {
+            return Self { placed, stacked: false };
+        }
+        let limit = 112.0_f32.min(width / 2.0);
+        let placed =
+            vec![(Col::User, 0.0, width), (Col::Storage, 0.0, width - limit), (Col::Limit, width - limit, limit)];
+        Self { placed, stacked: true }
+    }
+
+    fn height(&self, sub: bool) -> f32 {
+        let line = if sub { 48.0 } else { 56.0 };
+        if self.stacked { NAME_ROW + line * 0.75 } else { line }
+    }
+}
+
 /// Columns that fit `width`: the user column takes what the fixed ones leave,
 /// and Joined, then Two-factor, give way when it would get too narrow.
-pub fn layout(width: f32) -> Vec<Placed> {
+fn layout(width: f32) -> Vec<Placed> {
     let mut fixed = vec![(Col::Storage, 130.0), (Col::Limit, 112.0), (Col::Mfa, 92.0), (Col::Joined, 100.0)];
     let fits = |fixed: &[(Col, f32)]| width - fixed.iter().map(|c| c.1).sum::<f32>() >= USER_MIN;
     for drop in [Col::Joined, Col::Mfa] {
@@ -73,31 +101,43 @@ pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
         .inner
 }
 
-pub fn header(ui: &mut Ui, cols: &[Placed]) {
+pub fn header(ui: &mut Ui, cols: &Columns) {
+    // Stacked, a column has no one place to name it at.
+    if cols.stacked {
+        return;
+    }
     let t = widgets::tokens(ui);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
-    for &(col, x, _) in cols {
+    for &(col, x, _) in &cols.placed {
         let at = egui::pos2(rect.left() + ROW_PAD + x, rect.center().y);
         ui.painter().text(at, Align2::LEFT_CENTER, col.title(), FontId::new(12.0, theme::medium()), t.label_tertiary);
     }
 }
 
-/// One row, `height` tall, with a hairline above it and a soft fill under the
-/// pointer; `cell` fills each column, vertically centred.
-pub fn row(ui: &mut Ui, cols: &[Placed], height: f32, mut cell: impl FnMut(&mut Ui, Col)) {
+/// One row with a hairline above it and a soft fill under the pointer; `cell`
+/// fills each column, vertically centred. A sub-user's row is a little lower.
+pub fn row(ui: &mut Ui, cols: &Columns, sub: bool, mut cell: impl FnMut(&mut Ui, Col)) {
     let t = widgets::tokens(ui);
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+    let size = Vec2::new(ui.available_width(), cols.height(sub));
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
     let hover = widgets::ease(ui, response.id.with("hover"), ui.rect_contains_pointer(rect), widgets::SNAP);
     ui.painter().rect_filled(rect, 8.0, theme::mix(Color32::TRANSPARENT, t.fill_quaternary, hover));
     let line = (rect.left() + 8.0)..=(rect.right() - 8.0);
     ui.painter().hline(line, rect.top(), Stroke::new(1.0, theme::mix(t.separator, Color32::TRANSPARENT, hover)));
-    for &(col, x, w) in cols {
+    for &(col, x, w) in &cols.placed {
         let left = rect.left() + ROW_PAD + x;
         let right = (left + w - 12.0).min(rect.right() - ROW_PAD);
-        let area = egui::Rect::from_x_y_ranges(left..=right.max(left), rect.y_range());
+        let middle = rect.top() + NAME_ROW;
+        let lines = match col {
+            _ if !cols.stacked => rect.y_range(),
+            Col::User => egui::Rangef::new(rect.top(), middle),
+            _ => egui::Rangef::new(middle, rect.bottom()),
+        };
+        let area = egui::Rect::from_x_y_ranges(left..=right.max(left), lines);
         let mut child =
             ui.new_child(egui::UiBuilder::new().max_rect(area).layout(Layout::left_to_right(Align::Center)));
-        child.set_clip_rect(area.intersect(ui.clip_rect()));
+        // A button's fill starts a little before its text, which is what lines up.
+        child.set_clip_rect(area.expand2(Vec2::new(10.0, 0.0)).intersect(ui.clip_rect()));
         cell(&mut child, col);
     }
 }
@@ -200,12 +240,17 @@ pub fn joined(ui: &mut Ui, user: &AdminUser) {
 pub fn adoption(ui: &mut Ui, users: &[AdminUser]) {
     let t = widgets::tokens(ui);
     let (on, _, percent) = super::forms::mfa_adoption(users);
-    ui.horizontal(|ui| {
+    // On a phone the words take the row, and they say as much as the bar.
+    let bar_fits = ui.available_width() >= 420.0;
+    ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         let color = if on == users.len() { t.positive_text } else { t.label_tertiary };
         ui.label(RichText::new(ph::SHIELD_CHECK).size(14.0).color(color));
         let text = format!("Two-factor is on for {on} of {}", tma_core::format::count(users.len(), "user", "users"));
         ui.label(RichText::new(text).size(13.0).color(t.label_secondary));
+        if !bar_fits {
+            return;
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(RichText::new(format!("{percent}%")).size(13.0).medium().color(t.label));
             let (bar, _) = ui.allocate_exact_size(Vec2::new(120.0, 4.0), Sense::hover());
@@ -231,5 +276,7 @@ mod tests {
         let wide = layout(840.0);
         assert_eq!(wide[0].2, 840.0 - 130.0 - 112.0 - 92.0 - 100.0);
         assert!(wide.windows(2).all(|w| w[0].1 + w[0].2 == w[1].1));
+        assert!(!Columns::new(500.0).stacked);
+        assert!(Columns::new(260.0).stacked, "a phone keeps the names");
     }
 }

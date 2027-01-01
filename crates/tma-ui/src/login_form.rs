@@ -58,12 +58,27 @@ impl Kind {
 /// One field to lay over the canvas this frame.
 pub struct Field<'a> {
     pub kind: Kind,
-    /// Where the text goes, in egui points (CSS pixels from the canvas corner).
+    /// Where the text goes, in egui points from the canvas corner.
     pub rect: egui::Rect,
     pub value: &'a mut String,
     pub placeholder: &'a str,
     pub shown: bool,
     pub signing_up: bool,
+}
+
+/// A field's text size, in egui points.
+const TEXT: f32 = 14.0;
+
+/// Where the input goes and its text size, both in CSS pixels: `zoom` of them (the Text size
+/// setting) make one egui point.
+fn on_page(rect: egui::Rect, zoom: f32) -> (egui::Rect, f32) {
+    (rect * zoom, TEXT * zoom)
+}
+
+/// A colour for the page's style sheet. egui keeps colours multiplied by their opacity; CSS does that itself.
+fn css(color: egui::Color32) -> String {
+    let [r, g, b, a] = color.to_srgba_unmultiplied();
+    format!("rgba({r},{g},{b},{:.3})", f32::from(a) / 255.0)
 }
 
 /// What happened in a field since the last frame.
@@ -111,7 +126,20 @@ pub fn remove() {
 
 #[cfg(test)]
 mod tests {
-    use super::Kind;
+    use super::{Kind, css, on_page};
+
+    #[test]
+    fn the_page_gets_colours_at_full_strength() {
+        assert_eq!(css(egui::Color32::from_rgba_unmultiplied(240, 240, 240, 153)), "rgba(240,240,240,0.600)");
+    }
+
+    #[test]
+    fn inputs_grow_with_the_text_size() {
+        let drawn = egui::Rect::from_min_size(egui::pos2(100.0, 200.0), egui::vec2(300.0, 40.0));
+        assert_eq!(on_page(drawn, 1.0), (drawn, 14.0));
+        let larger = egui::Rect::from_min_size(egui::pos2(150.0, 300.0), egui::vec2(450.0, 60.0));
+        assert_eq!(on_page(drawn, 1.5), (larger, 21.0));
+    }
 
     #[test]
     fn hints_follow_the_mode() {

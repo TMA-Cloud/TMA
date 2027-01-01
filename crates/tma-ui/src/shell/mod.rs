@@ -276,20 +276,26 @@ fn storage_banner(app: &mut App, ui: &mut egui::Ui) {
         .corner_radius(theme::RADIUS_MD)
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            let first = main.instance.is_first_user;
+            let words = |ui: &mut egui::Ui| {
                 ui.label(RichText::new(ph::WARNING).color(t.warning_text));
-                let text = if main.instance.is_first_user {
+                let text = if first {
                     "Connect a storage bucket before anyone can upload or open files."
                 } else {
                     "Storage is not set up yet, so files cannot be uploaded or opened. Ask your administrator to connect a bucket."
                 };
                 ui.label(RichText::new(text).color(t.warning_text));
-                if main.instance.is_first_user {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        set_up = widgets::secondary(ui, "Set up storage").clicked();
-                    });
+            };
+            let mut button = |ui: &mut egui::Ui| set_up = widgets::secondary(ui, "Set up storage").clicked();
+            // Both fit on one row from here on.
+            if first && ui.available_width() >= 620.0 {
+                ui.horizontal(|ui| widgets::row_with_end(ui, button, words));
+            } else {
+                ui.horizontal_wrapped(words);
+                if first {
+                    button(ui);
                 }
-            });
+            }
         });
     ui.add_space(8.0);
     if set_up {
@@ -318,6 +324,8 @@ pub fn show(app: &mut App, root: &mut egui::Ui) {
     let ctx = &root.ctx().clone();
     if let Screen::Main(main) = &mut app.screen {
         follow_search(ctx, main);
+        // Looked at first: Escape closes a menu of the header or the bar before the listing is drawn.
+        main.browser.menu_open = egui::Popup::is_any_open(ctx);
     }
     let phone = widgets::mobile(ctx);
     if phone {
@@ -333,7 +341,8 @@ pub fn show(app: &mut App, root: &mut egui::Ui) {
     if !dropped.is_empty() {
         app.tasks.run(crate::platform::dropped(dropped), crate::files::stage_files);
     }
-    let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
+    let can_upload = matches!(&app.screen, Screen::Main(main) if main.user.can(tma_core::Permission::Upload));
+    let hovering_files = can_upload && ctx.input(|i| !i.raw.hovered_files.is_empty());
     let t = app.t;
     let margin = if phone {
         Margin { left: 12, right: 12, top: 8, bottom: 8 }

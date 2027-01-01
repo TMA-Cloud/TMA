@@ -2,6 +2,7 @@
 //! dragging items onto folders and keyboard shortcuts.
 
 use egui::{Align2, CornerRadius, FontId, Id, Modifiers, Rect, Sense, Stroke, Ui, Vec2};
+use tma_core::Permission;
 use tma_core::api::FileItem;
 
 use super::Place;
@@ -34,14 +35,22 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     main.browser.system_clip = system_clip;
     super::toolbar::show(main, ui, &prefs, &mut actions);
     ui.add_space(8.0);
-    super::keys::handle(main, ui, desktop, &mut actions);
+    let per_row = if prefs.grid_view { super::grid::per_row(ui) } else { 1 };
+    super::keys::handle(main, ui, desktop, per_row, &mut actions);
     if let Some(err) = main.browser.error.clone().filter(|_| main.browser.items.is_empty()) {
         widgets::empty_state(ui, ph::WARNING_CIRCLE, "Could not load this folder", &err);
+        ui.add_space(12.0);
+        if ui.vertical_centered(|ui| widgets::secondary(ui, "Try again").clicked()).inner {
+            actions.push(Action::Refresh);
+        }
     } else if !main.browser.loaded {
         skeleton(ui, &t);
     } else if main.browser.items.is_empty() {
         let (icon, title, body) = match &main.browser.place {
-            Place::Folder => (ph::FOLDER_OPEN, "This folder is empty", "Drop files here or use Upload."),
+            Place::Folder if main.user.can(Permission::Upload) => {
+                (ph::FOLDER_OPEN, "This folder is empty", "Drop files here or use Upload.")
+            }
+            Place::Folder => (ph::FOLDER_OPEN, "This folder is empty", "Nothing has been added to it yet."),
             Place::Starred => (ph::STAR, "No starred items", "Star files to find them quickly here."),
             Place::Shared => (ph::SHARE_NETWORK, "Nothing shared yet", "Shared files and folders appear here."),
             Place::Trash => (ph::TRASH, "Trash is empty", "Deleted items stay here for 15 days."),
@@ -118,7 +127,10 @@ pub(super) fn interact(
     // On touch a drag scrolls, so rows only take taps (and long presses, for the menu).
     let touch = crate::widgets::touch_mode(ui.ctx());
     let row = ui.interact(rect, Id::unique(("item", &item.id)), Sense::CLICK);
-    let response = if touch {
+    let trash = main.browser.place == Place::Trash;
+    // Only what may be moved can be picked up; a drag over anything else draws the selection band.
+    let movable = !trash && main.user.can(Permission::Edit);
+    let response = if touch || !movable {
         row
     } else {
         // Registered after the row, so it wins where they overlap.
@@ -149,8 +161,7 @@ pub(super) fn interact(
     if response.secondary_clicked() && !main.browser.selected.contains(&item.id) {
         main.browser.select_only(&item.id);
     }
-    let trash = main.browser.place == Place::Trash;
-    if !trash && response.drag_started() {
+    if movable && response.drag_started() {
         if !main.browser.selected.contains(&item.id) {
             main.browser.select_only(&item.id);
         }
@@ -237,6 +248,25 @@ pub(super) fn meta_line(main: &Main, item: &FileItem, now: jiff::Timestamp) -> S
     }
 }
 
+/// The row after the last item loaded, which asks for the next page by being on screen. Once the
+/// server has refused that page, asking again is a button's work.
+pub(super) fn more_row(main: &Main, ui: &mut Ui, height: f32, actions: &mut Vec<Action>) {
+    let size = Vec2::new(ui.available_width(), height);
+    let b = &main.browser;
+    if !b.more_failed {
+        actions.push(Action::LoadMore);
+        ui.allocate_exact_size(size, Sense::hover());
+        return;
+    }
+    ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.set_min_size(size);
+        ui.add_space(12.0);
+        if widgets::try_again(ui, "Could not load more items", b.loading || b.loading_more) {
+            actions.push(Action::LoadMore);
+        }
+    });
+}
+
 fn list(main: &mut Main, ui: &mut Ui, t: &Tokens, desktop: bool, actions: &mut Vec<Action>) {
     let width = ui.available_width();
     main.browser.drop_target = None;
@@ -250,7 +280,8 @@ fn list(main: &mut Main, ui: &mut Ui, t: &Tokens, desktop: bool, actions: &mut V
     let pitch = ROW_HEIGHT + ROW_GAP;
     // Keyboard moves bring their row to the middle of the view.
     if let Some(index) = main.browser.scroll_to.take() {
-        area = area.vertical_scroll_offset((index as f32 * pitch - ui.available_height() / 2.0).max(0.0));
+        let rows = count + usize::from(more);
+        area = area.vertical_scroll_offset(widgets::centred(ui, index as f32 * pitch, rows, pitch));
     }
     if let Some(offset) = main.browser.scroll_set.take() {
         area = area.vertical_scroll_offset(offset);
@@ -261,8 +292,7 @@ fn list(main: &mut Main, ui: &mut Ui, t: &Tokens, desktop: bool, actions: &mut V
         let layout = super::marquee::Layout::Rows { pitch, height: ROW_HEIGHT, width };
         for index in range {
             let Some(item) = main.browser.items.get(index).cloned() else {
-                actions.push(Action::LoadMore);
-                ui.add_space(ROW_HEIGHT);
+                more_row(main, ui, ROW_HEIGHT, actions);
                 continue;
             };
             let (rect, _) = ui.allocate_exact_size(Vec2::new(width, ROW_HEIGHT), Sense::hover());

@@ -74,7 +74,7 @@ fn code_box(ui: &mut egui::Ui, code: &mut String, hint: &str) -> bool {
         ui,
         egui::TextEdit::singleline(code)
             .font(FontId::monospace(24.0))
-            .align(egui::Align2::CENTER_TOP)
+            .align(egui::Align2::CENTER_CENTER)
             .hint_text(hint)
             .desired_width(f32::INFINITY)
             .margin(egui::Margin::symmetric(12, 10)),
@@ -155,10 +155,12 @@ pub fn show(ui: &mut egui::Ui, main: &mut Main, tasks: &Tasks, state: &mut MfaDi
                 "Use a backup code to sign in if you lose access to your authenticator app. Each code works once. Keep them somewhere safe, because you won't see them again.",
             ));
             ui.add_space(8.0);
-            egui::Grid::new("codes").num_columns(2).spacing([28.0, 6.0]).show(ui, |ui| {
+            // Side by side they take 230 points, which a phone with larger text does not have.
+            let columns = if ui.available_width() < 240.0 { 1 } else { 2 };
+            egui::Grid::new("codes").num_columns(columns).spacing([28.0, 6.0]).show(ui, |ui| {
                 for (i, code) in codes.iter().enumerate() {
                     ui.label(RichText::new(format!("{:>2}. {code}", i + 1)).monospace().size(14.0));
-                    if i % 2 == 1 {
+                    if (i + 1) % columns == 0 {
                         ui.end_row();
                     }
                 }
@@ -202,7 +204,8 @@ pub fn show(ui: &mut egui::Ui, main: &mut Main, tasks: &Tasks, state: &mut MfaDi
 
 fn status_enabled(ui: &mut egui::Ui, main: &mut Main, state: &mut MfaDialog) {
     if let Some(n) = main.settings.backup_codes {
-        parts::note(ui, Tone::Warning, &format!("{n} backup codes remaining. Each code can be used once."));
+        let left = tma_core::format::count(n as usize, "backup code", "backup codes");
+        parts::note(ui, Tone::Warning, &format!("{left} remaining. Each code can be used once."));
         ui.add_space(6.0);
     }
     let now = ui.input(|i| i.time);
@@ -215,7 +218,7 @@ fn status_enabled(ui: &mut egui::Ui, main: &mut Main, state: &mut MfaDialog) {
         None => format!("{}  Regenerate backup codes", ph::KEY),
     };
     let t = widgets::tokens(ui);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui.add_enabled(wait.is_none(), widgets::Button::secondary(label)).clicked() {
             state.code.clear();
             state.step = Step::ConfirmRegenerate;
@@ -256,7 +259,10 @@ fn verify(ui: &mut egui::Ui, main: &mut Main, tasks: &Tasks, state: &mut MfaDial
         ui.add_space(6.0);
         ui.label(RichText::new("Or enter this code manually:").size(12.0).color(t.label_secondary));
         ui.horizontal(|ui| {
-            ui.add(egui::Label::new(RichText::new(&secret).monospace().size(13.0)).wrap());
+            // It wraps before the button, not under it.
+            ui.allocate_ui(Vec2::new(ui.available_width() - 40.0, 0.0), |ui| {
+                ui.add(egui::Label::new(RichText::new(&secret).monospace().size(13.0)).wrap());
+            });
             if widgets::icon_button(ui, ph::COPY, "Copy secret").clicked() {
                 ui.ctx().copy_text(secret.clone());
             }

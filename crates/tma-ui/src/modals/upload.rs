@@ -16,7 +16,8 @@ use crate::widgets;
 /// Rows shown at once; the list scrolls beyond them.
 const LIST_ROWS: f32 = 7.0;
 const ROW: f32 = 34.0;
-const PICK_WIDTH: f32 = 136.0;
+/// Fits "Choose folder", the longer of the two; a button that has to grow is off centre.
+const PICK_WIDTH: f32 = 144.0;
 
 /// Where a staged file lands, relative to the open folder ("Photos/2026/a.jpg").
 pub fn shown_path(file: &UploadFile) -> String {
@@ -51,9 +52,9 @@ fn dashed_border(ui: &Ui, rect: Rect, stroke: Stroke) {
     ui.painter().extend(egui::Shape::dashed_line(&corners, stroke, 6.0, 4.0));
 }
 
-/// A picker button of a fixed width, so a pair centres without measuring.
-fn pick(ui: &mut Ui, icon: &str, label: &str) -> bool {
-    ui.add(widgets::Button::secondary(format!("{icon}  {label}")).min_width(PICK_WIDTH)).clicked()
+/// A picker button of a given width, so a pair centres without measuring.
+fn pick(ui: &mut Ui, width: f32, icon: &str, label: &str) -> bool {
+    ui.add(widgets::Button::secondary(format!("{icon}  {label}")).min_width(width)).clicked()
 }
 
 /// The drop zone, tall and explanatory while the list is empty, a strip after.
@@ -87,16 +88,21 @@ fn zone(ui: &mut Ui, empty: bool, outcome: &mut Option<Outcome>) {
             FontId::proportional(12.0),
             t.label_tertiary,
         );
-        let row = Rect::from_center_size(top + Vec2::new(0.0, 150.0), Vec2::new(PICK_WIDTH * 2.0 + 8.0, 32.0));
+        let width = PICK_WIDTH.min((rect.width() - 24.0) / 2.0);
+        let row = Rect::from_center_size(top + Vec2::new(0.0, 150.0), Vec2::new(width * 2.0 + 8.0, 32.0));
         // A child that takes no room: the zone already did, and what follows goes below it.
         let mut child = ui.new_child(UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Center)));
         child.spacing_mut().item_spacing.x = 8.0;
-        pickers(&mut child, outcome);
+        pickers(&mut child, width, outcome);
     } else {
         let inner = rect.shrink2(Vec2::new(14.0, 10.0));
         let mut child = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
-        let more = RichText::new(format!("{}  Drop more here, or add", ph::PLUS)).size(13.0).color(t.label_secondary);
-        child.label(more);
+        // A phone has no room for the words beside the buttons, and nothing to drop.
+        let words = if rect.width() < 400.0 { "Add" } else { "Drop more here, or add" };
+        if rect.width() >= 280.0 {
+            let more = format!("{}  {words}", ph::PLUS);
+            child.label(RichText::new(more).size(13.0).color(t.label_secondary));
+        }
         child.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             if widgets::secondary(ui, format!("{}  Folder", ph::FOLDER)).clicked() {
@@ -113,11 +119,13 @@ fn zone(ui: &mut Ui, empty: bool, outcome: &mut Option<Outcome>) {
     }
 }
 
-fn pickers(ui: &mut Ui, outcome: &mut Option<Outcome>) {
-    if pick(ui, ph::FILE, "Choose files") {
+fn pickers(ui: &mut Ui, width: f32, outcome: &mut Option<Outcome>) {
+    // On the narrowest phones the line above them has to say what they do.
+    let (files, folder) = if width < PICK_WIDTH { ("Files", "Folder") } else { ("Choose files", "Choose folder") };
+    if pick(ui, width, ph::FILE, files) {
         *outcome = Some(Outcome::Pick(false));
     }
-    if pick(ui, ph::FOLDER, "Choose folder") {
+    if pick(ui, width, ph::FOLDER, folder) {
         *outcome = Some(Outcome::Pick(true));
     }
 }
@@ -192,8 +200,7 @@ fn footer(ui: &mut Ui, staged: &mut Vec<UploadFile>, max: i64, outcome: &mut Opt
     let t = widgets::tokens(ui);
     let (count, bytes, over) = totals(staged, max);
     ui.add_space(12.0);
-    ui.horizontal(|ui| {
-        ui.set_min_height(32.0);
+    let words = |ui: &mut Ui| {
         if !staged.is_empty() {
             let files = if count == 1 { "1 file".to_string() } else { format!("{count} files") };
             let summary = format!("{files} · {}", tma_core::format::file_size(bytes as i64));
@@ -205,19 +212,19 @@ fn footer(ui: &mut Ui, staged: &mut Vec<UploadFile>, max: i64, outcome: &mut Opt
                 staged.clear();
             }
         }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let label = match count {
-                0 => "Upload".to_string(),
-                1 => "Upload 1 file".to_string(),
-                n => format!("Upload {n} files"),
-            };
-            if widgets::primary_enabled(ui, count > 0, label).clicked() {
-                *outcome = Some(Outcome::Upload);
-            }
-            if widgets::secondary(ui, "Cancel").clicked() {
-                *outcome = Some(Outcome::Close);
-            }
-        });
+    };
+    widgets::dialog_footer_with(ui, words, |ui| {
+        let label = match count {
+            0 => "Upload".to_string(),
+            1 => "Upload 1 file".to_string(),
+            n => format!("Upload {n} files"),
+        };
+        if widgets::primary_enabled(ui, count > 0, label).clicked() {
+            *outcome = Some(Outcome::Upload);
+        }
+        if widgets::secondary(ui, "Cancel").clicked() {
+            *outcome = Some(Outcome::Close);
+        }
     });
 }
 

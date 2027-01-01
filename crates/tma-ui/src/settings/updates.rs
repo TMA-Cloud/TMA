@@ -3,7 +3,7 @@
 use egui::RichText;
 
 use super::parts::{self, Tone};
-use super::{attempt, fetch, section};
+use super::{attempt, fetch, fetch_shown, section};
 use tma_core::api::Versions;
 
 use crate::app::Main;
@@ -48,7 +48,7 @@ pub fn available(current: &Versions, latest: &Versions, desktop: bool) -> Vec<(&
 }
 
 pub fn load(main: &mut Main, tasks: &Tasks) {
-    fetch(tasks, main, |c| async move { c.versions().await }, |s, v| s.versions = Some(v));
+    fetch_shown(tasks, main, "versions", |c| async move { c.versions().await }, |s, v| s.versions = Some(v));
     if main.settings.latest.is_none() {
         fetch(tasks, main, |c| async move { c.latest_versions().await }, |s, v| s.latest = Some(v));
     }
@@ -59,8 +59,8 @@ fn version(v: Option<&str>) -> Option<&str> {
     v.filter(|v| v.starts_with(|c: char| c.is_ascii_digit()) && v.chars().all(|c| c.is_ascii_digit() || c == '.'))
 }
 
-/// A component's version beside its state against the release feed.
-fn row(ui: &mut egui::Ui, name: &str, current: Option<&str>, latest: Option<&str>, checking: bool) {
+/// A component's version beside its state against the release feed; without one it says `missing`.
+fn row(ui: &mut egui::Ui, name: &str, current: Result<&str, &'static str>, latest: Option<&str>, checking: bool) {
     let latest = version(latest);
     let description = match latest {
         Some(l) => format!("Latest available: v{l}"),
@@ -69,13 +69,13 @@ fn row(ui: &mut egui::Ui, name: &str, current: Option<&str>, latest: Option<&str
     };
     widgets::setting_row(ui, name, &description, |ui| {
         let (tone, label) = match (current, latest) {
-            (None, _) => (Tone::Neutral, "Loading…"),
-            (Some(_), None) => (Tone::Neutral, "Not checked"),
-            (Some(c), Some(l)) if tma_core::is_newer_version(l, c) => (Tone::Warning, "Update available"),
-            (Some(_), Some(_)) => (Tone::Success, "Up to date"),
+            (Err(missing), _) => (Tone::Neutral, missing),
+            (Ok(_), None) => (Tone::Neutral, "Not checked"),
+            (Ok(c), Some(l)) if tma_core::is_newer_version(l, c) => (Tone::Warning, "Update available"),
+            (Ok(_), Some(_)) => (Tone::Success, "Up to date"),
         };
         parts::chip(ui, tone, label);
-        if let Some(c) = current {
+        if let Ok(c) = current {
             ui.label(RichText::new(format!("v{c}")).semibold());
         }
     });
@@ -94,12 +94,13 @@ pub fn show(main: &mut Main, ui: &mut egui::Ui, tasks: &Tasks, host: &mut dyn Ho
     let latest = main.settings.latest.clone().unwrap_or_default();
     let checking = main.settings.busy == Some("latest");
     section(ui, "Versions", "", |ui| {
-        row(ui, "Server", current.server.as_deref(), latest.server.as_deref(), checking);
-        if current.web.is_some() {
-            row(ui, "Web app", current.web.as_deref(), latest.web.as_deref(), checking);
+        let missing = if main.settings.not_loaded.contains("versions") { "Unavailable" } else { "Loading…" };
+        row(ui, "Server", current.server.as_deref().ok_or(missing), latest.server.as_deref(), checking);
+        if let Some(web) = current.web.as_deref() {
+            row(ui, "Web app", Ok(web), latest.web.as_deref(), checking);
         }
         if desktop {
-            row(ui, "Desktop app", Some(&app_version), latest.desktop.as_deref(), checking);
+            row(ui, "Desktop app", Ok(&app_version), latest.desktop.as_deref(), checking);
         }
         let newer_app = version(latest.desktop.as_deref()).is_some_and(|l| tma_core::is_newer_version(l, &app_version));
         if let (UpdateMode::Manual(url), true) = (&mode, newer_app) {

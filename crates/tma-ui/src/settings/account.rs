@@ -5,7 +5,7 @@ use egui::{CornerRadius, Frame, Margin, RichText, Sense, Stroke, Vec2};
 
 use super::dialogs::{Dialog, PasswordForm};
 use super::parts::{self, Tone};
-use super::{fetch, save, section};
+use super::{fetch, fetch_shown, save, section};
 use crate::app::Main;
 use crate::icons::{self, ph};
 use crate::tasks::Tasks;
@@ -14,15 +14,21 @@ use crate::widgets;
 
 pub fn load_security(main: &mut Main, tasks: &Tasks) {
     fetch(tasks, main, |c| async move { c.mfa_status().await }, |s, v| s.mfa = Some(v.enabled));
-    fetch(tasks, main, |c| async move { c.signup_status().await }, |s, v| s.signup = Some(v));
+    super::admin::load_policies(main, tasks);
     load_sessions(main, tasks);
     if main.settings.mfa.unwrap_or(main.user.mfa_enabled) {
         fetch(tasks, main, |c| async move { c.mfa_backup_count().await }, |s, v| s.backup_codes = Some(v));
     }
 }
 
-pub fn load_sessions(main: &Main, tasks: &Tasks) {
-    fetch(tasks, main, |c| async move { c.sessions(true).await }, |s, v| s.sessions = Some(v.sessions));
+pub fn load_sessions(main: &mut Main, tasks: &Tasks) {
+    fetch_shown(
+        tasks,
+        main,
+        "sessions",
+        |c| async move { c.sessions(true).await },
+        |s, v| s.sessions = Some(v.sessions),
+    );
 }
 
 fn row(ui: &mut egui::Ui, label: &str, description: &str, value: &str) {
@@ -114,12 +120,16 @@ pub fn security(main: &mut Main, ui: &mut egui::Ui, tasks: &Tasks) {
             }),
             Some(false) => widgets::setting_row(ui, "Password", "Your admin has turned off password changes", |_| {}),
             None => {
-                ui.spinner();
+                let failed = main.settings.not_loaded.contains("policies");
+                if parts::awaited_row(ui, "Password", "Change the password you use to sign in", failed) {
+                    super::admin::load_policies(main, tasks);
+                }
             }
         }
     });
     section(ui, "Devices", "", |ui| {
         let description = match &main.settings.sessions {
+            None if main.settings.not_loaded.contains("sessions") => "Could not count the active sessions".to_string(),
             None => "Counting active sessions…".to_string(),
             Some(list) if list.is_empty() => "Only this device is signed in".to_string(),
             Some(list) => format!(

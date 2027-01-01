@@ -35,7 +35,7 @@ use crate::icons::ph;
 use crate::tasks::Tasks;
 use crate::widgets;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Page {
     #[default]
     Profile,
@@ -69,6 +69,8 @@ pub struct LimitEdit {
     pub user_id: String,
     pub value: String,
     pub unit: forms::Unit,
+    /// Just opened: the list has yet to scroll to it.
+    pub fresh: bool,
 }
 
 #[derive(Default)]
@@ -92,6 +94,7 @@ pub struct SettingsState {
     pub sub_user_removing: Option<String>,
     pub users: Option<AdminUserPage>,
     pub users_more: bool,
+    pub users_more_failed: bool,
     pub limit_edit: Option<LimitEdit>,
     pub limit_error: Option<String>,
     /// The account's own limit changed; reload its usage on the next frame.
@@ -113,6 +116,8 @@ pub struct SettingsState {
     /// Entries a delete kept; set when it finishes so the dialog rescans.
     pub orphan_rescan: Option<Vec<String>>,
     pub busy: Option<&'static str>,
+    /// Lists and settings whose last load failed, by the name given to `fetch_shown`.
+    pub not_loaded: BTreeSet<&'static str>,
     pub end_session: Option<String>,
     /// A form problem to show as an error toast on the next frame.
     pub notice: Option<String>,
@@ -154,6 +159,31 @@ pub fn fetch<T, Fut>(
     });
 }
 
+/// `fetch` for what a page shows a wait for. `what` names it ("users") in `not_loaded` when it
+/// does not come, so the page can stop waiting and offer to ask again.
+pub fn fetch_shown<T, Fut>(
+    tasks: &Tasks,
+    main: &mut Main,
+    what: &'static str,
+    call: impl FnOnce(Client) -> Fut,
+    store: impl FnOnce(&mut SettingsState, T) + MaybeSend + 'static,
+) where
+    T: MaybeSend + 'static,
+    Fut: Future<Output = ApiResult<T>> + MaybeSend + 'static,
+{
+    let generation = main.generation;
+    main.settings.not_loaded.remove(what);
+    tasks.run(call(main.client.clone()), move |app, result| {
+        app.settle(generation, result, |main, toasts, result| match result {
+            Ok(value) => store(&mut main.settings, value),
+            Err(err) => {
+                main.settings.not_loaded.insert(what);
+                toasts.error(err.message);
+            }
+        });
+    });
+}
+
 /// Save with the session's client; `done` sees the result and the toasts.
 pub fn save<T, Fut>(
     tasks: &Tasks,
@@ -188,17 +218,7 @@ pub fn attempt<T, Fut>(
         if let Some(main) = app.main_mut(generation) {
             main.settings.busy = None;
         }
-        if let Err(err) = &result
-            && err.is_unauthorized()
-        {
-            app.fail(generation, err);
-            return;
-        }
-        if let Screen::Main(main) = &mut app.screen
-            && main.generation == generation
-        {
-            done(main, &mut app.toasts, result);
-        }
+        app.settle(generation, result, done);
     });
 }
 
@@ -272,19 +292,24 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         ui.add_space(12.0);
     }
     let arrival = page_arrival(ui, main.settings.page);
-    egui::ScrollArea::vertical().id_salt("settings-page").auto_shrink([false, false]).show(ui, |ui| {
-        let margin = if menu_in_sidebar { Margin { left: 40, right: 32, top: 8, bottom: 40 } } else { Margin::same(0) };
-        egui::Frame::new().inner_margin(margin).show(ui, |ui| {
-            // A new page fades in and rises a few points, so switching reads as a change of place.
-            ui.set_opacity(arrival);
-            if !crate::widgets::still(ui.ctx()) {
-                ui.add_space((1.0 - arrival) * 8.0);
-            }
-            ui.set_width(page_width(ui.available_width()));
-            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
-            page_body(main, &mut app.prefs, &mut *app.host, &app.tasks, ui);
-        });
-    });
+    // Each page has its own place, so the next one opens at its top.
+    egui::ScrollArea::vertical().id_salt(("settings-page", main.settings.page)).auto_shrink([false, false]).show(
+        ui,
+        |ui| {
+            let margin =
+                if menu_in_sidebar { Margin { left: 40, right: 32, top: 8, bottom: 40 } } else { Margin::same(0) };
+            egui::Frame::new().inner_margin(margin).show(ui, |ui| {
+                // A new page fades in and rises a few points, so switching reads as a change of place.
+                ui.set_opacity(arrival);
+                if !crate::widgets::still(ui.ctx()) {
+                    ui.add_space((1.0 - arrival) * 8.0);
+                }
+                ui.set_width(page_width(ui.available_width()));
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                page_body(main, &mut app.prefs, &mut *app.host, &app.tasks, ui);
+            });
+        },
+    );
     if let Some(page) = switch
         && let Screen::Main(main) = &mut app.screen
     {

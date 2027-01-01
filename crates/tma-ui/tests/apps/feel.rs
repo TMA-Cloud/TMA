@@ -7,7 +7,9 @@ use std::collections::BTreeSet;
 use egui::{Id, Pos2, Rect, Sense};
 use tma_ui::HostKind;
 
-use crate::server::Server;
+use crate::dialogs::{share_both, share_until};
+use crate::listing::fill;
+use crate::server::{REFUSAL, Server};
 use crate::window::Window;
 
 /// WCAG 2.2, 2.5.8: the least a pointer target measures each way.
@@ -17,25 +19,23 @@ const LEAST: usize = 4;
 /// Nothing is ever here, so the pointer rests on no control.
 const AWAY: Pos2 = Pos2::new(-50.0, -50.0);
 
-struct Control {
+pub struct Control {
     id: Id,
     rect: Rect,
     /// Its full size, though scrolling may cut `rect` short.
-    whole: egui::Rect,
+    pub whole: egui::Rect,
     sense: Sense,
-    name: String,
+    pub name: String,
 }
 
 /// What can be clicked now. Fields and drag surfaces also sense drags; they answer in their own ways.
-fn controls(window: &Window) -> Vec<Control> {
+pub fn controls(window: &Window) -> Vec<Control> {
     window.context().viewport(|v| {
         let widgets = &v.prev_pass.widgets;
         let all = widgets.layers().flat_map(|(_, list)| list.iter());
         all.filter(|w| w.enabled && w.visible && w.sense.senses_click() && !w.sense.senses_drag())
             // An area (a dialog, the notices) senses clicks so they don't fall through; it is no control.
             .filter(|w| w.interact_rect.is_positive() && w.id != w.layer_id.id.with("move"))
-            // The viewer's dimmed backdrop, as big as the window: a click on it closes, as Escape does.
-            .filter(|w| w.rect.size() != window.size())
             .map(|w| Control {
                 id: w.id,
                 rect: w.interact_rect,
@@ -49,6 +49,14 @@ fn controls(window: &Window) -> Vec<Control> {
 
 fn hovered(window: &Window, id: Id) -> bool {
     window.context().interaction_snapshot(|i| i.hovered.contains(&id))
+}
+
+/// Whether the pointer meets `control` at its middle, or something that lies over it.
+pub fn reaches(window: &mut Window, control: &Control) -> bool {
+    window.point(control.whole.center());
+    let met = hovered(window, control.id);
+    window.point(AWAY);
+    met
 }
 
 /// Check each control on screen, adding what is wrong to `found`.
@@ -189,18 +197,25 @@ fn a_phone_answers() {
 /// notice must leave the tabs free.
 #[test]
 fn a_phone_holds_its_dialogs_and_notices() {
+    // 277 is a phone of 360 with the largest text.
+    for width in [277.0, 360.0] {
+        dialogs_and_notices_fit(width);
+    }
+}
+
+fn dialogs_and_notices_fit(width: f32) {
     let mut found = BTreeSet::new();
     let server = Server::start();
     let mut window = Window::signed_in(HostKind::Web, &server);
-    window.resize(360.0, 760.0);
+    window.resize(width, 760.0);
     window.app.toasts.info("No preview for this kind of file");
     window.frames(20);
     let cross = controls(&window).into_iter().find(|c| c.name == "Dismiss").unwrap();
     assert!(cross.whole.bottom() < 760.0 - tma_ui::widgets::TAB_BAR, "it covers the tabs");
     let mut fits = |window: &mut Window, screen: &str| {
         window.frames(20);
-        for control in controls(window).iter().filter(|c| c.whole.left() < 0.0 || c.whole.right() > 360.0) {
-            found.insert(format!("{screen}: {:?} runs off the side", control.name));
+        for control in controls(window).iter().filter(|c| c.whole.left() < 0.0 || c.whole.right() > width) {
+            found.insert(format!("{screen}, {width} wide: {:?} runs off the side", control.name));
         }
         window.key(egui::Modifiers::NONE, egui::Key::Escape);
     };
@@ -209,7 +224,7 @@ fn a_phone_holds_its_dialogs_and_notices() {
         fits(&mut window, screen);
     }
     window.click("Budget.xlsx");
-    assert!(window.shows("1 selected"), "the bar says how many are picked");
+    assert!(width < 300.0 || window.shows("1 selected"), "the bar says how many are picked");
     for (choice, screen) in [("Rename", "renaming"), ("Share", "sharing"), ("Delete", "a question")] {
         window.right_click("Budget.xlsx");
         window.click(choice);
@@ -218,11 +233,137 @@ fn a_phone_holds_its_dialogs_and_notices() {
     report(&found);
 }
 
+/// Settings scroll only up and down, so nothing on them may be wider than a phone.
+#[test]
+fn a_phone_holds_every_settings_page() {
+    let mut found = BTreeSet::new();
+    let server = Server::start();
+    let mut window = Window::signed_in(HostKind::Web, &server);
+    window.click("Settings");
+    for page in ["Profile", "Appearance", "Storage", "Sub-users", "Administration", "Updates", "Security", "About"] {
+        window.resize(1280.0, 760.0);
+        window.click(page);
+        for width in [277.0, 300.0, 360.0, 430.0, 540.0] {
+            // Tall enough to have the whole page on screen.
+            window.resize(width, 3000.0);
+            window.frames(20);
+            let all = controls(&window);
+            assert!(all.len() > 5, "{page} is not there");
+            for control in all {
+                if control.rect.right() < control.whole.right() - 1.0 || control.whole.right() > width {
+                    found.insert(format!("{page}, {width} wide: {:?} runs off the side", control.name));
+                }
+            }
+        }
+    }
+    report(&found);
+}
+
+/// A page opened from halfway down another one starts with its title, and so does each after a restart.
+#[test]
+fn a_settings_page_opens_at_its_top() {
+    let server = Server::start();
+    let mut window = Window::signed_in(HostKind::Web, &server);
+    window.resize(1280.0, 320.0);
+    window.click("Settings");
+    window.click("Administration");
+    let title = "Users, policies, network and maintenance for this server";
+    window.point(window.place(title));
+    window.scroll(-1500.0);
+    assert!(!window.shows(title), "it is scrolled down");
+    window.click("Appearance");
+    assert!(window.shows("How TMA Cloud looks on this device"), "its title is off the screen");
+    window.restart(&server);
+    window.click("Settings");
+    window.click("Administration");
+    assert!(window.shows(title), "a new start still has the last one's place");
+}
+
+/// Links that differ, one that has expired, and pages the server refused, on a phone and beside it.
+#[test]
+fn mixed_links_and_missing_pages_answer() {
+    // 300 is a phone of 390 with the largest text.
+    for width in [300.0, 360.0, 1280.0] {
+        let mut found = BTreeSet::new();
+        let server = Server::start();
+        server.state().more_users = true;
+        share_until(&server, "photo", Some(50));
+        share_until(&server, "sheet", Some(-1));
+        let mut window = Window::signed_in(HostKind::Web, &server);
+        window.resize(width, 760.0);
+        let mut look = |window: &mut Window, screen: &str| {
+            window.frames(20);
+            let all = controls(window);
+            for (i, control) in all.iter().enumerate() {
+                let apart = |other: &Control| !control.whole.shrink(1.0).intersects(other.whole);
+                // The list it is in may end before the window does.
+                let cut = control.rect.right() < control.whole.right() - 1.0;
+                if cut || control.whole.left() < 0.0 || control.whole.right() > width {
+                    found.insert(format!("{screen}, {width} wide: {:?} runs off the side", control.name));
+                }
+                if control.name.contains("Share") && !all[i + 1..].iter().filter(|o| o.name.contains("Stop")).all(apart)
+                {
+                    found.insert(format!("{screen}, {width} wide: {:?} is on another button", control.name));
+                }
+            }
+            // Pressing and dragging off the button in the list, as the audit does, scrolls the list.
+            if screen == "a page that did not come" {
+                crate::contrast::check(window, screen, &mut found);
+            } else {
+                audit(window, screen, &mut found);
+            }
+        };
+        window.right_click("Budget.xlsx");
+        window.click("Share");
+        window.see("1 link has expired");
+        look(&mut window, "an expired link");
+        window.key(egui::Modifiers::NONE, egui::Key::Escape);
+        share_both(&mut window, "Budget.xlsx", "Holiday.png");
+        window.see("http://share.test/s/photo");
+        look(&mut window, "links that differ");
+        window.click("Share the other item");
+        look(&mut window, "sharing the rest");
+        window.key(egui::Modifiers::NONE, egui::Key::Escape);
+
+        fill(&server, 900, None);
+        window.key(egui::Modifiers::NONE, egui::Key::F5);
+        window.see("0000.txt");
+        for grid in [false, true] {
+            window.app.prefs.grid_view = grid;
+            window.key(egui::Modifiers::NONE, egui::Key::Home);
+            server.state().refused = vec!["GET /api/files"];
+            window.key(egui::Modifiers::NONE, egui::Key::End);
+            window.see("Could not load more items");
+            look(&mut window, "a page that did not come");
+            server.state().refused.clear();
+            press(&mut window, "Try again");
+            window.see_gone("Could not load more items");
+            window.key(egui::Modifiers::NONE, egui::Key::F5);
+            window.frames(20);
+        }
+        server.state().refused = vec!["GET /api/user/signup-status", "GET /api/user/max-upload-size-config"];
+        for page in ["Security", "Administration", "Storage"] {
+            window.resize(1280.0, 760.0);
+            window.click(if page == "Security" { "Settings" } else { page });
+            window.click(page);
+            window.resize(width, 760.0);
+            window.see("Could not load");
+            look(&mut window, page);
+        }
+        report(&found);
+    }
+}
+
 /// Press the control a screen reader calls `name`.
-fn press(window: &mut Window, name: &str) {
+pub fn press(window: &mut Window, name: &str) {
     let all = controls(window);
     let names: Vec<&str> = all.iter().map(|c| c.name.as_str()).collect();
     let control = all.iter().find(|c| c.name.contains(name)).unwrap_or_else(|| panic!("no {name:?} in {names:?}"));
+    press_control(window, control);
+}
+
+/// Press the part of `control` that is on screen.
+pub fn press_control(window: &mut Window, control: &Control) {
     let at = control.rect.center();
     window.point(at);
     window.hold(at, true);
@@ -284,6 +425,33 @@ fn settings_dialogs_answer() {
         audit(&mut window, opens, &mut found);
         window.key(egui::Modifiers::NONE, egui::Key::Escape);
     }
+    report(&found);
+}
+
+/// What a dialog turns into when the server says no.
+#[test]
+fn refusals_answer() {
+    let mut found = BTreeSet::new();
+    let server = Server::start();
+    server.state().files.iter_mut().filter(|f| f.id == "sheet").for_each(|f| f.shared = true);
+    server.state().refused = vec!["POST /api/files/folder", "POST /api/files/share/links", "GET /api/sessions"];
+    let mut window = Window::signed_in(HostKind::Web, &server);
+    press(&mut window, "New folder");
+    window.key(egui::Modifiers::NONE, egui::Key::Enter);
+    window.see(REFUSAL);
+    audit(&mut window, "a refused name", &mut found);
+    window.key(egui::Modifiers::NONE, egui::Key::Escape);
+    window.right_click("Budget.xlsx");
+    window.click("Share");
+    window.see("Try again");
+    audit(&mut window, "a link that did not come", &mut found);
+    window.key(egui::Modifiers::NONE, egui::Key::Escape);
+    window.click("Settings");
+    window.click("Security");
+    window.frames(20);
+    press(&mut window, "View sessions");
+    window.see("Could not load sessions");
+    audit(&mut window, "a list that did not come", &mut found);
     report(&found);
 }
 

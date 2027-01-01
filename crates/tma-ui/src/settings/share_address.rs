@@ -1,14 +1,20 @@
 //! The share link address (first user only), as a collapsible card.
 
-use super::parts::{self, FormAction, Tone};
-use super::{fetch, save};
+use super::parts::{self, CardClick, FormAction, Status, Tone};
+use super::{fetch_shown, save};
 use crate::app::Main;
 use crate::icons::ph;
 use crate::tasks::Tasks;
 use crate::widgets;
 
 pub fn load(main: &mut Main, tasks: &Tasks) {
-    fetch(tasks, main, |c| async move { c.share_base_url().await }, |s, v| s.share_url = Some(v));
+    fetch_shown(
+        tasks,
+        main,
+        "share address",
+        |c| async move { c.share_base_url().await },
+        |s, v| s.share_url = Some(v),
+    );
 }
 
 pub fn show(main: &mut Main, ui: &mut egui::Ui, tasks: &Tasks) {
@@ -21,12 +27,13 @@ pub fn show(main: &mut Main, ui: &mut egui::Ui, tasks: &Tasks) {
     let open = main.settings.open.contains("share");
     let busy = main.settings.busy == Some("share-url");
     let mut action = None;
+    let failed = main.settings.not_loaded.contains("share address");
     let clicked = parts::config_card(
         ui,
         ph::LINK,
         "Share link address",
         "Use a separate address for public share links",
-        status,
+        Status::new(status, failed),
         open,
         |ui| {
             widgets::field(
@@ -40,7 +47,10 @@ pub fn show(main: &mut Main, ui: &mut egui::Ui, tasks: &Tasks) {
             action = parts::form_actions(ui, busy, "Save", "Saving…");
         },
     );
-    if clicked && main.settings.toggle_card("share") {
+    if clicked == Some(CardClick::LoadAgain) {
+        return load(main, tasks);
+    }
+    if clicked.is_some() && main.settings.toggle_card("share") {
         main.settings.forms.share_url = url.unwrap_or_default();
     }
     match action {

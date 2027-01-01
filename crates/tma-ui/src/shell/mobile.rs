@@ -1,7 +1,7 @@
 //! The phone and tablet frame, as the web app had it: a compact top bar with
 //! the place's title, upload and the account menu, and a tab bar at the bottom.
 
-use egui::{Align, Align2, FontId, Layout, Margin, RichText, Sense, Stroke, Vec2};
+use egui::{Align2, FontId, Margin, RichText, Sense, Stroke, Vec2};
 
 use super::{navigate, round_icon};
 use crate::app::{App, Screen, Section};
@@ -42,16 +42,23 @@ pub(super) fn top_bar(app: &mut App, root: &mut egui::Ui) {
             ui.horizontal(|ui| {
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
                 icons::logo(ui.painter(), rect, &t);
-                ui.add(egui::Label::new(RichText::new(title(main)).size(18.0).semibold().color(t.label)).truncate());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let title = RichText::new(title(main)).size(18.0).semibold().color(t.label);
+                let buttons = |ui: &mut egui::Ui| {
                     let name =
                         main.user.name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| main.user.email.clone());
                     let (rect, menu) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
                     widgets::surface(ui, &menu, rect, rect.height() / 2.0, "Account", Skin::plain(&t));
                     icons::avatar(ui.painter(), rect.center(), 14.0, &name, &t);
-                    egui::Popup::menu(&menu).show(|ui| {
-                        ui.set_min_width(200.0);
-                        ui.label(RichText::new(&main.user.email).size(12.0).color(t.label_tertiary));
+                    // Under the button, not across the screen; a long address wraps.
+                    egui::Popup::menu(&menu).align(egui::RectAlign::BOTTOM_END).width(210.0).show(|ui| {
+                        let left = egui::Layout::top_down(egui::Align::LEFT);
+                        egui::Frame::new().inner_margin(Margin::symmetric(9, 5)).show(ui, |ui| {
+                            // A menu stretches wrapped lines to its width, pulling the letters apart.
+                            ui.with_layout(left, |ui| {
+                                let email = RichText::new(&main.user.email).size(12.0).color(t.label_tertiary);
+                                ui.add(egui::Label::new(email).wrap());
+                            });
+                        });
                         let (icon, label, next) = if t.dark {
                             (ph::SUN, "Light mode", ThemeChoice::Light)
                         } else {
@@ -70,6 +77,9 @@ pub(super) fn top_bar(app: &mut App, root: &mut egui::Ui) {
                     if round_icon(ui, ph::MAGNIFYING_GLASS, "Search").clicked() {
                         searching = true;
                     }
+                };
+                widgets::row_with_end(ui, buttons, |ui| {
+                    ui.add(egui::Label::new(title).truncate());
                 });
             });
             if search_open {
@@ -118,7 +128,9 @@ pub(super) fn tab_bar(app: &mut App, root: &mut egui::Ui) {
                 let pill = egui::Rect::from_center_size(rect.center() - Vec2::new(0.0, 9.0), Vec2::new(44.0, 26.0));
                 widgets::surface(ui, &response, pill, pill.height() / 2.0, label, Skin::choice(&t, active));
                 crate::icons::glyph(ui.painter(), rect.center() - Vec2::new(0.0, 9.0), icon, 20.0, color);
-                let font = FontId::new(12.0, if active { theme::semibold() } else { egui::FontFamily::Proportional });
+                // The bolder letters of "Settings" are wider than a tab of the narrowest phone.
+                let bold = active && width >= 52.0;
+                let font = FontId::new(12.0, if bold { theme::semibold() } else { egui::FontFamily::Proportional });
                 ui.painter().text(rect.center() + Vec2::new(0.0, 15.0), Align2::CENTER_CENTER, *label, font, color);
                 if response.clicked() {
                     go = Some((*section, place.clone()));

@@ -2,6 +2,7 @@
 //! runs after the frame with the whole app at hand.
 
 use tma_client::UploadFile;
+use tma_core::Permission;
 use tma_core::api::{FileItem, SortBy, SortOrder};
 
 use super::{Clip, Place};
@@ -62,29 +63,43 @@ pub(super) fn subject(names: &[&str]) -> String {
 
 /// "1 item", "3 items".
 pub(crate) fn items_label(n: usize) -> String {
-    if n == 1 { "1 item".into() } else { format!("{n} items") }
+    tma_core::format::count(n, "item", "items")
 }
 
 pub(super) fn ids(items: &[FileItem]) -> Vec<String> {
     items.iter().map(|i| i.id.clone()).collect()
 }
 
+/// Whether this account may upload; says so when not, as dropping and pasting files cannot be hidden.
+fn may_upload(app: &mut App) -> bool {
+    let crate::app::Screen::Main(main) = &app.screen else { return false };
+    let may = main.user.can(Permission::Upload);
+    if !may {
+        app.toasts.error("You don't have permission to upload files. Ask the account owner.");
+    }
+    may
+}
+
+const ANSWER_FIRST: &str = "Close the open dialog first, then add the files again";
+
 /// Queue uploads into the current folder (the root outside My Files).
 /// Picked or dropped files go to the upload dialog, opened for them if need be,
 /// so the list is checked before anything is sent. What was left out stays with them.
 pub fn stage_files(app: &mut App, picked: Picked) {
-    let crate::app::Screen::Main(main) = &mut app.screen else { return };
-    if picked.files.is_empty() && picked.left_out.is_empty() {
+    if picked.files.is_empty() && picked.left_out.is_empty() || !may_upload(app) {
         return;
     }
+    let crate::app::Screen::Main(main) = &mut app.screen else { return };
+    // The question about taken names is a dialog too, and its answer decides about its files.
+    let asking = main.browser.conflicts.is_some();
     match &mut main.modal {
         Some(Modal::Upload(staged)) => crate::modals::stage(staged, picked),
-        None => {
+        None if !asking => {
             let mut staged = Picked::default();
             crate::modals::stage(&mut staged, picked);
             main.modal = Some(Modal::Upload(staged));
         }
-        Some(_) => app.toasts.info("Close the open dialog first, then drop the files again"),
+        _ => app.toasts.info(ANSWER_FIRST),
     }
     // With nothing to send, the reasons are all there is to show.
     if let Some(Modal::Upload(staged)) = &main.modal
@@ -100,13 +115,17 @@ pub fn upload_files(app: &mut App, picked: Picked) {
     if files.is_empty() && left_out.is_empty() {
         return;
     }
+    // A pasted folder is read for a while, and other files may have brought up a question since.
+    if main.browser.conflicts.is_some() {
+        return app.toasts.info(ANSWER_FIRST);
+    }
     let max = main.instance.max_upload;
     let (ok, too_big): (Vec<UploadFile>, Vec<UploadFile>) =
         files.into_iter().partition(|f| max <= 0 || f.size as i64 <= max);
     if !too_big.is_empty() {
         app.toasts.error(format!(
-            "{} file(s) are larger than the {} upload limit",
-            too_big.len(),
+            "{} larger than the {} upload limit",
+            tma_core::format::count(too_big.len(), "file is", "files are"),
             tma_core::format::file_size(max)
         ));
     }
@@ -129,7 +148,7 @@ pub fn upload_files(app: &mut App, picked: Picked) {
 /// Upload files copied in another app (desktop): folders keep their structure.
 pub(super) fn paste_system_files(app: &mut App) {
     #[cfg(not(target_arch = "wasm32"))]
-    {
+    if may_upload(app) {
         let paths = app.host.clipboard_files();
         if paths.is_empty() {
             match app.host.clipboard_contents() {
@@ -157,11 +176,15 @@ pub fn run(app: &mut App, action: Action) {
     let prefs = &app.prefs;
     match action {
         Action::Open(item) if item.is_folder() => {
-            if main.browser.place == Place::Trash {
+            if main.section == Section::Trash {
                 return;
             }
+            let path_known = main.browser.place == Place::Folder;
             main.section = Section::Files;
             main.browser.enter_folder(&item.id, &item.name, tasks, &client, generation, prefs);
+            if !path_known {
+                super::open::complete_path(app, item.id);
+            }
         }
         Action::Open(item) => super::open::file(app, item),
         Action::OpenLocation(item) => super::open::location(app, item),
@@ -170,6 +193,7 @@ pub fn run(app: &mut App, action: Action) {
                 None => Vec::new(),
                 Some(i) => main.browser.path.iter().take(i + 1).cloned().collect(),
             };
+            main.section = Section::Files;
             main.browser.open(Place::Folder, path, tasks, &client, generation, prefs);
         }
         Action::NewFolder => {
@@ -264,17 +288,18 @@ pub fn run(app: &mut App, action: Action) {
         }
         Action::PickUpload => tasks.run(crate::platform::pick_files(), stage_files),
         Action::PickFolder => tasks.run(crate::platform::pick_folder(), stage_files),
-        Action::Refresh => main.browser.reload(tasks, &client, generation, prefs),
+        // Asked for by the person: at once, also instead of a read that gets no answer.
+        Action::Refresh => main.browser.load(tasks, &client, generation, prefs),
         Action::LoadMore => main.browser.load_more(tasks, &client, generation, prefs),
         Action::Sort(sort) => {
             app.prefs.sort = sort;
             let prefs = app.prefs.clone();
-            main.browser.reload(&app.tasks, &client, generation, &prefs);
+            main.browser.load(&app.tasks, &client, generation, &prefs);
         }
         Action::Order(order) => {
             app.prefs.order = order;
             let prefs = app.prefs.clone();
-            main.browser.reload(&app.tasks, &client, generation, &prefs);
+            main.browser.load(&app.tasks, &client, generation, &prefs);
         }
         Action::Grid(grid) => app.prefs.grid_view = grid,
         Action::EditInApp(item) => {

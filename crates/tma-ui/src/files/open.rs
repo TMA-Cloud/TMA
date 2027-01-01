@@ -39,7 +39,7 @@ pub(super) fn is_image(item: &FileItem) -> bool {
 pub(super) fn file(app: &mut App, item: FileItem) {
     let Screen::Main(main) = &mut app.screen else { return };
     let notice = super::read_only_notice(&item, &main.user.id);
-    if main.browser.place == Place::Trash {
+    if main.section == Section::Trash {
         app.toasts.info("Restore the file to open it");
     } else if !main.user.can(Permission::Download) {
         // Every way of opening reads the file, which the server allows only with Download.
@@ -79,19 +79,40 @@ pub(super) fn file(app: &mut App, item: FileItem) {
 pub(super) fn location(app: &mut App, item: FileItem) {
     let Screen::Main(main) = &mut app.screen else { return };
     let (client, generation) = (main.client.clone(), main.generation);
-    main.section = Section::Files;
     // The item's own info, since items from some lists (the dashboard's) come without their parent.
     let id = item.id.clone();
     app.tasks.run(async move { client.info(&id).await.map(crumbs) }, move |app, result| {
-        let prefs = app.prefs.clone();
+        let path = match result {
+            Ok(path) => path,
+            Err(err) => return app.fail(generation, &err),
+        };
         let Screen::Main(main) = &mut app.screen else { return };
         if main.generation != generation {
             return;
         }
-        let path = result.unwrap_or_default();
         let client = main.client.clone();
-        main.browser.open(Place::Folder, path, &app.tasks, &client, generation, &prefs);
-        main.browser.select_only(&item.id);
+        main.section = Section::Files;
+        main.browser.find = Some(item.id);
+        main.browser.open(Place::Folder, path, &app.tasks, &client, generation, &app.prefs);
+    });
+}
+
+/// A folder opened from Starred, Shared or a search starts its path with itself; put the folders
+/// above it in front once the server says which, so the crumbs and Alt+Up lead to its real parent.
+pub(super) fn complete_path(app: &mut App, folder: String) {
+    let Screen::Main(main) = &app.screen else { return };
+    let (client, generation) = (main.client.clone(), main.generation);
+    let id = folder.clone();
+    app.tasks.run(async move { client.info(&id).await.map(crumbs) }, move |app, result| {
+        let (Some(main), Ok(above)) = (app.main_mut(generation), result) else { return };
+        let b = &mut main.browser;
+        // Whoever went on meanwhile took the short path along into the history.
+        let visited = b.back.iter_mut().chain(&mut b.forward).map(|(_, path)| path);
+        for path in visited.chain([&mut b.path]) {
+            if path.first().is_some_and(|(id, _)| *id == folder) {
+                path.splice(0..0, above.iter().cloned());
+            }
+        }
     });
 }
 

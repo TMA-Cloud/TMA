@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use egui::epaint::{ClippedShape, Shape};
-use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect};
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Vec2};
 use tma_client::Client;
 use tma_core::api::FileItem;
 use tma_ui::{App, Host, HostKind, Prefs, SavedSession, Tasks};
@@ -97,6 +97,8 @@ pub struct Window {
     size: egui::Vec2,
     /// What a screen reader is told each control is called.
     names: HashMap<u64, String>,
+    /// Whether files from another app are held over the window.
+    pub files_over: bool,
     /// Files dropped on the window in the next frame.
     dropped: Vec<egui::DroppedFileHandle>,
 }
@@ -131,6 +133,7 @@ impl Window {
             shapes: Vec::new(),
             size: egui::vec2(1280.0, 800.0),
             names: HashMap::new(),
+            files_over: false,
             dropped: Vec::new(),
         };
         window.frames(3);
@@ -140,12 +143,23 @@ impl Window {
     /// The app already signed in to `server`, showing My Files.
     pub fn signed_in(kind: HostKind, server: &Server) -> Self {
         let mut window = Self::start(kind, None);
+        window.enter(server);
+        window
+    }
+
+    fn enter(&mut self, server: &Server) {
         let client = Client::new(&server.base).unwrap();
         client.restore_session("signed-in");
         let user = server.state().user.clone();
-        window.app.enter(client, user);
-        window.see("Budget.xlsx");
-        window
+        self.app.enter(client, user);
+        self.see("Budget.xlsx");
+    }
+
+    /// The app closed and started again, with what eframe keeps of egui's memory.
+    pub fn restart(&mut self, server: &Server) {
+        let host = TestHost { kind: self.app.host.kind(), computer: self.computer.clone() };
+        self.app = App::new(&self.ctx, Box::new(host), Prefs::default(), None);
+        self.enter(server);
     }
 
     fn frame(&mut self, mut events: Vec<Event>, modifiers: Modifiers) {
@@ -156,6 +170,7 @@ impl Window {
             time: Some(self.time),
             events,
             dropped_files: std::mem::take(&mut self.dropped),
+            hovered_files: if self.files_over { vec![egui::HoveredFile::default()] } else { Vec::new() },
             ..egui::RawInput::default()
         };
         let app = &mut self.app;
@@ -184,10 +199,6 @@ impl Window {
 
     pub fn name(&self, id: egui::Id) -> String {
         self.names.get(&id.value()).cloned().unwrap_or_default()
-    }
-
-    pub fn size(&self) -> egui::Vec2 {
-        self.size
     }
 
     pub fn shapes(&self) -> &[ClippedShape] {
@@ -221,6 +232,15 @@ impl Window {
     pub fn point(&mut self, at: Pos2) {
         self.frame(vec![Event::PointerMoved(at)], Modifiers::NONE);
         self.frames(6);
+    }
+
+    /// Turn the wheel over the pointer until what it scrolls has come to rest.
+    pub fn scroll(&mut self, points: f32) {
+        let delta = Vec2::new(0.0, points);
+        let (unit, phase, modifiers) = (egui::MouseWheelUnit::Point, egui::TouchPhase::Move, Modifiers::NONE);
+        let source = egui::MouseWheelSource::Wheel;
+        self.frame(vec![Event::MouseWheel { unit, delta, phase, modifiers, source }], modifiers);
+        self.frames(60);
     }
 
     /// Hold the main button down (or let it go) at `at`.
@@ -314,6 +334,43 @@ impl Window {
         self.click_with(text, PointerButton::Secondary, Modifiers::NONE);
     }
 
+    /// The menu of the listing's empty space.
+    pub fn right_click_beside_files(&mut self) {
+        let at = Pos2::new(self.size.x * 0.4, self.size.y - 150.0);
+        self.press(at, PointerButton::Secondary, Modifiers::NONE);
+        self.frames(8);
+    }
+
+    /// Drag what is at `from` onto `to` and let it go there.
+    pub fn drag(&mut self, from: &str, to: &str) {
+        let (from, to) = (self.settled(from).center(), self.settled(to).center());
+        self.point(from);
+        self.frame(
+            vec![Event::PointerButton {
+                pos: from,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+            Modifiers::NONE,
+        );
+        for step in 1..=4 {
+            self.frame(vec![Event::PointerMoved(from + (to - from) * step as f32 / 4.0)], Modifiers::NONE);
+        }
+        self.frames(2);
+        self.hold(to, false);
+    }
+
+    /// Every line on screen and where it is, in the order they are drawn.
+    pub fn lines(&self) -> &[(String, Rect)] {
+        &self.texts
+    }
+
+    /// Where the lines reading `text` are, in the order they are drawn.
+    pub fn places(&self, text: &str) -> Vec<Rect> {
+        self.texts.iter().filter(|(t, _)| t == text).map(|(_, rect)| *rect).collect()
+    }
+
     pub fn double_click(&mut self, text: &str) {
         let at = self.settled(text).center();
         self.press(at, PointerButton::Primary, Modifiers::NONE);
@@ -322,11 +379,26 @@ impl Window {
     }
 
     pub fn key(&mut self, modifiers: Modifiers, key: Key) {
+        self.tap(modifiers, key);
+        self.frames(8);
+    }
+
+    /// Press `key` and look no further, so what it sets going is still on its way.
+    pub fn tap(&mut self, modifiers: Modifiers, key: Key) {
         for pressed in [true, false] {
             let event = Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
             self.frame(vec![event], modifiers);
         }
-        self.frames(8);
+    }
+
+    /// Hold `key` down for a while: the system repeats it.
+    pub fn hold_key(&mut self, key: Key) {
+        let event =
+            |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        for _ in 0..30 {
+            self.frame(vec![event(true)], Modifiers::NONE);
+        }
+        self.frame(vec![event(false)], Modifiers::NONE);
     }
 
     pub fn drop_files(&mut self, paths: &[PathBuf]) {

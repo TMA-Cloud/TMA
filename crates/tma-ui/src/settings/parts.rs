@@ -65,7 +65,28 @@ pub fn chip(ui: &mut egui::Ui, tone: Tone, text: &str) -> egui::Response {
 }
 
 /// A read-only figure as a tile; `None` shows a dash while it loads.
-pub fn stat(ui: &mut egui::Ui, width: f32, icon: &str, label: &str, value: Option<String>, hint: &str) {
+/// One number of a page's overview; `value` is `None` while it loads.
+pub struct Stat {
+    pub icon: &'static str,
+    pub label: &'static str,
+    pub value: Option<String>,
+    pub hint: &'static str,
+}
+
+/// Tiles in one row, or two per row when narrow.
+pub fn stats(ui: &mut egui::Ui, tiles: Vec<Stat>) {
+    let per_row = if ui.available_width() < 520.0 { 2.min(tiles.len()) } else { tiles.len() };
+    let gap = ui.spacing().item_spacing.x;
+    let width = (ui.available_width() - gap * (per_row as f32 - 1.0)) / per_row as f32;
+    let mut tiles = tiles.into_iter().peekable();
+    // Row by row: a frame is only measured once drawn, too late for `horizontal_wrapped` to wrap it.
+    while tiles.peek().is_some() {
+        ui.horizontal(|ui| tiles.by_ref().take(per_row).for_each(|tile| stat(ui, width, tile)));
+    }
+}
+
+fn stat(ui: &mut egui::Ui, width: f32, tile: Stat) {
+    let Stat { icon, label, value, hint } = tile;
     let t = widgets::tokens(ui);
     Frame::new()
         .stroke(Stroke::new(1.0, t.separator))
@@ -90,13 +111,6 @@ pub fn stat(ui: &mut egui::Ui, width: f32, icon: &str, label: &str, value: Optio
                 }
             });
         });
-}
-
-/// Lay out `n` tiles in one row, or two per row when narrow.
-pub fn tile_width(ui: &egui::Ui, n: usize) -> f32 {
-    let gap = ui.spacing().item_spacing.x;
-    let per_row = if ui.available_width() < 520.0 { 2.min(n) } else { n };
-    ((ui.available_width() - gap * (per_row as f32 - 1.0)) / per_row as f32).max(120.0)
 }
 
 /// A boxed note in a tone: a warning, or plain context. Inside a section card it
@@ -126,6 +140,57 @@ pub fn danger_group(ui: &mut egui::Ui, title: &str, description: &str, add: impl
     widgets::grouped(ui, (title, t.destructive_text), description, card, add);
 }
 
+/// The count line of a list that is not here: on its way, or not coming.
+pub fn no_count(what: &str, failed: bool) -> String {
+    if failed { format!("Could not load {what}") } else { format!("Loading {what}…") }
+}
+
+/// Where a list goes once it is here: a spinner, until it turns out not to come.
+pub fn awaited(ui: &mut egui::Ui, failed: bool) {
+    if !failed {
+        ui.vertical_centered(|ui| ui.spinner());
+    }
+}
+
+/// The row of a setting that is not here: a spinner, or once it turns out not to come a way to
+/// ask again; true when that is pressed.
+pub fn awaited_row(ui: &mut egui::Ui, title: &str, description: &str, failed: bool) -> bool {
+    let mut again = false;
+    widgets::setting_row(ui, title, description, |ui| {
+        if failed {
+            again = widgets::try_again(ui, "Could not load", false);
+        } else {
+            ui.spinner();
+        }
+    });
+    again
+}
+
+/// What a configuration card says of its setting while closed.
+pub enum Status {
+    Known(Tone, String),
+    Loading,
+    /// It did not come; pressing the card asks for it again.
+    Missing,
+}
+
+impl Status {
+    pub fn new(known: Option<(Tone, String)>, failed: bool) -> Self {
+        match known {
+            Some((tone, text)) => Self::Known(tone, text),
+            None if failed => Self::Missing,
+            None => Self::Loading,
+        }
+    }
+}
+
+/// What pressing a configuration card's header asks for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CardClick {
+    Toggle,
+    LoadAgain,
+}
+
 /// A list dialog's count line with a Refresh button; true when refresh is clicked.
 pub fn count_header(ui: &mut egui::Ui, text: &str, loading: bool) -> bool {
     count_header_with(ui, text, loading, |_| ())
@@ -147,19 +212,33 @@ pub fn count_header_with(ui: &mut egui::Ui, text: &str, loading: bool, own: impl
     refresh
 }
 
+/// The size of the arrow at the end of a card's header.
+const CARET: f32 = 16.0;
+
+/// Draw a card's state and say how wide it is.
+fn status_mark(ui: &mut egui::Ui, status: &Status) -> f32 {
+    let mark = match status {
+        Status::Known(tone, text) => chip(ui, *tone, text),
+        Status::Missing => chip(ui, Tone::Warning, "Could not load"),
+        Status::Loading => ui.spinner(),
+    };
+    mark.rect.width()
+}
+
 /// A collapsible configuration card: the whole header toggles it, and its
-/// status chip stays visible while closed. Returns true when the header was clicked.
+/// status chip stays visible while closed. Returns what a click on the header asks for.
 pub fn config_card(
     ui: &mut egui::Ui,
     icon: &str,
     title: &str,
     description: &str,
-    status: Option<(Tone, String)>,
+    status: Status,
     open: bool,
     body: impl FnOnce(&mut egui::Ui),
-) -> bool {
+) -> Option<CardClick> {
     let t = widgets::tokens(ui);
-    let mut clicked = false;
+    let mut clicked = None;
+    let name = if matches!(status, Status::Missing) { format!("Try again: {title}") } else { title.to_string() };
     // The text gets what the status chip left on the last frame, as setting rows do.
     let key = egui::Id::unique(("config-card-status", title));
     let status_width = ui.data(|d| d.get_temp::<f32>(key)).unwrap_or(180.0);
@@ -170,7 +249,7 @@ pub fn config_card(
         let header_id = ui.scope_id().with(("card", title));
         if let Some(last) = ui.ctx().read_response(header_id) {
             let area = last.rect.expand(8.0);
-            widgets::surface(ui, &last, area, crate::theme::RADIUS_SM, title, widgets::Skin::plain(&t));
+            widgets::surface(ui, &last, area, crate::theme::RADIUS_SM, &name, widgets::Skin::plain(&t));
         }
         let header = ui
             .horizontal(|ui| {
@@ -178,33 +257,46 @@ pub fn config_card(
                 let (badge, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
                 ui.painter().rect_filled(badge, crate::theme::RADIUS_SM, t.accent_fill);
                 crate::icons::glyph(ui.painter(), badge.center(), icon, 18.0, t.accent_text);
+                // Too narrow for the words beside the chip, the chip goes under them.
+                let below = width - 34.0 - status_width - 32.0 < 140.0;
+                let mut under = 0.0;
                 ui.vertical(|ui| {
-                    ui.set_max_width((width - 34.0 - status_width - 32.0).max(140.0));
+                    let end = if below { CARET } else { status_width };
+                    ui.set_max_width(width - 34.0 - end - 32.0);
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.label(RichText::new(title).size(14.0).semibold().color(t.label));
                     ui.label(RichText::new(description).size(13.0).color(t.label_tertiary));
+                    if below {
+                        ui.add_space(4.0);
+                        under = status_mark(ui, &status) + ui.spacing().item_spacing.x;
+                    }
                 });
                 let used = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let caret = if open { ph::CARET_UP } else { ph::CARET_DOWN };
-                    ui.label(RichText::new(caret).size(16.0).color(t.label_tertiary));
-                    match &status {
-                        Some((tone, text)) => {
-                            chip(ui, *tone, text);
-                        }
-                        None => {
-                            ui.spinner();
-                        }
+                    let caret = match status {
+                        Status::Missing => ph::ARROWS_CLOCKWISE,
+                        _ if open => ph::CARET_UP,
+                        _ => ph::CARET_DOWN,
+                    };
+                    ui.label(RichText::new(caret).size(CARET).color(t.label_tertiary));
+                    if !below {
+                        status_mark(ui, &status);
                     }
                     ui.min_rect().width()
                 });
-                if (used.inner - status_width).abs() > 0.5 {
-                    ui.data_mut(|d| d.insert_temp(key, used.inner));
+                let used = used.inner + under;
+                if (used - status_width).abs() > 0.5 {
+                    ui.data_mut(|d| d.insert_temp(key, used));
                     ui.ctx().request_repaint();
                 }
             })
             .response;
         let response = ui.interact(header.rect, header_id, Sense::click());
-        clicked = response.clicked() && status.is_some();
+        clicked = match status {
+            Status::Known(..) => Some(CardClick::Toggle),
+            Status::Missing => Some(CardClick::LoadAgain),
+            Status::Loading => None,
+        }
+        .filter(|_| response.clicked());
         // The body opens and closes with an animated height instead of jumping into place.
         let id = egui::Id::unique(("config-card-body", title));
         let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, open);
@@ -342,7 +434,7 @@ pub fn form_actions(ui: &mut egui::Ui, busy: bool, save: &str, saving: &str) -> 
         if widgets::primary_enabled(ui, !busy, if busy { saving } else { save }).clicked() {
             action = Some(FormAction::Save);
         }
-        if ui.add_enabled_ui(!busy, |ui| widgets::secondary(ui, "Cancel")).inner.clicked() {
+        if ui.add_enabled(!busy, widgets::Button::secondary("Cancel")).clicked() {
             action = Some(FormAction::Cancel);
         }
     });

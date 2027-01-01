@@ -174,10 +174,15 @@ pub fn show(ui: &mut egui::Ui, main: &mut Main, tasks: &Tasks, state: &mut Orpha
 /// How far back to look, and Rescan.
 fn controls(ui: &mut egui::Ui, main: &mut Main, tasks: &Tasks, state: &mut OrphanState, busy: bool) {
     let scanning = main.settings.busy == Some("orphans");
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
+        ui.set_row_height(32.0);
         ui.label("Ignore anything newer than");
         let current = GRACE.iter().find(|g| g.0 == state.grace).map_or("24 hours", |g| g.1);
         let mut grace = state.grace;
+        // What can be switched off as a whole does not wrap by itself.
+        if ui.available_size_before_wrap().x < 110.0 {
+            ui.end_row();
+        }
         ui.add_enabled_ui(!busy, |ui| {
             widgets::dropdown(ui, "orphan-grace", "Ignore anything newer than", current, 100.0, |ui| {
                 for (minutes, label) in GRACE {
@@ -185,10 +190,8 @@ fn controls(ui: &mut egui::Ui, main: &mut Main, tasks: &Tasks, state: &mut Orpha
                 }
             });
         });
-        let rescan = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_enabled(!busy, widgets::Button::secondary(if scanning { "Scanning…" } else { "Rescan" })).clicked()
-        });
-        if grace != state.grace || rescan.inner {
+        let rescan = widgets::Button::secondary(if scanning { "Scanning…" } else { "Rescan" });
+        if ui.add_enabled(!busy, rescan).clicked() || grace != state.grace {
             state.grace = grace;
             scan(main, tasks, state, Vec::new());
         }
@@ -197,7 +200,7 @@ fn controls(ui: &mut egui::Ui, main: &mut Main, tasks: &Tasks, state: &mut Orpha
 
 /// The two kinds of orphan, with their counts, and what the open one means.
 fn tabs(ui: &mut egui::Ui, state: &mut OrphanState, report: Option<&OrphanReport>, t: &crate::theme::Tokens) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let tabs = [
             (Tab::Storage, ph::HARD_DRIVES, "In storage, no record", report.map_or(0, |r| r.storage_orphans.count)),
             (Tab::Database, ph::DATABASE, "Record, no file", report.map_or(0, |r| r.database_orphans.count)),
@@ -230,7 +233,7 @@ fn selection_bar(
     deleting: bool,
     t: &crate::theme::Tokens,
 ) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let all = picked == shown;
         if ui
             .add_enabled(
@@ -270,13 +273,11 @@ fn selection_bar(
                     .filter(|i| state.ids.contains(&i.id))
                     .map(|i| i.size)
                     .sum::<i64>();
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!("{selected} selected · {}", tma_core::format::file_size(bytes)))
-                        .size(12.0)
-                        .color(t.label_secondary),
-                );
-            });
+            ui.label(
+                RichText::new(format!("{selected} selected · {}", tma_core::format::file_size(bytes)))
+                    .size(12.0)
+                    .color(t.label_secondary),
+            );
         }
     });
 }
@@ -342,42 +343,43 @@ fn footer(
     let t = widgets::tokens(ui);
     widgets::separator(ui);
     let busy = main.settings.busy.is_some_and(|b| b.starts_with("orphans"));
-    ui.horizontal(|ui| {
-        let message = if state.confirming {
-            "This can't be undone. Select again to confirm.".to_string()
-        } else if selected == 0 {
-            "Select the entries you want to remove".into()
-        } else {
-            format!("{selected} selected across both tabs")
-        };
+    let message = if state.confirming {
+        "This can't be undone. Select again to confirm.".to_string()
+    } else if selected == 0 {
+        "Select the entries you want to remove".into()
+    } else {
+        format!("{selected} selected across both tabs")
+    };
+    let words = |ui: &mut egui::Ui| {
         ui.label(RichText::new(message).size(12.0).color(t.label_secondary));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if widgets::secondary(ui, "Close").clicked() {
-                *keep = false;
+    };
+    widgets::dialog_footer_with(ui, words, |ui| {
+        if widgets::secondary(ui, "Close").clicked() {
+            *keep = false;
+        }
+        let label = match &state.progress {
+            Some((done, total)) if *total > BATCH => {
+                format!("Deleting {} of {total}…", done.load(Ordering::Relaxed))
             }
-            let label = match &state.progress {
-                Some((done, total)) if *total > BATCH => {
-                    format!("Deleting {} of {total}…", done.load(Ordering::Relaxed))
-                }
-                Some(_) => "Deleting…".into(),
-                None if state.confirming => format!("Confirm delete {selected}"),
-                None => format!("{}  Delete {selected} selected", ph::TRASH),
-            };
-            let button = if state.confirming {
-                widgets::Button::danger(ui, label)
-            } else {
-                widgets::Button::secondary(RichText::new(label).color(t.destructive_text))
-            };
-            if ui.add_enabled(selected > 0 && !busy, button).clicked() {
-                if state.confirming {
-                    delete(main, tasks, state);
-                } else {
-                    state.confirming = true;
-                }
+            Some(_) => "Deleting…".into(),
+            None if state.confirming => format!("Confirm delete {selected}"),
+            None => format!("{}  Delete {selected} selected", ph::TRASH),
+        };
+        let button = if state.confirming {
+            widgets::Button::danger(ui, label)
+        } else {
+            widgets::Button::secondary(RichText::new(label).color(t.destructive_text))
+        };
+        let button = ui.add_enabled(selected > 0 && !busy, button);
+        if state.confirming {
+            if widgets::clicked_anew(&button) {
+                delete(main, tasks, state);
             }
-            if state.progress.is_some() {
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
-            }
-        });
+        } else if button.clicked() {
+            state.confirming = true;
+        }
+        if state.progress.is_some() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+        }
     });
 }

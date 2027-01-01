@@ -17,6 +17,8 @@ pub struct Dashboard {
     pub stats: Option<FileStats>,
     pub recent: Vec<FileItem>,
     pub loaded: bool,
+    /// The recent files could not be read.
+    pub failed: bool,
 }
 
 pub fn load(tasks: &Tasks, client: &Client, generation: u64) {
@@ -26,6 +28,7 @@ pub fn load(tasks: &Tasks, client: &Client, generation: u64) {
         if let Ok(stats) = stats {
             main.dashboard.stats = Some(stats);
         }
+        main.dashboard.failed = recent.is_err();
         if let Ok(recent) = recent {
             main.dashboard.recent = recent;
         }
@@ -176,7 +179,9 @@ fn recent(main: &crate::app::Main, ui: &mut Ui, t: &crate::theme::Tokens, action
             ui.spacing_mut().item_spacing.y = 2.0;
             section_title(ui, "Recent files");
             ui.add_space(4.0);
-            if main.dashboard.loaded && main.dashboard.recent.is_empty() {
+            if main.dashboard.failed && main.dashboard.recent.is_empty() {
+                ui.label(RichText::new("Could not load your recent files.").size(13.0).color(t.destructive_text));
+            } else if main.dashboard.loaded && main.dashboard.recent.is_empty() {
                 ui.label(RichText::new("Files you open appear here.").size(13.0).color(t.label_tertiary));
             }
             if !main.dashboard.loaded {
@@ -210,7 +215,9 @@ fn recent(main: &crate::app::Main, ui: &mut Ui, t: &crate::theme::Tokens, action
                     if widgets::menu_row(ui, ph::FOLDER_OPEN, "Show in folder", false) {
                         actions.push(Action::OpenLocation(item.clone()));
                     }
-                    if widgets::menu_row(ui, ph::DOWNLOAD_SIMPLE, "Download", false) {
+                    if main.user.can(Permission::Download)
+                        && widgets::menu_row(ui, ph::DOWNLOAD_SIMPLE, "Download", false)
+                    {
                         actions.push(Action::Download(vec![item.clone()]));
                     }
                 });

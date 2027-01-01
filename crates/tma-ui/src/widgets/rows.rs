@@ -36,7 +36,7 @@ pub fn setting_row(ui: &mut Ui, title: &str, description: &str, control: impl Fn
             ui.vertical(|ui| {
                 text(ui, false);
                 ui.add_space(8.0);
-                let controls = ui.horizontal(|ui| {
+                let controls = ui.horizontal_wrapped(|ui| {
                     ui.style_mut().override_font_id = Some(egui::FontId::proportional(14.0));
                     control(ui);
                     ui.min_rect().width()

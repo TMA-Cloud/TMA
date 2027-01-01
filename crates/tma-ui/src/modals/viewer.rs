@@ -7,6 +7,7 @@ use tma_core::api::FileItem;
 
 use super::Outcome;
 use crate::icons::ph;
+use crate::widgets;
 
 pub struct Viewer {
     pub items: Vec<FileItem>,
@@ -88,18 +89,17 @@ pub(super) fn viewer_overlay(
         *outcome = Some(Outcome::LoadImage(item.id.clone()));
     }
     let screen = ctx.content_rect();
-    egui::Area::new(egui::Id::unique("viewer")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
-        let (rect, response) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
-        ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(235));
-        let _ = response;
+    // A modal, so Tab stays with the viewer's own controls and off those behind it.
+    let area = egui::Area::new(egui::Id::unique("viewer")).order(egui::Order::Foreground).fixed_pos(screen.min);
+    let modal = egui::Modal::new(egui::Id::unique("viewer")).area(area).frame(egui::Frame::NONE);
+    modal.backdrop_color(Color32::from_black_alpha(235)).show(ctx, |ui| {
+        let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::hover());
         let bar = egui::Rect::from_min_size(rect.min, Vec2::new(rect.width(), 52.0));
-        ui.painter().text(
-            bar.left_center() + Vec2::new(20.0, 0.0),
-            Align2::LEFT_CENTER,
-            &item.name,
-            egui::FontId::proportional(16.0),
-            t.on_media,
-        );
+        // Four buttons end the bar; a long name stops before them.
+        let room = (rect.width() - 20.0 - 192.0).max(0.0);
+        let name = widgets::fitted(ui, item.name.clone(), egui::FontId::proportional(16.0), t.on_media, room);
+        let at = bar.left_center() + Vec2::new(20.0, -name.size().y / 2.0);
+        ui.painter().galley(at, name, t.on_media);
         ui.painter().text(
             bar.left_center() + Vec2::new(20.0, 18.0),
             Align2::LEFT_CENTER,
@@ -170,13 +170,12 @@ pub(super) fn viewer_overlay(
                 crate::theme::NO_TINT,
             );
         } else if let Some(err) = viewer.failed.get(&item.id) {
-            ui.painter().text(
-                stage.center(),
-                Align2::CENTER_CENTER,
-                err,
-                egui::FontId::proportional(14.0),
-                Color32::from_white_alpha(200),
-            );
+            let color = Color32::from_white_alpha(200);
+            let mut job =
+                egui::text::LayoutJob::simple(err.clone(), egui::FontId::proportional(14.0), color, stage.width());
+            job.halign = egui::Align::Center;
+            let text = ui.painter().layout_job(job);
+            ui.painter().galley(stage.center() - Vec2::new(0.0, text.size().y / 2.0), text, color);
         } else {
             ui.put(
                 egui::Rect::from_center_size(stage.center(), Vec2::splat(32.0)),
@@ -188,10 +187,10 @@ pub(super) fn viewer_overlay(
             let n = viewer.items.len() as i32;
             viewer.index = (viewer.index as i32 + step).rem_euclid(n) as usize;
         }
-        if many && round_button(ui, egui::pos2(rect.left() + 34.0, rect.center().y), ph::CARET_LEFT, "prev") {
+        if many && round_button(ui, egui::pos2(rect.left() + 34.0, rect.center().y), ph::CARET_LEFT, "Previous image") {
             viewer.index = (viewer.index + viewer.items.len() - 1) % viewer.items.len();
         }
-        if many && round_button(ui, egui::pos2(rect.right() - 34.0, rect.center().y), ph::CARET_RIGHT, "next") {
+        if many && round_button(ui, egui::pos2(rect.right() - 34.0, rect.center().y), ph::CARET_RIGHT, "Next image") {
             viewer.index = (viewer.index + 1) % viewer.items.len();
         }
     });

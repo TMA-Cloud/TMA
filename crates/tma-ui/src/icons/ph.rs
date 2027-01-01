@@ -65,6 +65,7 @@ pub const PEN_NIB: &str = "\u{E3AC}";
 pub const PLAY: &str = "\u{E3D0}";
 pub const PLUS: &str = "\u{E3D4}";
 pub const PRESENTATION: &str = "\u{E654}";
+pub const PROHIBIT: &str = "\u{E3DE}";
 pub const RULER: &str = "\u{E6B8}";
 pub const SCISSORS: &str = "\u{EAE0}";
 pub const SHARE_NETWORK: &str = "\u{E408}";

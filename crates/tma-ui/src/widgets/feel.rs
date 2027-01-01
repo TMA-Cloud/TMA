@@ -32,6 +32,23 @@ pub fn still(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<bool>(still_key())).unwrap_or(false)
 }
 
+/// Enter pressed now, not still held from the control that brought this up.
+pub fn new_enter(ui: &Ui) -> bool {
+    let new =
+        |e: &egui::Event| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. });
+    ui.input(|i| i.events.iter().any(new))
+}
+
+/// A click of its own: not a key still held, nor the second half of a double-click. For a button
+/// that asks "are you sure?" on itself.
+pub fn clicked_anew(button: &Response) -> bool {
+    let held = |e: &egui::Event| matches!(e, egui::Event::Key { pressed: true, repeat: true, .. });
+    button.clicked()
+        && !button.double_clicked()
+        && !button.triple_clicked()
+        && !button.ctx.input(|i| i.events.iter().any(held))
+}
+
 pub fn store_still(ctx: &egui::Context, on: bool) {
     ctx.data_mut(|d| d.insert_temp(still_key(), on));
 }

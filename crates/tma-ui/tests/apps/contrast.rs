@@ -29,7 +29,7 @@ fn painted(shape: &Shape, at: Pos2, back: Color32) -> Color32 {
     }
 }
 
-fn texts(shape: &Shape, out: &mut Vec<egui::epaint::TextShape>) {
+pub fn texts(shape: &Shape, out: &mut Vec<egui::epaint::TextShape>) {
     match shape {
         Shape::Vec(shapes) => shapes.iter().for_each(|s| texts(s, out)),
         Shape::Text(text) => out.push(text.clone()),

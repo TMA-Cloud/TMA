@@ -9,6 +9,7 @@ use super::{Direction, HIDE_AFTER, PANEL_HEIGHT, State, Transfer, kind, outcome}
 use crate::app::Main;
 use crate::icons::ph;
 use crate::theme::Weight;
+use crate::transfer_text::Outcome;
 use crate::widgets;
 
 pub fn show(main: &mut Main, ctx: &egui::Context) {
@@ -19,8 +20,8 @@ pub fn show(main: &mut Main, ctx: &egui::Context) {
     if main.transfers.items.is_empty() {
         return;
     }
-    let failed =
-        main.transfers.items.iter().filter(|i| outcome(&i.state) == crate::transfer_text::Outcome::Failed).count();
+    let count = |wanted: Outcome| main.transfers.items.iter().filter(|i| outcome(&i.state) == wanted).count();
+    let (failed, done) = (count(Outcome::Failed), count(Outcome::Done));
     let busy = main.transfers.is_busy();
     let now = ctx.input(|i| i.time);
     if busy {
@@ -68,8 +69,10 @@ pub fn show(main: &mut Main, ctx: &egui::Context) {
                             RichText::new(ph::ARROWS_DOWN_UP).color(t.accent_text)
                         } else if failed > 0 {
                             RichText::new(ph::WARNING_CIRCLE).color(t.destructive_text)
-                        } else {
+                        } else if done > 0 {
                             RichText::new(ph::CHECK_CIRCLE).color(t.positive_text)
+                        } else {
+                            RichText::new(ph::PROHIBIT).color(t.label_secondary)
                         };
                         ui.label(icon.size(16.0));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -124,7 +127,7 @@ pub fn show(main: &mut Main, ctx: &egui::Context) {
     }
     for item in &mut main.transfers.items {
         if item.state == State::Queued && item.progress.is_cancelled() {
-            item.state = State::Failed("Cancelled".into());
+            item.state = State::Failed(tma_client::CANCELLED.into());
         }
     }
     if clear {
@@ -147,6 +150,11 @@ fn row(ui: &mut egui::Ui, item: &Transfer, t: &crate::theme::Tokens) {
         ui.painter().rect_filled(rect, CornerRadius::same(crate::theme::RADIUS_SM), t.fill_quaternary);
     }
     let top = rect.top() + 16.0;
+    // Cancelling was the person's own choice, so it is not drawn as an error.
+    let (mark, reason_color) = match outcome(&item.state) {
+        Outcome::Cancelled => (ph::PROHIBIT, t.label_secondary),
+        _ => (ph::WARNING_CIRCLE, t.destructive_text),
+    };
     let icon_rect = egui::Rect::from_center_size(egui::pos2(rect.left() + 4.0 + ICON / 2.0, top), Vec2::splat(ICON));
     match item.direction {
         Direction::Job(icon) => {
@@ -185,13 +193,7 @@ fn row(ui: &mut egui::Ui, item: &Transfer, t: &crate::theme::Tokens) {
             crate::icons::glyph(ui.painter(), egui::pos2(right - 11.0, top), ph::CHECK_CIRCLE, 16.0, t.positive_text);
         }
         State::Failed(_) => {
-            crate::icons::glyph(
-                ui.painter(),
-                egui::pos2(right - 11.0, top),
-                ph::WARNING_CIRCLE,
-                16.0,
-                t.destructive_text,
-            );
+            crate::icons::glyph(ui.painter(), egui::pos2(right - 11.0, top), mark, 16.0, reason_color);
         }
     }
     let text_left = icon_rect.right() + 10.0;
@@ -217,20 +219,13 @@ fn row(ui: &mut egui::Ui, item: &Transfer, t: &crate::theme::Tokens) {
             }
         }
         State::Failed(msg) => {
-            let mut job = egui::text::LayoutJob::simple_singleline(
-                msg.clone(),
-                egui::FontId::proportional(12.0),
-                t.destructive_text,
-            );
+            let mut job =
+                egui::text::LayoutJob::simple_singleline(msg.clone(), egui::FontId::proportional(12.0), reason_color);
             job.wrap = egui::text::TextWrapping::truncate_at_width(line.width().max(20.0));
             let galley = ui.painter().layout_job(job);
             // The whole reason when it is cut short.
             let _ = response.clone().on_hover_text(msg);
-            ui.painter().galley(
-                egui::pos2(line.left(), line.center().y - galley.size().y / 2.0),
-                galley,
-                t.destructive_text,
-            );
+            ui.painter().galley(egui::pos2(line.left(), line.center().y - galley.size().y / 2.0), galley, reason_color);
         }
         _ => {}
     }

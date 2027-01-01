@@ -530,7 +530,7 @@ mod tests {
             .filter_map(|rest| u32::from_str_radix(rest.split('}').next()?, 16).ok())
             .filter_map(char::from_u32)
             .collect();
-        assert_eq!(icons.len(), 91);
+        assert_eq!(icons.len(), 92);
         let missing: Vec<String> = ctx.fonts_mut(|fonts| {
             icons
                 .iter()

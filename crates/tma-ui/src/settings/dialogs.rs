@@ -75,19 +75,19 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let tasks = &app.tasks;
     let width = widgets::dialog_width(ctx, dialog.width());
     let response = widgets::modal(ctx, "settings-dialog").show(ctx, |ui| {
-        ui.set_min_width(width);
-        ui.set_max_width(width);
-        if widgets::dialog_header(ui, dialog.title()) {
-            keep = false;
-        }
-        match &mut dialog {
-            Dialog::Mfa(state) => super::mfa::show(ui, main, tasks, state, &mut keep),
-            Dialog::Password(form) => password(ui, main, tasks, form, &mut keep),
-            Dialog::Sessions => sessions(ui, main, tasks, &mut keep),
-            Dialog::Users => super::dialogs_admin::users(ui, main, tasks, &mut keep),
-            Dialog::Clients => super::dialogs_admin::clients(ui, main, tasks, &mut keep),
-            Dialog::Orphans(state) => super::orphans::show(ui, main, tasks, state, &mut keep),
-        }
+        widgets::dialog_body(ui, width, |ui| {
+            if widgets::dialog_header(ui, dialog.title()) {
+                keep = false;
+            }
+            match &mut dialog {
+                Dialog::Mfa(state) => super::mfa::show(ui, main, tasks, state, &mut keep),
+                Dialog::Password(form) => password(ui, main, tasks, form, &mut keep),
+                Dialog::Sessions => sessions(ui, main, tasks, &mut keep),
+                Dialog::Users => super::dialogs_admin::users(ui, main, tasks, &mut keep),
+                Dialog::Clients => super::dialogs_admin::clients(ui, main, tasks, &mut keep),
+                Dialog::Orphans(state) => super::orphans::show(ui, main, tasks, state, &mut keep),
+            }
+        });
     });
     if response.should_close() {
         keep = false;
@@ -169,35 +169,60 @@ fn password(ui: &mut egui::Ui, main: &mut Main, tasks: &Tasks, form: &mut Passwo
     });
 }
 
+fn sign_out_button(ui: &mut egui::Ui, main: &mut Main, tasks: &Tasks, session: &tma_core::api::SessionInfo) {
+    let revoking = main.settings.busy == Some("session");
+    let text = RichText::new("Sign out").color(widgets::tokens(ui).destructive_text);
+    if !ui.add_enabled(!revoking, widgets::Button::secondary(text)).clicked() {
+        return;
+    }
+    let id = session.id.clone();
+    save(
+        tasks,
+        main,
+        "session",
+        move |c| async move {
+            c.revoke_session(&id).await?;
+            c.sessions(false).await
+        },
+        |main, toasts, v| {
+            main.settings.sessions = Some(v.sessions);
+            toasts.success("Device signed out");
+        },
+    );
+}
+
 fn sessions(ui: &mut egui::Ui, main: &mut Main, tasks: &Tasks, keep: &mut bool) {
     let t = widgets::tokens(ui);
     let list = main.settings.sessions.clone();
-    let count = list.as_ref().map_or("Loading sessions…".to_string(), |l| match l.len() {
-        0 => "No active sessions".into(),
-        n => tma_core::format::count(n, "active session", "active sessions"),
-    });
-    if parts::count_header(ui, &count, list.is_none()) {
+    let failed = main.settings.not_loaded.contains("sessions");
+    let count = list.as_ref().map_or_else(
+        || parts::no_count("sessions", failed),
+        |l| match l.len() {
+            0 => "No active sessions".into(),
+            n => tma_core::format::count(n, "active session", "active sessions"),
+        },
+    );
+    if parts::count_header(ui, &count, list.is_none() && !failed) {
         main.settings.sessions = None;
         super::account::load_sessions(main, tasks);
     }
     ui.add_space(6.0);
-    let Some(list) = list else {
-        ui.vertical_centered(|ui| ui.spinner());
-        return;
-    };
-    let revoking = main.settings.busy == Some("session");
+    let Some(list) = list else { return parts::awaited(ui, failed) };
     egui::ScrollArea::vertical().max_height(ui.ctx().content_rect().height() * 0.55).show(ui, |ui| {
         for s in &list {
             widgets::card(ui, |ui| {
                 ui.set_width(ui.available_width());
+                // A phone has no room for the button beside the words.
+                let below = ui.available_width() < 300.0;
+                let beside = if s.is_current || below { 0.0 } else { 110.0 };
                 ui.horizontal_top(|ui| {
                     ui.label(RichText::new(ph::DEVICES).size(20.0).color(t.label_tertiary));
                     ui.vertical(|ui| {
-                        ui.set_max_width(ui.available_width() - 110.0);
+                        ui.set_max_width(ui.available_width() - beside);
                         ui.spacing_mut().item_spacing.y = 2.0;
                         let agent = s.user_agent.clone().unwrap_or_else(|| "Unknown device".into());
                         // Centred, so the chips sit level with the device name.
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new(forms::device_label(&agent)).size(14.0).semibold());
                             if s.is_current {
                                 parts::chip(ui, Tone::Info, "Current");
@@ -215,29 +240,15 @@ fn sessions(ui: &mut egui::Ui, main: &mut Main, tasks: &Tasks, keep: &mut bool) 
                         ui.label(small(format!("Signed in {}", tma_core::format::full_date(s.created_at))));
                         ui.label(small(format!("Last active {}", tma_core::format::full_date(s.last_activity))));
                     });
-                    if !s.is_current {
+                    if !s.is_current && !below {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                            let button =
-                                widgets::Button::secondary(RichText::new("Sign out").color(t.destructive_text));
-                            if ui.add_enabled(!revoking, button).clicked() {
-                                let id = s.id.clone();
-                                save(
-                                    tasks,
-                                    main,
-                                    "session",
-                                    move |c| async move {
-                                        c.revoke_session(&id).await?;
-                                        c.sessions(false).await
-                                    },
-                                    |main, toasts, v| {
-                                        main.settings.sessions = Some(v.sessions);
-                                        toasts.success("Device signed out");
-                                    },
-                                );
-                            }
+                            sign_out_button(ui, main, tasks, s);
                         });
                     }
                 });
+                if !s.is_current && below {
+                    widgets::dialog_footer(ui, |ui| sign_out_button(ui, main, tasks, s));
+                }
             });
             ui.add_space(4.0);
         }
@@ -247,6 +258,7 @@ fn sessions(ui: &mut egui::Ui, main: &mut Main, tasks: &Tasks, keep: &mut bool) 
             *keep = false;
         }
         let others = list.iter().any(|s| !s.is_current);
+        let revoking = main.settings.busy == Some("session");
         if ui.add_enabled(others && !revoking, widgets::Button::secondary("Sign out all other devices")).clicked() {
             sign_out_others(tasks, main, "session", false);
         }

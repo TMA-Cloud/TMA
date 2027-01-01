@@ -64,6 +64,20 @@ impl Button {
         self.min.x = width;
         self
     }
+
+    fn padding(&self) -> f32 {
+        if self.kind == Kind::Quiet { 0.0 } else { 14.0 }
+    }
+
+    /// How wide it will be.
+    pub fn width(&self, ui: &Ui) -> f32 {
+        let text = one_line(self.text.clone(), ui).size().x;
+        (text + 2.0 * self.padding()).max(self.min.x)
+    }
+}
+
+fn one_line(text: WidgetText, ui: &Ui) -> std::sync::Arc<egui::Galley> {
+    text.into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button)
 }
 
 impl Widget for Button {
@@ -78,11 +92,11 @@ impl Widget for Button {
         };
         // Set here, since the theme's own text colour would win over the one given when painting.
         let own_color = matches!(self.kind, Kind::Filled(_) | Kind::Choice(true));
+        let pad = self.padding();
         let text = if own_color { self.text.color(color) } else { self.text };
-        let galley = text.into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button);
+        let galley = one_line(text, ui);
         let quiet = self.kind == Kind::Quiet;
-        let (pad, height) = if quiet { (0.0, SMALL) } else { (14.0, HEIGHT) };
-        let size = Vec2::new((galley.size().x + 2.0 * pad).max(self.min.x), height);
+        let size = Vec2::new((galley.size().x + 2.0 * pad).max(self.min.x), if quiet { SMALL } else { HEIGHT });
         let (rect, response) = ui.allocate_exact_size(size, Sense::click());
         if !ui.is_rect_visible(rect) {
             return response;

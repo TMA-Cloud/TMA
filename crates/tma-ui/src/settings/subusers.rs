@@ -6,7 +6,7 @@ use tma_core::api::{CreateSubUserRequest, SubUser};
 use tma_core::permissions::PermissionInfo;
 
 use super::parts::{self, Tone};
-use super::{fetch, forms, save, section};
+use super::{fetch_shown, forms, save, section};
 use crate::app::Main;
 use crate::icons::ph;
 use crate::tasks::Tasks;
@@ -24,7 +24,7 @@ pub struct NewSubUser {
 
 pub fn load(main: &mut Main, tasks: &Tasks) {
     main.settings.sub_users = None;
-    fetch(tasks, main, |c| async move { c.sub_users().await }, |s, v| s.sub_users = Some(v));
+    fetch_shown(tasks, main, "sub-users", |c| async move { c.sub_users().await }, |s, v| s.sub_users = Some(v));
 }
 
 fn catalog(main: &Main) -> Vec<PermissionInfo> {
@@ -42,18 +42,24 @@ fn checklist(ui: &mut egui::Ui, available: &[PermissionInfo], value: &mut Vec<St
     widgets::card(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.add_enabled_ui(enabled, |ui| {
-            ui.horizontal(|ui| {
+            let heading = |ui: &mut egui::Ui| {
                 ui.label(RichText::new("Permissions").size(14.0).semibold().color(t.label));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add_enabled(!value.is_empty(), widgets::Button::secondary("Clear all")).clicked() {
-                        value.clear();
-                    }
-                    let all = available.iter().all(|p| value.contains(&p.key));
-                    if ui.add_enabled(!all, widgets::Button::secondary("Select all")).clicked() {
-                        *value = available.iter().map(|p| p.key.clone()).collect();
-                    }
-                });
-            });
+            };
+            let buttons = |ui: &mut egui::Ui| {
+                if ui.add_enabled(!value.is_empty(), widgets::Button::secondary("Clear all")).clicked() {
+                    value.clear();
+                }
+                let all = available.iter().all(|p| value.contains(&p.key));
+                if ui.add_enabled(!all, widgets::Button::secondary("Select all")).clicked() {
+                    *value = available.iter().map(|p| p.key.clone()).collect();
+                }
+            };
+            if ui.available_width() < 300.0 {
+                heading(ui);
+                widgets::dialog_footer(ui, buttons);
+            } else {
+                ui.horizontal(|ui| widgets::row_with_end(ui, buttons, heading));
+            }
             for permission in available {
                 widgets::separator(ui);
                 let mut on = value.contains(&permission.key);
@@ -103,11 +109,11 @@ fn create_form(ui: &mut egui::Ui, main: &mut Main, tasks: &Tasks, available: &[P
             if let Some(error) = &form.error {
                 widgets::error_text(ui, error);
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let label =
                     if busy { "Creating…".to_string() } else { format!("{}  Create sub-user", ph::USER_PLUS) };
                 submit = widgets::primary_enabled(ui, !busy, label).clicked();
-                cancel = ui.add_enabled_ui(!busy, |ui| widgets::secondary(ui, "Cancel")).inner.clicked();
+                cancel = ui.add_enabled(!busy, widgets::Button::secondary("Cancel")).clicked();
             });
         });
     });
@@ -166,6 +172,44 @@ fn replace(main: &mut Main, sub: SubUser) {
     }
 }
 
+/// The bin, and once it is pressed the question it asks.
+fn remove_controls(ui: &mut egui::Ui, main: &mut Main, tasks: &Tasks, sub: &SubUser, confirming: bool) {
+    let t = widgets::tokens(ui);
+    let busy = main.settings.busy == Some("sub-user");
+    if confirming {
+        if ui.add_enabled(!busy, widgets::Button::secondary("Cancel")).clicked() {
+            main.settings.sub_user_removing = None;
+        }
+        if ui
+            .add_enabled(!busy, widgets::Button::secondary(RichText::new("Yes, remove").color(t.destructive_text)))
+            .clicked()
+        {
+            let id = sub.id.clone();
+            save(
+                tasks,
+                main,
+                "sub-user",
+                move |c| async move { c.delete_sub_user(&id).await.map(|_| id) },
+                |main, toasts, id| {
+                    if let Some(list) = &mut main.settings.sub_users {
+                        list.sub_users.retain(|s| s.id != id);
+                    }
+                    main.settings.sub_user_removing = None;
+                    toasts.success("Sub-user removed");
+                },
+            );
+        }
+    } else if ui
+        .add_enabled(
+            !busy,
+            widgets::IconButton::new(ph::TRASH, &format!("Remove {}", sub.email)).color(t.destructive_text),
+        )
+        .clicked()
+    {
+        main.settings.sub_user_removing = Some(sub.id.clone());
+    }
+}
+
 fn row(ui: &mut egui::Ui, main: &mut Main, tasks: &Tasks, sub: &SubUser, available: &[PermissionInfo]) {
     let t = widgets::tokens(ui);
     let busy = main.settings.busy == Some("sub-user");
@@ -173,9 +217,16 @@ fn row(ui: &mut egui::Ui, main: &mut Main, tasks: &Tasks, sub: &SubUser, availab
     let confirming = main.settings.sub_user_removing.as_deref() == Some(sub.id.as_str());
     widgets::card(ui, |ui| {
         ui.set_width(ui.available_width());
+        // A phone has no room for the question beside the words.
+        let below = confirming && ui.available_width() < 480.0;
+        let beside = match (below, confirming) {
+            (true, _) => 0.0,
+            (false, true) => 200.0,
+            (false, false) => 48.0,
+        };
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.set_max_width((ui.available_width() - 200.0).max(160.0));
+                ui.set_max_width(ui.available_width() - beside);
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.label(
                     RichText::new(sub.name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| "Unnamed".into()))
@@ -184,11 +235,15 @@ fn row(ui: &mut egui::Ui, main: &mut Main, tasks: &Tasks, sub: &SubUser, availab
                 ui.label(RichText::new(&sub.email).size(12.0).color(t.label_secondary));
                 let summary = forms::permission_summary(&sub.permissions, available);
                 let caret = if expanded { ph::CARET_DOWN } else { ph::CARET_RIGHT };
-                let text = format!("{caret} {summary} ({}/{})", sub.permissions.len(), available.len());
-                if ui
-                    .add_enabled(!busy, widgets::Button::quiet(RichText::new(text).size(12.0).color(t.accent_text)))
-                    .clicked()
-                {
+                let button = |text: String| {
+                    widgets::Button::quiet(RichText::new(format!("{caret} {text}")).size(12.0).color(t.accent_text))
+                };
+                let (granted, all) = (sub.permissions.len(), available.len());
+                let mut permissions = button(format!("{summary} ({granted}/{all})"));
+                if permissions.width(ui) > ui.available_width() {
+                    permissions = button(format!("{granted} of {all} permissions"));
+                }
+                if ui.add_enabled(!busy, permissions).clicked() {
                     main.settings.sub_user_draft =
                         if expanded { None } else { Some((sub.id.clone(), sub.permissions.clone())) };
                 }
@@ -197,43 +252,14 @@ fn row(ui: &mut egui::Ui, main: &mut Main, tasks: &Tasks, sub: &SubUser, availab
                 ui.label(RichText::new(format!("{mfa} · Added {added}")).size(12.0).color(t.label_tertiary));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if confirming {
-                    if ui.add_enabled(!busy, widgets::Button::secondary("Cancel")).clicked() {
-                        main.settings.sub_user_removing = None;
-                    }
-                    if ui
-                        .add_enabled(
-                            !busy,
-                            widgets::Button::secondary(RichText::new("Yes, remove").color(t.destructive_text)),
-                        )
-                        .clicked()
-                    {
-                        let id = sub.id.clone();
-                        save(
-                            tasks,
-                            main,
-                            "sub-user",
-                            move |c| async move { c.delete_sub_user(&id).await.map(|_| id) },
-                            |main, toasts, id| {
-                                if let Some(list) = &mut main.settings.sub_users {
-                                    list.sub_users.retain(|s| s.id != id);
-                                }
-                                main.settings.sub_user_removing = None;
-                                toasts.success("Sub-user removed");
-                            },
-                        );
-                    }
-                } else if ui
-                    .add_enabled(
-                        !busy,
-                        widgets::IconButton::new(ph::TRASH, &format!("Remove {}", sub.email)).color(t.destructive_text),
-                    )
-                    .clicked()
-                {
-                    main.settings.sub_user_removing = Some(sub.id.clone());
+                if !below {
+                    remove_controls(ui, main, tasks, sub, confirming);
                 }
             });
         });
+        if below {
+            widgets::dialog_footer(ui, |ui| remove_controls(ui, main, tasks, sub, confirming));
+        }
         if !expanded {
             return;
         }
@@ -241,7 +267,9 @@ fn row(ui: &mut egui::Ui, main: &mut Main, tasks: &Tasks, sub: &SubUser, availab
         ui.add_space(6.0);
         checklist(ui, available, draft, !busy);
         let draft = draft.clone();
-        ui.horizontal(|ui| {
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
             if widgets::primary_enabled(ui, !busy, if busy { "Saving…" } else { "Save permissions" }).clicked() {
                 let id = sub.id.clone();
                 save(
@@ -270,6 +298,7 @@ pub fn show(main: &mut Main, ui: &mut egui::Ui, tasks: &Tasks) {
         return;
     }
     let list = main.settings.sub_users.clone();
+    let failed = main.settings.not_loaded.contains("sub-users");
     let available = catalog(main);
     // The count lives in the list's own header; one line of context says what a sub-user is.
     let about = "Each signs in with their own email and password and can only do what you allow. The audit log shows who did what.";
@@ -277,10 +306,13 @@ pub fn show(main: &mut Main, ui: &mut egui::Ui, tasks: &Tasks) {
         // The count and the controls form the first row of the section card.
         widgets::row_frame(ui).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
-            let header = list.as_ref().map_or("Loading sub-users…".to_string(), |l| match l.sub_users.len() {
-                0 => "No sub-users yet".into(),
-                n => tma_core::format::count(n, "sub-user", "sub-users"),
-            });
+            let header = list.as_ref().map_or_else(
+                || parts::no_count("sub-users", failed),
+                |l| match l.sub_users.len() {
+                    0 => "No sub-users yet".into(),
+                    n => tma_core::format::count(n, "sub-user", "sub-users"),
+                },
+            );
             let closed = main.settings.sub_user_form.is_none();
             // A phone has no room for it beside the count.
             let beside = closed && !widgets::mobile(ui.ctx());
@@ -288,7 +320,7 @@ pub fn show(main: &mut Main, ui: &mut egui::Ui, tasks: &Tasks) {
             let mut button = |ui: &mut egui::Ui| {
                 add |= widgets::primary(ui, format!("{}  Add sub-user", ph::USER_PLUS)).clicked();
             };
-            let refresh = parts::count_header_with(ui, &header, list.is_none(), |ui| {
+            let refresh = parts::count_header_with(ui, &header, list.is_none() && !failed, |ui| {
                 if beside {
                     button(ui);
                 }
@@ -315,6 +347,7 @@ pub fn show(main: &mut Main, ui: &mut egui::Ui, tasks: &Tasks) {
             }
         });
         match &list {
+            None if failed => {}
             None => {
                 widgets::row_frame(ui).show(ui, |ui| ui.spinner());
             }

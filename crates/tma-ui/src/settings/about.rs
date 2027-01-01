@@ -3,7 +3,7 @@
 use egui::{CornerRadius, Frame, Margin, RichText, Stroke, TextureHandle, Ui};
 
 use super::parts::{self, Tone};
-use super::{fetch, section};
+use super::{fetch_shown, section};
 use crate::app::Main;
 use crate::host::{Host, HostKind};
 use crate::icons::{self, ph};
@@ -18,7 +18,7 @@ const COPYRIGHT_HOLDER: &str = "Zinadin Zidan and TMA Cloud contributors";
 
 pub fn load(main: &mut Main, tasks: &Tasks) {
     if main.settings.versions.is_none() {
-        fetch(tasks, main, |c| async move { c.versions().await }, |s, v| s.versions = Some(v));
+        fetch_shown(tasks, main, "versions", |c| async move { c.versions().await }, |s, v| s.versions = Some(v));
     }
 }
 
@@ -33,7 +33,11 @@ pub fn show(main: &mut Main, ui: &mut Ui, tasks: &Tasks, host: &mut dyn Host) {
     section(ui, "App information", "", |ui| {
         value_row(ui, "Platform", "", &platform);
         let address = main.client.base_url().to_string();
-        let server_label = server.as_deref().map_or_else(|| "Loading…".to_string(), |v| format!("v{v}"));
+        let server_label = match server.as_deref() {
+            Some(v) => format!("v{v}"),
+            None if main.settings.not_loaded.contains("versions") => "Unavailable".into(),
+            None => "Loading…".into(),
+        };
         value_row(ui, "Server", &address, &server_label);
         widgets::setting_row(
             ui,

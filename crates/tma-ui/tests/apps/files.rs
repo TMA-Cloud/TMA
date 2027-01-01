@@ -320,3 +320,111 @@ fn a_long_account_name_fits_its_button() {
     assert!(window.shows("Samantha Alexandra"));
     assert_eq!(window.cut_off(), Vec::<String>::new());
 }
+
+/// Two sets of files whose names are taken: the second must not push the first out unseen.
+#[test]
+fn files_dropped_on_a_question_about_others_are_turned_away() {
+    let folder = std::env::temp_dir().join(format!("tma-ui-twice-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let [first, second] = ["Budget.xlsx", "Holiday.png"].map(|name| folder.join(name));
+    for path in [&first, &second] {
+        std::fs::write(path, "newer").unwrap();
+    }
+    let server = Server::start();
+    let mut window = Window::signed_in(HostKind::Web, &server);
+    window.see("Budget.xlsx");
+    window.drop_files(&[first]);
+    window.click("Upload 1 file");
+    window.see("already exists");
+    window.drop_files(&[second]);
+    window.see("Close the open dialog first");
+    assert!(window.shows("already exists") && !window.shows("Upload 1 file"));
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+fn tab_to(window: &mut Window, name: &str) {
+    let on = |w: &Window| w.context().memory(|m| m.focused()).is_some_and(|id| w.name(id).contains(name));
+    for _ in 0..60 {
+        window.key(egui::Modifiers::NONE, egui::Key::Tab);
+        if on(window) {
+            return;
+        }
+    }
+    panic!("Tab never reached {name}");
+}
+
+/// The key that asked for it, held a moment too long, does not also say yes.
+#[test]
+fn a_held_enter_does_not_confirm() {
+    let server = Server::start();
+    let mut window = Window::signed_in(HostKind::Web, &server);
+    window.click("Budget.xlsx");
+    tab_to(&mut window, "Move to trash");
+    window.hold_key(egui::Key::Enter);
+    window.see("Move to trash?");
+    assert!(!server.asked("POST /api/files/delete"), "it is still held from before the question");
+    window.key(egui::Modifiers::NONE, egui::Key::Enter);
+    window.until("the delete", |_| server.asked("POST /api/files/delete"));
+}
+
+/// The clean-up asks on the very button that was pressed, so the same press must not answer.
+#[test]
+fn one_press_does_not_delete_orphaned_files() {
+    let server = Server::start();
+    let mut window = Window::signed_in(HostKind::Web, &server);
+    window.resize(1280.0, 1600.0);
+    window.click("Settings");
+    window.click("Administration");
+    window.click("Review orphans");
+    window.see("lost-object");
+    window.click("Select all 1 shown");
+    let deleted = || server.asked("POST /api/user/orphans/delete");
+    tab_to(&mut window, "Delete 1 selected");
+    window.hold_key(egui::Key::Enter);
+    window.see("Confirm delete 1");
+    assert!(!deleted(), "the key was held");
+    window.click("Clear selection");
+    window.click("Select all 1 shown");
+    window.double_click("Delete 1 selected");
+    window.see("Confirm delete 1");
+    assert!(!deleted(), "it was the second half of a double-click");
+    window.frames(20);
+    window.click("Confirm delete 1");
+    window.until("the delete", |_| deleted());
+}
+
+/// Enter on New folder, held or not, leaves the time to type a name.
+#[test]
+fn the_enter_that_asks_for_a_folder_does_not_name_it() {
+    let server = Server::start();
+    let mut window = Window::signed_in(HostKind::Web, &server);
+    for held in [false, true] {
+        tab_to(&mut window, "New folder");
+        if held {
+            window.hold_key(egui::Key::Enter);
+        } else {
+            window.key(egui::Modifiers::NONE, egui::Key::Enter);
+        }
+        window.see("Create");
+        window.frames(20);
+        assert!(!server.asked("POST /api/files/folder"), "held: {held}");
+        if !held {
+            window.key(egui::Modifiers::NONE, egui::Key::Escape);
+            window.see_gone("Create");
+        }
+    }
+    window.key(egui::Modifiers::NONE, egui::Key::Enter);
+    window.until("the folder", |_| server.asked("POST /api/files/folder"));
+}
+
+/// An item that is on a link only through its folder has no address of its own to copy.
+#[test]
+fn a_link_that_cannot_be_copied_is_explained() {
+    let server = Server::start();
+    crate::dialogs::share_forever(&server, "sheet");
+    let mut window = Window::signed_in(HostKind::Web, &server);
+    server.state().files.iter_mut().for_each(|f| f.shared = false);
+    window.right_click("Budget.xlsx");
+    window.click("Copy link");
+    window.see("No link of its own");
+}

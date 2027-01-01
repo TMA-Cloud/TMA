@@ -10,7 +10,7 @@ use crate::icons::ph;
 use crate::transfers::State;
 
 /// Mark a job's row in the transfers panel done or failed once the server answers.
-pub(crate) fn settle_job<T>(app: &mut App, generation: u64, row: u64, result: &tma_client::ApiResult<T>) {
+fn settle_job<T>(app: &mut App, generation: u64, row: u64, result: &tma_client::ApiResult<T>) {
     if let Some(main) = app.main_mut(generation) {
         let state = match result {
             Ok(_) => State::Done,
@@ -20,10 +20,18 @@ pub(crate) fn settle_job<T>(app: &mut App, generation: u64, row: u64, result: &t
     }
 }
 
+/// Read the listing again whatever the answer: it already shows the change, which a refusal must take back.
+fn refresh<T>(app: &mut App, generation: u64, result: tma_client::ApiResult<T>) {
+    if let Some(main) = app.main_mut(generation) {
+        main.change_pending = true;
+    }
+    app.finish(generation, result, |_, _, _| ());
+}
+
 /// A job finished: mark its row in the transfer panel and refresh the listing.
-fn job_finished<T>(app: &mut App, generation: u64, row: u64, result: tma_client::ApiResult<T>) {
+pub(crate) fn job_finished<T>(app: &mut App, generation: u64, row: u64, result: tma_client::ApiResult<T>) {
     settle_job(app, generation, row, &result);
-    app.finish(generation, result, |main, _, _| main.change_pending = true);
+    refresh(app, generation, result);
 }
 
 pub(crate) fn trash(app: &mut App, items: Vec<FileItem>) {
@@ -58,9 +66,7 @@ pub(super) fn star(app: &mut App, ids: Vec<String>, starred: bool) {
     if !starred && main.browser.place == Place::Starred {
         main.browser.items.retain(|i| !ids.contains(&i.id));
     }
-    app.tasks.run(async move { client.star(&ids, starred).await }, move |app, result| {
-        app.finish(generation, result, |main, _, _| main.change_pending = true);
-    });
+    app.tasks.run(async move { client.star(&ids, starred).await }, move |app, result| refresh(app, generation, result));
 }
 
 /// Paste what was copied or cut: files from other apps upload, TMA Cloud items copy or move.

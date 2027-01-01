@@ -3,6 +3,7 @@
 
 use egui::RichText;
 use tma_client::UploadFile;
+use tma_core::Permission;
 use tma_core::api::FileItem;
 
 use crate::app::App;
@@ -47,52 +48,82 @@ enum Choice {
     Cancel,
 }
 
+/// A name that is taken and what to do about it, beside it or, on a phone, under it.
+fn clash_row(ui: &mut egui::Ui, clash: &mut Clash, may_replace: bool) {
+    let Clash { file, replace, .. } = clash;
+    let name = |ui: &mut egui::Ui| {
+        ui.add(egui::Label::new(&file.name).truncate()).on_hover_text(&file.name);
+    };
+    if !may_replace {
+        return name(ui);
+    }
+    if ui.available_width() < 340.0 {
+        name(ui);
+        ui.horizontal(|ui| {
+            widgets::option(ui, replace, true, "Replace");
+            widgets::option(ui, replace, false, "Keep both");
+        });
+        ui.add_space(4.0);
+        return;
+    }
+    let options = |ui: &mut egui::Ui| {
+        widgets::option(ui, replace, false, "Keep both");
+        widgets::option(ui, replace, true, "Replace");
+    };
+    ui.horizontal(|ui| widgets::row_with_end(ui, options, name));
+}
+
 pub fn show(app: &mut App, ctx: &egui::Context) {
     let crate::app::Screen::Main(main) = &mut app.screen else { return };
+    // Replacing changes a file that is there already, which takes Edit; adding takes Upload alone.
+    let may_replace = main.user.can(Permission::Edit);
     let Some(pending) = &mut main.browser.conflicts else { return };
     let mut choice = None;
     let count = pending.clashes.len();
+    let width = widgets::dialog_width(ctx, 460.0);
+    // On a phone held sideways the list gives way to the words and buttons around it.
+    let list_height = (ctx.content_rect().height() - 300.0).clamp(90.0, 260.0);
+    let about = if may_replace {
+        "Replace keeps the existing file's link and shares. Keep both adds a number to the new file's name."
+    } else {
+        "You don't have permission to replace files, so both are kept, with a number added to the new file's name."
+    };
     let response = widgets::modal(ctx, "upload-conflicts").show(ctx, |ui| {
-        ui.set_width(widgets::dialog_width(ctx, 460.0));
-        let title = if count == 1 {
-            "A file with this name already exists".to_string()
-        } else {
-            format!("{count} files with these names already exist")
-        };
-        ui.label(RichText::new(title).size(18.0).semibold());
-        ui.add_space(4.0);
-        ui.label("Replace keeps the existing file's link and shares. Keep both adds a number to the new file's name.");
-        ui.add_space(10.0);
-        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-            for clash in &mut pending.clashes {
-                ui.horizontal(|ui| {
-                    ui.add(egui::Label::new(&clash.file.name).truncate()).on_hover_text(&clash.file.name);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        widgets::option(ui, &mut clash.replace, false, "Keep both");
-                        widgets::option(ui, &mut clash.replace, true, "Replace");
-                    });
-                });
-            }
-        });
-        ui.add_space(8.0);
-        if count > 1 {
-            ui.horizontal(|ui| {
-                if widgets::ghost(ui, "Replace all").clicked() {
-                    pending.clashes.iter_mut().for_each(|c| c.replace = true);
-                }
-                if widgets::ghost(ui, "Keep all").clicked() {
-                    pending.clashes.iter_mut().for_each(|c| c.replace = false);
+        widgets::dialog_body(ui, width, |ui| {
+            let title = if count == 1 {
+                "A file with this name already exists".to_string()
+            } else {
+                format!("{count} files with these names already exist")
+            };
+            ui.label(RichText::new(title).size(18.0).semibold());
+            ui.add_space(4.0);
+            ui.label(about);
+            ui.add_space(10.0);
+            egui::ScrollArea::vertical().max_height(list_height).show(ui, |ui| {
+                for clash in &mut pending.clashes {
+                    clash_row(ui, clash, may_replace);
                 }
             });
             ui.add_space(8.0);
-        }
-        ui.horizontal(|ui| {
-            if widgets::primary(ui, "Upload").clicked() {
-                choice = Some(Choice::Upload);
+            if count > 1 && may_replace {
+                ui.horizontal(|ui| {
+                    if widgets::ghost(ui, "Replace all").clicked() {
+                        pending.clashes.iter_mut().for_each(|c| c.replace = true);
+                    }
+                    if widgets::ghost(ui, "Keep all").clicked() {
+                        pending.clashes.iter_mut().for_each(|c| c.replace = false);
+                    }
+                });
+                ui.add_space(8.0);
             }
-            if widgets::secondary(ui, "Cancel").clicked() {
-                choice = Some(Choice::Cancel);
-            }
+            ui.horizontal(|ui| {
+                if widgets::primary(ui, "Upload").clicked() {
+                    choice = Some(Choice::Upload);
+                }
+                if widgets::secondary(ui, "Cancel").clicked() {
+                    choice = Some(Choice::Cancel);
+                }
+            });
         });
     });
     if response.should_close() && choice.is_none() {

@@ -8,7 +8,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::{Document, Event, HtmlFormElement, HtmlInputElement, KeyboardEvent};
 
-use super::{Field, Kind, Seen};
+use super::{Field, Kind, Seen, css};
 
 const FORM_ID: &str = "tma_login";
 const CANVAS_ID: &str = "tma_canvas";
@@ -38,10 +38,6 @@ thread_local! {
 
 fn document() -> Option<Document> {
     web_sys::window()?.document()
-}
-
-fn css(c: egui::Color32) -> String {
-    format!("rgba({},{},{},{:.3})", c.r(), c.g(), c.b(), f32::from(c.a()) / 255.0)
 }
 
 fn new_form(doc: &Document) -> Option<Form> {
@@ -138,7 +134,7 @@ pub fn field(ctx: &egui::Context, field: Field<'_>, t: &crate::theme::Tokens) ->
         }
         let Some(input) = form.inputs.get_mut(&field.kind) else { return Seen::default() };
         form.drawn.insert(field.kind);
-        place(&doc, input, &field, t);
+        place(&doc, input, &field, ctx.zoom_factor(), t);
         sync(input, field.value);
         let focused =
             doc.active_element().is_some_and(|a| a.is_same_node(Some(AsRef::<web_sys::Node>::as_ref(&input.el))));
@@ -147,14 +143,14 @@ pub fn field(ctx: &egui::Context, field: Field<'_>, t: &crate::theme::Tokens) ->
 }
 
 /// Lay the input over its frame and give it this field's type, hint and colours.
-fn place(doc: &Document, input: &mut Input, field: &Field<'_>, t: &crate::theme::Tokens) {
+fn place(doc: &Document, input: &mut Input, field: &Field<'_>, zoom: f32, t: &crate::theme::Tokens) {
     let origin = doc.get_element_by_id(CANVAS_ID).map(|c| c.get_bounding_client_rect());
     let (left, top) = origin.map_or((0.0, 0.0), |r| (r.left(), r.top()));
-    let r = field.rect;
+    let (r, font) = super::on_page(field.rect, zoom);
     let style = format!(
         "position:fixed;left:{:.1}px;top:{:.1}px;width:{:.1}px;height:{:.1}px;margin:0;padding:0;\
          box-sizing:border-box;border:0;outline:0;background:transparent;color:{};caret-color:{};\
-         font:14px 'Inter',system-ui,-apple-system,'Segoe UI',sans-serif;z-index:5;",
+         font:{font:.1}px 'Inter',system-ui,-apple-system,'Segoe UI',sans-serif;z-index:5;",
         left + f64::from(r.min.x),
         top + f64::from(r.min.y),
         r.width(),

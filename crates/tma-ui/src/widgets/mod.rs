@@ -92,13 +92,42 @@ pub fn dialog_header_with(ui: &mut Ui, title: &str, subtitle: &str) -> bool {
     close
 }
 
+/// A row whose `end`, added from the right, takes its room first; `start` gets what is left,
+/// so a long line there ends in "…" or wraps rather than running under it.
+pub fn row_with_end(ui: &mut Ui, end: impl FnOnce(&mut Ui), start: impl FnOnce(&mut Ui)) {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        end(ui);
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), start);
+    });
+}
+
 /// The buttons at the foot of a dialog, right-aligned; add the main action first.
 pub fn dialog_footer<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     ui.add_space(8.0);
     // One row tall: a bare right-to-left layout would claim the remaining height
     // and keep a dialog from shrinking when its content does.
     let size = Vec2::new(ui.available_width(), ui.spacing().interact_size.y);
-    ui.allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center), add).inner
+    // On a phone, buttons that don't fit beside the others go on a row of their own.
+    let layout = egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true);
+    let row = ui.allocate_ui_with_layout(size, layout, |ui| {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        add(ui)
+    });
+    row.inner
+}
+
+/// The foot of a dialog that also has something to say: words, then the buttons beside them,
+/// or below them on a phone. Add the main action first.
+pub fn dialog_footer_with(ui: &mut Ui, words: impl FnOnce(&mut Ui), buttons: impl FnOnce(&mut Ui)) {
+    if ui.available_width() < 520.0 {
+        ui.horizontal_wrapped(words);
+        return dialog_footer(ui, buttons);
+    }
+    ui.horizontal(|ui| {
+        ui.set_min_height(32.0);
+        words(ui);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), buttons);
+    });
 }
 
 /// The header's rounded search box. Returns its response, and the query when Enter is pressed.
@@ -226,6 +255,29 @@ pub fn error_text(ui: &mut Ui, text: &str) {
     });
 }
 
+/// In a row: what did not load, with the button that asks for it again; true when pressed.
+/// While `busy` the button waits.
+pub fn try_again(ui: &mut Ui, problem: &str, busy: bool) -> bool {
+    let t = tokens(ui);
+    ui.spacing_mut().item_spacing.x = 8.0;
+    let text = RichText::new(format!("{}  {problem}", ph::WARNING_CIRCLE)).size(13.0).color(t.destructive_text);
+    let button = Button::secondary(if busy { "Loading…" } else { "Try again" });
+    // On a narrow phone with large text the words wrap, so the button stays whole.
+    let words = |ui: &mut Ui, room: f32| {
+        let text = egui::WidgetText::from(text);
+        ui.label(text.into_galley(ui, Some(egui::TextWrapMode::Wrap), room, egui::TextStyle::Body))
+    };
+    // The button ends the row, also where controls are laid out from the right.
+    if ui.layout().prefer_right_to_left() {
+        let pressed = ui.add_enabled(!busy, button).clicked();
+        words(ui, ui.available_width());
+        return pressed;
+    }
+    let room = ui.available_width() - button.width(ui) - ui.spacing().item_spacing.x;
+    words(ui, room.max(0.0));
+    ui.add_enabled(!busy, button).clicked()
+}
+
 pub fn empty_state(ui: &mut Ui, icon: &str, title: &str, body: &str) {
     let t = tokens(ui);
     ui.vertical_centered(|ui| {
@@ -274,6 +326,29 @@ pub const TAB_BAR: f32 = 60.0;
 /// `width`, or what a phone has room for beside a dialog's own margins.
 pub fn dialog_width(ctx: &egui::Context, width: f32) -> f32 {
     width.min(ctx.content_rect().width() - 60.0)
+}
+
+/// The scroll offset that brings a row `at` points down a list of `rows` to the middle of the view.
+/// It stops at the list's end: egui springs back from past it, and too far once the list grows.
+pub fn centred(ui: &Ui, at: f32, rows: usize, pitch: f32) -> f32 {
+    let view = ui.available_height();
+    let end = rows as f32 * pitch - ui.spacing().item_spacing.y - view;
+    (at - view / 2.0).min(end).max(0.0)
+}
+
+/// What a dialog holds. One taller than the screen, as on a phone held sideways, scrolls.
+pub fn dialog_body<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    // The screen less the dialog's own margins and a little of what is behind it.
+    let height = ui.ctx().content_rect().height() - 60.0;
+    // Otherwise it keeps to the height the last frame's content had, and never grows with it.
+    ui.set_max_height(height);
+    let area = egui::ScrollArea::vertical().id_salt("dialog-body").max_height(height);
+    area.show(ui, |ui| {
+        ui.set_min_width(width);
+        ui.set_max_width(width);
+        add(ui)
+    })
+    .inner
 }
 
 /// A dialog over a dimmed backdrop, in the app's surface style.
