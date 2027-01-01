@@ -187,13 +187,19 @@ jobs:
 
       # These scripts write keys and passwords on users' servers; shellcheck ships with the runner.
       - name: Shellcheck
-        run: shellcheck -x setup.sh update.sh rotate.sh scripts/db-backup-restore.sh scripts/test-update.sh scripts/check-changelog.sh scripts/test-changelog.sh .githooks/pre-commit .githooks/pre-push .githooks/commit-msg
+        run: shellcheck -x setup.sh update.sh rotate.sh scripts/db-backup-restore.sh scripts/test-update.sh scripts/check-changelog.sh scripts/test-changelog.sh scripts/test-restore.sh scripts/test-rotate.sh .githooks/pre-commit .githooks/pre-push .githooks/commit-msg packaging/linux/test.sh packaging/macos/test.sh
 
       - name: Which files update.sh replaces
         run: scripts/test-update.sh
 
       - name: Which changes need a release note
         run: scripts/test-changelog.sh
+
+      - name: What a failed restore leaves running
+        run: scripts/test-restore.sh
+
+      - name: What an interrupted rotation leaves in .env
+        run: scripts/test-rotate.sh
 
   changelog:
     name: Release notes
