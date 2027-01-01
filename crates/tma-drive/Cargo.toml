@@ -14,7 +14,7 @@ workspace = true
 [features]
 default = ["mount"]
 # The OS adapters (Cloud Files, FUSE, NFS); without them only the core builds, for tests.
-mount = ["dep:notify", "dep:windows", "dep:fuser", "dep:libc", "dep:nfsserve", "dep:async-trait", "dep:tokio"]
+mount = ["dep:notify", "dep:windows", "dep:fuser", "dep:libc", "dep:nfsserve", "dep:async-trait", "dep:tokio", "dep:unicode-normalization"]
 
 [dependencies]
 tma-client = { workspace = true }
@@ -39,6 +39,7 @@ libc = { version = "0.2", optional = true }
 nfsserve = { version = "0.11", optional = true }
 async-trait = { version = "0.1", optional = true }
 tokio = { workspace = true, optional = true }
+unicode-normalization = { version = "0.1", optional = true }
 
 [dev-dependencies]
 env_logger = "0.11"

@@ -23,6 +23,9 @@ pub use cloud_files::{Mounted, default_mount_point, is_available, mount};
 #[cfg(all(target_os = "linux", feature = "mount"))]
 mod fuse_fs;
 
+#[cfg(all(test, target_os = "linux", feature = "mount"))]
+mod model;
+
 #[cfg(all(target_os = "linux", feature = "mount"))]
 pub use fuse_fs::{Mounted, default_mount_point, is_available, mount};
 

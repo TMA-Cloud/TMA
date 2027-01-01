@@ -3,131 +3,71 @@
 //! again until they arrive, also after the app was closed.
 
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use super::handle::State;
-use super::{Core, Node, lock};
+use super::new_files::NewFile;
+use super::notes::{
+    ASIDE, NOTE, Note, UNSURE, UNWANTED, create_private, is_kind, move_file, new_name, remove, sync_names, write_synced,
+};
+use super::save::Saved;
+use super::{Core, lock};
 use crate::backend::{CONFLICT, GONE};
 use crate::{paths, sync_plan};
 
 const RETRY: Duration = Duration::from_secs(30);
+/// Between two looks for new files that stayed empty.
+const TICK: Duration = Duration::from_secs(5);
 /// A save that was refused, not just undelivered, waits twice as long each time, up to this.
 const LONGEST_WAIT: Duration = Duration::from_secs(3600);
 
-/// What is written beside a kept file: its account, server id, the content version it
-/// started from and its drive path, a line each. The path is last, as it may hold anything.
-struct Note {
-    account: String,
-    id: Option<String>,
-    version: i64,
-    path: String,
-}
-
-impl Note {
-    fn text(&self) -> String {
-        format!("{}\n{}\n{}\n{}", self.account, self.id.as_deref().unwrap_or_default(), self.version, self.path)
-    }
-
-    fn read(file: &Path) -> Option<Self> {
-        let text = std::fs::read_to_string(file).ok()?;
-        let mut parts = text.splitn(4, '\n');
-        let (account, id) = (parts.next()?.to_string(), parts.next()?);
-        Some(Self {
-            account,
-            id: (!id.is_empty()).then(|| id.to_string()),
-            version: parts.next()?.parse().ok()?,
-            path: parts.next()?.to_string(),
-        })
-    }
-}
-
 /// The saves the server did not take.
 pub(super) struct Unsaved {
-    dir: PathBuf,
-    /// The last one of each path, until the file is read from the server again.
-    latest: Mutex<HashMap<String, PathBuf>>,
+    pub dir: PathBuf,
+    /// The last one of each file, until that is read from the server again. By path and id: one
+    /// that was deleted elsewhere may be open still, and a new one be where it was.
+    pub latest: Mutex<HashMap<(String, Option<String>), PathBuf>>,
     /// Those that were refused: how often, and when they may go again.
-    refused: Mutex<HashMap<PathBuf, (u32, Instant)>>,
+    pub refused: Mutex<HashMap<PathBuf, (u32, Instant)>>,
+    /// The path of the one that is going up as a new file right now.
+    pub arriving: Mutex<Option<String>>,
+    /// The new files that have arrived, for those who still have them open (see `arrived.rs`).
+    pub arrived: Mutex<HashMap<String, (String, i64)>>,
     /// Held while notes are dropped, moved, or done with after an upload: one or the other.
-    settling: Mutex<()>,
+    pub settling: Mutex<()>,
+    /// Held while a closed file is noted by its path, and while all that goes by path moves.
+    pub noting: Mutex<()>,
+    /// Read from before a rename on the server until the notes have moved as well.
+    pub renames: RwLock<()>,
+    /// The new files among them, once looked up (see `new_files.rs`).
+    pub new_files: Mutex<Option<Arc<Vec<NewFile>>>>,
 }
 
 impl Unsaved {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir, latest: Mutex::default(), refused: Mutex::default(), settling: Mutex::default() }
+        Self {
+            dir,
+            latest: Mutex::default(),
+            refused: Mutex::default(),
+            arriving: Mutex::default(),
+            arrived: Mutex::default(),
+            settling: Mutex::default(),
+            noting: Mutex::default(),
+            renames: RwLock::default(),
+            new_files: Mutex::default(),
+        }
     }
+}
+
+/// Where the kept save in `data` belongs: its folder may have been renamed since `note` was read.
+pub(super) fn path_now(note: &Note, data: &Path) -> String {
+    Note::read(&data.with_extension(NOTE)).map_or_else(|| note.path.clone(), |now| now.path)
 }
 
 /// One at a time, also while a drive that was just turned off still sends its last ones.
 static SENDING: Mutex<()> = Mutex::new(());
-
-/// Whether `path` is `root` or inside it. Names that differ only by case are different files here.
-fn is_in(path: &str, root: &str) -> bool {
-    path.strip_prefix(root).is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
-}
-
-/// A name for a kept save. They are sent in the order of their names, so each sorts after the
-/// one before it, also within a millisecond or after the clock was set back.
-pub(super) fn new_name() -> String {
-    static LAST: Mutex<i64> = Mutex::new(0);
-    let mut last = lock(&LAST);
-    *last = jiff::Timestamp::now().as_millisecond().max(*last + 1);
-    format!("{:013}-{}", *last, uuid::Uuid::new_v4().simple())
-}
-
-/// Make a folder only its owner may open.
-fn create_private(dir: &Path) -> std::io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.recursive(true).create(dir)
-}
-
-/// The note of a save that is to be sent.
-const NOTE: &str = "txt";
-/// The note of one that arrived after its file was deleted, and is to go to the trash.
-const UNWANTED: &str = "del";
-/// The note of one whose file is being deleted: neither sent nor dropped until that is done.
-const ASIDE: &str = "aside";
-/// The note of one whose file may be deleted: the server did not say so.
-const UNSURE: &str = "unsure";
-
-fn is_kind(file: &Path, kind: &str) -> bool {
-    file.extension().is_some_and(|e| e == kind)
-}
-
-fn write_synced(file: &Path, text: &str) -> std::io::Result<()> {
-    let mut out = std::fs::File::create(file)?;
-    out.write_all(text.as_bytes())?;
-    out.sync_all()
-}
-
-/// Move a file, also to another disk; there it gets its name once it is whole.
-fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::rename(from, to).or_else(|_| {
-        let part = to.with_extension("part");
-        std::fs::copy(from, &part)?;
-        // Windows syncs only what is open for writing.
-        std::fs::OpenOptions::new().write(true).open(&part)?.sync_all()?;
-        std::fs::rename(&part, to)?;
-        std::fs::remove_file(from)
-    })
-}
-
-/// Files renamed in `dir` keep their new names through a power cut.
-fn sync_names(dir: &Path) -> std::io::Result<()> {
-    if cfg!(unix) { std::fs::File::open(dir)?.sync_all() } else { Ok(()) }
-}
-
-fn remove(note: &Path) {
-    // The contents first: a note alone is dropped later, contents alone would stay for ever.
-    for kind in ["data", NOTE, ASIDE, UNSURE] {
-        let _ = std::fs::remove_file(note.with_extension(kind));
-    }
-}
 
 impl Core {
     /// Keep failed saves in `dir` instead of beside the open files: they may be the only copy.
@@ -138,7 +78,7 @@ impl Core {
 
     /// Who the kept saves belong to. Until the server has said so once, they are marked
     /// as this run's, which no other account can then send as its own.
-    fn account(&self) -> String {
+    pub(super) fn account(&self) -> String {
         if let Some(account) = self.account.get() {
             return account.clone();
         }
@@ -149,7 +89,7 @@ impl Core {
     }
 
     /// Every note of a save of this account's.
-    fn notes(&self) -> Vec<(PathBuf, Note)> {
+    pub(super) fn notes(&self) -> Vec<(PathBuf, Note)> {
         [NOTE, UNSURE].into_iter().flat_map(|kind| self.notes_of(kind)).collect()
     }
 
@@ -166,58 +106,121 @@ impl Core {
         files.into_iter().filter_map(|f| Note::read(&f).filter(ours).map(|n| (f, n))).collect()
     }
 
+    /// Those of one kind that are not waiting after a refusal.
+    pub(super) fn due_notes(&self, kind: &str) -> Vec<(PathBuf, Note)> {
+        let due = |file: &Path| lock(&self.unsaved.refused).get(file).is_none_or(|(_, next)| *next <= Instant::now());
+        self.notes_of(kind).into_iter().filter(|(file, _)| due(file)).collect()
+    }
+
     /// Set a closed file's contents aside after its upload failed. `synced` says that they
-    /// are known to be on the disk.
-    pub(super) fn keep_unsaved(&self, state: &mut State, synced: bool) {
+    /// are known to be on the disk, and `was` is the id it had before that. Program `by` wrote them.
+    pub(super) fn keep_unsaved(&self, state: &mut State, by: u32, was: Option<String>, synced: bool) {
         let Some(staged) = state.local.take() else { return };
-        let Node { id, version, path, .. } = state.node.clone();
-        let note = Note { account: self.account(), id, version, path };
-        let file = self.unsaved.dir.join(new_name()).with_extension(NOTE);
-        let draft = file.with_extension("tmp");
-        // The note is complete before the contents move, and counts once they are there.
-        let kept = create_private(&self.unsaved.dir)
-            .and_then(|()| write_synced(&draft, &note.text()))
-            .and_then(|()| move_file(&staged, &file.with_extension("data")))
-            .and_then(|()| std::fs::rename(&draft, &file))
-            .and_then(|()| sync_names(&self.unsaved.dir));
-        match kept {
-            Ok(()) if synced => log::warn!("[drive] {} is kept on this computer and will be sent again", note.path),
-            Ok(()) => log::error!("[drive] {} will be sent again, but this computer's disk may not hold it", note.path),
+        let mut note = self.note_of(state);
+        if note.id.is_none() {
+            self.is_only_here(&note.path);
+            // What others see there until it is sent says nothing of what this program has seen.
+            let hidden = lock(&self.hidden).get(&paths::key(&note.path)).cloned().filter(|_| state.unseen.is_none());
+            note.version = hidden.and_then(|h| self.rewritten_version(&note.path, by, &h)).unwrap_or(0);
+        }
+        let kept = self.keep_file(&staged, &note);
+        let noted = state.noted.take();
+        let file = match kept {
+            Ok(file) => file,
             Err(err) => {
                 log::error!("[drive] could not keep {} from {}: {err}", note.path, staged.display());
-                return;
+                return noted.into_iter().for_each(|noted| noted.leave());
             }
+        };
+        if synced {
+            log::warn!("[drive] {} is kept on this computer and will be sent again", note.path);
+        } else {
+            log::error!("[drive] {} will be sent again, but this computer's disk may not hold it", note.path);
         }
         // An app that saves again without reading again saves all it had: the earlier one is in it.
         // It goes once the new one can't be lost any more.
-        if let Some(earlier) = lock(&self.unsaved.latest).insert(note.path, file)
-            && synced
-        {
-            remove(&earlier);
+        let earlier = {
+            let mut latest = lock(&self.unsaved.latest);
+            let before = latest.remove(&(note.path.clone(), was));
+            [before, latest.insert((note.path, state.node.id.clone()), file)]
+        };
+        if state.whole && synced {
+            earlier.iter().flatten().for_each(|earlier| remove(earlier));
+        }
+        self.kept_changed();
+    }
+
+    /// Move staged contents to the kept saves; returns their note.
+    pub(super) fn keep_file(&self, staged: &Path, note: &Note) -> std::io::Result<PathBuf> {
+        let file = self.unsaved.dir.join(new_name()).with_extension(NOTE);
+        let draft = file.with_extension("tmp");
+        // The note is complete before the contents move, and counts once they are there.
+        create_private(&self.unsaved.dir)?;
+        write_synced(&draft, &note.text())?;
+        move_file(staged, &file.with_extension("data"))?;
+        std::fs::rename(&draft, &file)?;
+        sync_names(&self.unsaved.dir)?;
+        Ok(file)
+    }
+
+    /// The kept save that one made of all of the open file ends. A new one may just have got the
+    /// id of what it goes over.
+    pub(super) fn kept_before(&self, state: &State) -> Option<PathBuf> {
+        let latest = lock(&self.unsaved.latest);
+        let of = |id: Option<String>| latest.get(&(state.node.path.clone(), id)).cloned();
+        of(state.node.id.clone()).or_else(|| of(None).filter(|_| state.is_new))
+    }
+
+    /// A new file is opened with what was kept of it in `file`: that is in its next save.
+    pub(super) fn opened_kept(&self, path: &str, file: PathBuf) {
+        lock(&self.unsaved.latest).insert((path.to_string(), None), file);
+    }
+
+    /// All of the file, whose id `was` this, was replaced: what was kept of it before is in no
+    /// use any more.
+    pub(super) fn end_kept(&self, state: &mut State, was: Option<String>) {
+        if std::mem::take(&mut state.whole) {
+            let earlier = {
+                let mut latest = lock(&self.unsaved.latest);
+                [was, state.node.id.clone()].map(|id| latest.remove(&(state.node.path.clone(), id)))
+            };
+            if earlier.iter().flatten().map(|earlier| remove(earlier)).count() > 0 {
+                self.kept_changed();
+            }
         }
     }
 
-    /// A save arrived. If it was all the app has, it holds what was kept of the file before.
-    pub(super) fn saved(&self, state: &mut State) {
+    /// A save of the file whose id `was` this arrived. If it was all the app has, it holds what
+    /// was kept of the file before.
+    pub(super) fn saved(&self, state: &mut State, was: Option<String>) {
         let path = &state.node.path;
         self.untrack_empty(path);
         // An empty new file is not sent over one that has contents, so it ends nothing.
-        let sent = state.local.as_ref().and_then(|p| std::fs::metadata(p).ok()).is_some_and(|m| m.len() > 0);
-        if std::mem::take(&mut state.whole)
-            && sent
-            && let Some(earlier) = lock(&self.unsaved.latest).remove(path)
-        {
-            remove(&earlier);
+        // It stays a new one then.
+        if !state.is_new {
+            self.end_kept(state, was);
         }
+        (state.whole, state.behind) = (false, false);
+        state.follow_copy();
+    }
+
+    /// Whether a save of file `id` waits here to be sent.
+    pub(super) fn waits(&self, id: &str) -> bool {
+        self.notes().iter().any(|(_, note)| note.id.as_deref() == Some(id))
     }
 
     /// The file's contents were read from the server, so its next save will not hold what is kept here.
-    pub(super) fn read_again(&self, path: &str) {
-        lock(&self.unsaved.latest).remove(path);
+    pub(super) fn read_again(&self, state: &State) {
+        lock(&self.unsaved.latest).remove(&(state.node.path.clone(), state.node.id.clone()));
     }
 
     /// Finish what a crash or a full disk cut off: before anything is kept in this run.
     pub(super) fn recover_unsaved(&self) {
+        self.recover_kept();
+        self.recover_noted();
+    }
+
+    fn recover_kept(&self) {
         let Ok(files) = std::fs::read_dir(&self.unsaved.dir) else { return };
         for file in files.flatten().map(|f| f.path()) {
             let has_data = file.with_extension("data").exists();
@@ -234,98 +237,15 @@ impl Core {
         }
     }
 
-    /// Deleted here, with all it holds: its kept saves must not bring it back.
-    /// Whether there were any.
-    pub fn drop_unsaved(&self, root: &str) -> bool {
-        let kept = self.set_aside(root);
-        let any = !kept.is_empty();
-        self.settle(kept, true);
-        any
-    }
-
-    /// Stop sending the kept saves of `root` and all it holds, until `settle` is told what came of it.
-    pub(super) fn set_aside(&self, root: &str) -> Vec<PathBuf> {
-        let _one = lock(&self.unsaved.settling);
-        let mut kept: Vec<PathBuf> =
-            self.notes().into_iter().filter(|(_, note)| is_in(&note.path, root)).map(|(file, _)| file).collect();
-        for file in &mut kept {
-            let aside = file.with_extension(ASIDE);
-            match std::fs::rename(&*file, &aside) {
-                Ok(()) => *file = aside,
-                Err(err) => log::warn!("[drive] could not set a kept save aside: {err}"),
-            }
-        }
-        kept
-    }
-
-    /// Drop what was set aside once its file is `deleted`; else find out later what came of that.
-    pub(super) fn settle(&self, kept: Vec<PathBuf>, deleted: bool) {
-        if deleted {
-            lock(&self.unsaved.latest).retain(|_, last| !kept.iter().any(|file| file.with_extension(NOTE) == *last));
-        }
-        let _one = lock(&self.unsaved.settling);
-        for file in kept {
-            if deleted {
-                remove(&file);
-            } else if file.exists()
-                && let Err(err) = std::fs::rename(&file, file.with_extension(UNSURE))
-            {
-                log::warn!("[drive] a kept save is sent again only after a restart: {err}");
-            }
-        }
-    }
-
-    /// The server did not say whether it deleted the file of `note`: drop the save if that is
-    /// gone, and send it if not.
-    fn look_again(&self, file: PathBuf, note: &Note) {
-        let there = match &note.id {
-            Some(id) => self.backend.current_version(id).map(|version| version.is_some()),
-            // The server never had it, so it can't tell, and this may be the only copy.
-            None => Ok(true),
-        };
-        let _one = lock(&self.unsaved.settling);
-        let done = match there {
-            Ok(true) if file.exists() => std::fs::rename(&file, file.with_extension(NOTE)).map_err(|e| e.to_string()),
-            Ok(true) => Ok(()),
-            Ok(false) => {
-                log::info!("[drive] {} was deleted, and its kept save with it", note.path);
-                remove(&file);
-                Ok(())
-            }
-            Err(err) => Err(err),
-        };
-        match done {
-            Ok(()) => _ = lock(&self.unsaved.refused).remove(&file),
-            Err(err) => {
-                log::warn!("[drive] cannot tell whether {} is deleted: {err}", note.path);
-                self.wait_longer(file);
-            }
-        }
-    }
-
-    /// Renamed or moved here: its kept saves go along, and those of what it replaced are dropped.
-    pub(super) fn move_unsaved(&self, from: &str, to: &str) {
-        self.drop_unsaved(to);
-        lock(&self.unsaved.latest).retain(|path, _| !is_in(path, from));
-        let _one = lock(&self.unsaved.settling);
-        for (file, mut note) in self.notes().into_iter().filter(|(_, note)| is_in(&note.path, from)) {
-            note.path.replace_range(..from.len(), to);
-            let draft = file.with_extension("new");
-            let moved = write_synced(&draft, &note.text()).and_then(|()| std::fs::rename(&draft, &file));
-            if let Err(err) = moved {
-                log::warn!("[drive] a kept save of {} still goes by its old name: {err}", note.path);
-            }
-        }
-    }
-
     /// Send every kept save again that is not waiting after a refusal.
     pub fn retry_unsaved(&self) {
         let _one = lock(&SENDING);
-        let due = |file: &Path| lock(&self.unsaved.refused).get(file).is_none_or(|(_, next)| *next <= Instant::now());
-        let of = |kind| self.notes_of(kind).into_iter().filter(|(file, _)| due(file)).collect::<Vec<_>>();
-        let (unsure, unwanted) = (of(UNSURE), of(UNWANTED));
+        // A drive that was turned off just now may have kept some more.
+        self.kept_changed();
+        let (unsure, unwanted) = (self.due_notes(UNSURE), self.due_notes(UNWANTED));
         // Out of reach is no refusal: they go up as soon as the server answers.
-        if of(NOTE).is_empty() && unsure.is_empty() && unwanted.is_empty() || self.backend.space().is_err() {
+        if self.due_notes(NOTE).is_empty() && unsure.is_empty() && unwanted.is_empty() || self.backend.space().is_err()
+        {
             return;
         }
         for (file, note) in unsure {
@@ -334,27 +254,20 @@ impl Core {
         for (file, note) in unwanted {
             self.delete_unwanted(file, &note);
         }
-        for (file, _) in of(NOTE) {
+        for (file, _) in self.due_notes(NOTE) {
             // As it is by now: it may have been renamed or deleted while the ones before it were sent.
             let Some(note) = Note::read(&file) else { continue };
             match self.send_unsaved(&note, &file.with_extension("data")) {
                 Ok(made) => {
-                    if let Some((id, version)) = &made
-                        && let Some(now) = Note::read(&file).filter(|now| now.path != note.path)
-                        && !self.is_at(id, &now.path)
-                    {
-                        log::info!("[drive] {} was renamed meanwhile and is sent again", note.path);
-                        self.trash_upload(&file, note, id.clone(), *version);
-                        continue;
-                    }
-                    let wanted = {
-                        let _one = lock(&self.unsaved.settling);
-                        let wanted = file.exists();
-                        // Also when its file is being deleted: that has the contents now.
-                        if wanted || made.is_none() {
-                            remove(&file);
+                    let wanted = match self.end_sent(&file, &note, made.as_ref()) {
+                        Some(wanted) => wanted,
+                        None => {
+                            log::info!("[drive] {} was renamed meanwhile and is sent again", note.path);
+                            if let Some((id, version)) = made {
+                                self.trash_upload(&file, note, id, version);
+                            }
+                            continue;
                         }
-                        wanted
                     };
                     // Deleted here, or saved anew, while it was on its way.
                     if let Some((id, version)) = made.filter(|_| !wanted) {
@@ -374,14 +287,19 @@ impl Core {
         }
     }
 
-    fn wait_longer(&self, file: PathBuf) {
+    pub(super) fn wait_longer(&self, file: PathBuf) {
         let mut refused = lock(&self.unsaved.refused);
         let times = refused.get(&file).map_or(1, |(times, _)| times + 1);
         let wait = (RETRY * 2u32.saturating_pow(times)).min(LONGEST_WAIT);
         refused.insert(file, (times, Instant::now() + wait));
     }
 
-    fn is_at(&self, id: &str, path: &str) -> bool {
+    /// Whether the file now at `path` is a kept save whose upload has not been answered yet.
+    pub(super) fn is_arriving(&self, path: &str) -> bool {
+        lock(&self.unsaved.arriving).as_deref().is_some_and(|arriving| paths::same_name(arriving, path))
+    }
+
+    pub(super) fn is_at(&self, id: &str, path: &str) -> bool {
         self.invalidate_all();
         self.resolve(path).ok().flatten().is_some_and(|node| node.id.as_deref() == Some(id))
     }
@@ -420,33 +338,95 @@ impl Core {
     fn send_unsaved(&self, note: &Note, data: &Path) -> Result<Option<(String, i64)>, String> {
         let name = self.to_server_name(paths::leaf(&note.path));
         let parent_path = paths::parent(&note.path).unwrap_or_else(|| paths::ROOT.into());
-        let mut there = false;
+        let mut newer = None;
         if let Some(id) = &note.id {
-            match self.backend.replace(id, &name, data, sync_plan::base(note.version)) {
-                Ok(_) => {
+            self.keep_backup(id)?;
+            match self.send_over(id, &name, data, sync_plan::base(note.version)) {
+                Err(err) if err == CONFLICT => newer = Some(id.clone()),
+                Err(err) if err == GONE => {}
+                replaced => {
+                    self.note_sent(&path_now(note, data), id, note.version, replaced?);
                     self.invalidate(&parent_path);
                     return Ok(None);
                 }
-                Err(err) if err == CONFLICT => there = true,
-                Err(err) if err == GONE => {}
-                Err(err) => return Err(err),
             }
         }
-        let parent = self.resolve(&parent_path).map_err(|e| e.to_string())?.filter(|p| p.is_folder);
+        let look = || self.resolve(&parent_path).map(|p| p.filter(|p| p.is_folder)).map_err(|e| e.to_string());
+        let mut parent = look()?;
+        if parent.is_none() {
+            // Its folder may be in the middle of a rename here: after that the note says where it
+            // is, and a new listing has it.
+            let still = self.unsaved.renames.write();
+            self.invalidate_all();
+            parent = look()?;
+            let now = Note::read(&data.with_extension(NOTE)).filter(|now| now.path != note.path);
+            drop(still);
+            if parent.is_none()
+                && let Some(now) = now
+            {
+                return self.send_unsaved(&now, data);
+            }
+        }
         if parent.is_none() {
             log::warn!("[drive] the folder of {} is gone; it goes to the top folder", note.path);
         }
         let folder = if parent.is_some() { parent_path } else { paths::ROOT.into() };
         let parent = parent.and_then(|p| p.id);
-        there |=
-            self.find_child(parent.as_deref(), paths::leaf(&note.path), false).map_err(|e| e.to_string())?.is_some();
-        let made = if there {
-            self.save_beside(parent.as_deref(), &name, data)?
+        let _turn = self.send_kept_at(&note.path).ok_or("it is being saved anew")?;
+        let there = match newer {
+            None => {
+                let found = self.find_child(parent.as_deref(), paths::leaf(&note.path), false);
+                found.map_err(|e| e.to_string())?.map(|found| found.id)
+            }
+            newer => newer,
+        };
+        let from = (note.id.as_deref().unwrap_or_default(), note.version);
+        let is_empty = || data.metadata().is_ok_and(|m| m.len() == 0);
+        let made = if let Some(there) = there {
+            if note.id.is_none() && is_empty() {
+                // A new file that was never written holds nothing worth a conflicted copy.
+                self.invalidate(&folder);
+                return Ok(None);
+            }
+            if let Some(now) = Note::read(&data.with_extension(NOTE)).filter(|now| now.path != note.path) {
+                // Renamed here while the folder was listed: that is another file then.
+                drop(_turn);
+                return self.send_unsaved(&now, data);
+            }
+            // Renamed away here before this was written, it is what this is a save of.
+            let is_it = lock(&self.hidden).get(&paths::key(&note.path)).is_some_and(|hidden| hidden.id == there);
+            let base = (is_it && note.id.is_none() && note.version != 0).then_some(note.version);
+            if let Some(base) = base {
+                self.note_kept_of(&data.with_extension(NOTE), &there, base)?;
+            }
+            self.unhide(&note.path);
+            let over = there.clone();
+            let from = base.map_or(from, |base| (over.as_str(), base));
+            let saved = match base {
+                Some(base) => self.save_over(&there, parent.as_deref(), &name, data, sync_plan::base(base))?,
+                None => self.save_apart(&there, None, parent.as_deref(), &name, data)?,
+            };
+            match saved {
+                Saved::There(id, version) => {
+                    self.note_saved(&note.path, 0, from, (&id, version), true);
+                    self.note_arrived(note, data, &id, version);
+                    None
+                }
+                Saved::Copy(id, version) => Some((id, version)),
+            }
         } else {
-            self.backend.upload(parent.as_deref(), &name, data)?
+            *lock(&self.unsaved.arriving) = Some(note.path.clone());
+            let made = self.send_new(parent.as_deref(), &name, data);
+            if let Ok((id, version)) = &made {
+                // Saved again here, it is no one else's file.
+                self.note_saved(&path_now(note, data), 0, from, (id, *version), true);
+                self.note_arrived(note, data, id, *version);
+            }
+            *lock(&self.unsaved.arriving) = None;
+            Some(made?)
         };
         self.invalidate(&folder);
-        Ok(Some(made))
+        Ok(made)
     }
 
     /// Keep sending what could not be saved, for as long as the drive is mounted.
@@ -454,11 +434,17 @@ impl Core {
         let core = Arc::downgrade(self);
         self.recover_unsaved();
         let spawned = std::thread::Builder::new().name("cloud-drive-retry".into()).spawn(move || {
+            let mut retried: Option<Instant> = None;
             while let Some(core) = core.upgrade() {
-                core.account();
-                core.retry_unsaved();
+                if retried.is_none_or(|at| at.elapsed() >= RETRY) {
+                    core.account();
+                    core.retry_put_back();
+                    core.retry_unsaved();
+                    retried = Some(Instant::now());
+                }
+                core.send_empties();
                 drop(core);
-                std::thread::sleep(RETRY);
+                std::thread::sleep(TICK);
             }
         });
         if let Err(err) = spawned {

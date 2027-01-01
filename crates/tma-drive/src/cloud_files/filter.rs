@@ -1,21 +1,35 @@
 //! What Windows asks of the sync engine: list a folder being browsed, download
 //! a file being opened, and agree to deletes and renames of placeholders.
 
-use std::path::Path;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::cloud_files::cfapi::{Handler, NewPlaceholder, Refusal, Request};
 use crate::cloud_files::local;
-use crate::cloud_files::worker::Shared;
+use crate::cloud_files::renames::Renamed;
+use crate::cloud_files::worker::{Shared, lock};
+use crate::core::Populate;
 use crate::paths;
-use crate::sync_plan::{self, Stamp};
+use crate::sync_plan::Stamp;
 
 /// Transfers must be whole 4 KiB pages, except the last one.
 const PAGE: usize = 4096;
 const CHUNK: usize = 1024 * 1024;
+/// Windows gives up on a request after 60 seconds.
+const RENAME_WITHIN: Duration = Duration::from_secs(40);
+const LIST_WITHIN: Duration = Duration::from_secs(54);
+/// Windows asks three times in a row for a folder it got no listing of, and the program waits
+/// for all: when that took too long, it is refused at once for this long.
+const ASKED_AGAIN: Duration = Duration::from_secs(1);
 
 pub struct Filter {
-    pub shared: Arc<Shared>,
+    shared: Arc<Shared>,
+    /// Folders the server did not list in time, and when that was.
+    too_slow: Mutex<HashMap<PathBuf, Instant>>,
 }
 
 /// Connected while clearing a folder with the app closed: without a connected
@@ -50,30 +64,48 @@ fn unsuccessful(what: &str, err: impl std::fmt::Display) -> Refusal {
     Refusal::Unsuccessful
 }
 
-impl Filter {
-    /// For a save's backup copy (see `sync_plan::is_save_backup`), the drive path of
-    /// the document it was renamed from, which the server still has under that name.
-    fn backup_of(&self, rel: &str, blob: &[u8]) -> Option<String> {
-        let name = paths::leaf(rel);
-        if !sync_plan::is_local_only(name) {
-            return None;
+/// Do `work` for a request, but answer within `limit`, if need be with a refusal: programs wait
+/// for it. What the work came to after that goes to `late`.
+fn within<T: Send + 'static>(
+    limit: Duration,
+    work: impl FnOnce() -> Result<T, Refusal> + Send + 'static,
+    late: impl FnOnce(Result<T, Refusal>) + Send + 'static,
+) -> Result<T, Refusal> {
+    // Without room in the channel, a result nobody waits for any more comes back.
+    let (answer, answered) = std::sync::mpsc::sync_channel(0);
+    let run = move || {
+        if let Err(unheard) = answer.send(work()) {
+            late(unheard.0);
         }
-        let stamp = Stamp::decode(blob)?;
-        let core = &self.shared.core;
-        let folder = core.resolve(&paths::parent(rel)?).ok().flatten()?;
-        let children = core.children(&folder).ok()?;
-        children
-            .into_iter()
-            .find(|n| {
-                n.id.as_deref() == Some(stamp.id.as_str()) && paths::key(paths::leaf(&n.path)) != paths::key(name)
-            })
-            .map(|n| n.path)
+    };
+    std::thread::Builder::new()
+        .name("cloud-drive-request".into())
+        .spawn(run)
+        .map_err(|e| unsuccessful("request", e))?;
+    answered.recv_timeout(limit).map_err(|err| match err {
+        RecvTimeoutError::Timeout => {
+            log::warn!("[drive] the server is too slow to answer; the request was refused");
+            Refusal::TimedOut
+        }
+        RecvTimeoutError::Disconnected => Refusal::Unsuccessful,
+    })?
+}
+
+impl Filter {
+    pub fn new(shared: Arc<Shared>) -> Self {
+        Self { shared, too_slow: Mutex::default() }
+    }
+
+    fn was_too_slow(&self, folder: &Path) -> bool {
+        let mut too_slow = lock(&self.too_slow);
+        too_slow.retain(|_, at| at.elapsed() < ASKED_AGAIN);
+        too_slow.contains_key(folder)
     }
 
     fn hydrate(&self, request: &Request) -> Result<(), Refusal> {
         let core = &self.shared.core;
         let path = request.path();
-        let rel = self.shared.rel(path).map(|rel| self.backup_of(&rel, request.identity()).unwrap_or(rel));
+        let rel = self.shared.rel(path).map(|rel| self.shared.backup_of(&rel, request.identity()).unwrap_or(rel));
         if !rel.is_some_and(|rel| core.may_read(&rel)) {
             log::info!("[drive] save-only: refused to open {}", path.display());
             return Err(Refusal::AccessDenied);
@@ -92,6 +124,9 @@ impl Filter {
             Ok(())
         };
         let mut sink = |chunk: &[u8]| -> Result<(), String> {
+            if ours(request) && self.shared.stopping() {
+                return Err("the drive stops".into());
+            }
             pending.extend_from_slice(chunk);
             if pending.len() >= CHUNK {
                 let whole = pending.len() - pending.len() % PAGE;
@@ -120,32 +155,43 @@ impl Handler for Filter {
     fn fetch_placeholders(&self, request: &Request) -> Result<(), Refusal> {
         let rel = self.shared.rel(request.path()).ok_or(Refusal::NotUnderSyncRoot)?;
         log::debug!("[drive] list {rel}");
-        let core = &self.shared.core;
-        let folder = core
-            .resolve(&rel)
-            .map_err(|e| unsuccessful("resolve", format!("{e:?}")))?
-            .filter(|n| n.is_folder)
-            .ok_or(Refusal::InvalidRequest)?;
-        let children = core.children(&folder).map_err(|e| unsuccessful("listing", format!("{e:?}")))?;
-        let placeholders: Vec<NewPlaceholder> =
-            children.iter().filter_map(local::entry).filter_map(|e| local::placeholder(&e)).collect();
+        let id = Stamp::decode(request.identity()).map(|stamp| stamp.id);
+        // Asked for from now on, not a moment ago.
+        let (told, moves) = (self.shared.told.load(Ordering::Relaxed), lock(&self.shared.moves).count);
+        self.shared.core.invalidate(&rel);
+        let (shared, late, late_rel) = (self.shared.clone(), self.shared.clone(), rel.clone());
+        // Too late for this request: fill the folder, so it is there when it is opened again.
+        if self.was_too_slow(request.path()) {
+            return Err(Refusal::TimedOut);
+        }
+        let listed =
+            within(LIST_WITHIN, move || shared.listing(&rel, id.as_deref()), move |_| late.populate(&late_rel));
+        if matches!(listed, Err(Refusal::TimedOut)) {
+            lock(&self.too_slow).insert(request.path().to_path_buf(), Instant::now());
+        }
+        let (id, entries) = listed?;
+        // Made here before the folder was listed, so not what the server has under that name.
+        let here: Vec<String> = std::fs::read_dir(request.path())
+            .map(|items| items.flatten().map(|i| paths::key(&i.file_name().to_string_lossy())).collect())
+            .unwrap_or_default();
+        let placeholders: Vec<NewPlaceholder> = entries.iter().filter_map(local::placeholder).collect();
         request.list(&placeholders).map_err(|e| unsuccessful("placeholders", e))?;
         // Listed now, so server changes in it must reach it, not wait for the next full pass.
-        self.shared.note_folder(folder.id.clone(), request.path());
+        self.shared.note_first_listing(id, request.path(), told);
+        if self.shared.note_listed(request.path(), &entries, &here, moves).is_none() {
+            // It may have got another name before that.
+            self.shared.relist_tree(&self.shared.root);
+        }
+        self.shared.note_listed_pins(request.path());
         Ok(())
     }
 
     fn delete(&self, request: &Request) -> Result<(), Refusal> {
         log::debug!("[drive] delete {}", request.path().display());
+        let is_dir = request.path().is_dir();
         request.allow_delete().map_err(|e| unsuccessful("delete", e))?;
-        if !ours(request)
-            && let Some(stamp) = Stamp::decode(request.identity())
-        {
-            // A save's backup goes once the new copy is written; the server file is that copy.
-            let backup = self.shared.rel(request.path()).and_then(|rel| self.backup_of(&rel, request.identity()));
-            if backup.is_none() {
-                self.shared.queue_delete(stamp.id, stamp.version, request.path().to_path_buf());
-            }
+        if !ours(request) {
+            self.shared.left(request.path(), request.identity(), is_dir);
         }
         Ok(())
     }
@@ -154,40 +200,57 @@ impl Handler for Filter {
         if ours(request) {
             return request.allow_rename().map_err(|e| unsuccessful("rename", e));
         }
-        let from = request.path();
+        let (from, is_dir) = (request.path(), request.path().is_dir());
         log::debug!("[drive] rename {} -> {}", from.display(), to.display());
         if !in_scope {
             // Moved out of the drive: it leaves the cloud, as with any synced folder.
             request.allow_rename().map_err(|e| unsuccessful("rename", e))?;
-            if let Some(stamp) = Stamp::decode(request.identity()) {
-                self.shared.queue_delete(stamp.id, stamp.version, from.to_path_buf());
-            }
+            self.shared.left(from, request.identity(), is_dir);
             return Ok(());
         }
-        let (Some(from_rel), Some(to_rel)) = (self.shared.rel(from), self.shared.rel(to)) else {
-            return Err(Refusal::NotUnderSyncRoot);
+        let _turn = self.shared.start_renaming(from, to);
+        let item =
+            Renamed { from: from.to_path_buf(), to: to.to_path_buf(), identity: request.identity().to_vec(), is_dir };
+        let (shared, late, late_item, asked) = (self.shared.clone(), self.shared.clone(), item.clone(), item.clone());
+        let until = Instant::now() + RENAME_WITHIN;
+        within(
+            RENAME_WITHIN,
+            move || shared.core.reusing_listings(|| shared.follow_rename(&item, until)),
+            // The program was told that it failed, so the folder goes by the server.
+            move |_| {
+                [&late_item.from, &late_item.to].into_iter().filter_map(|p| p.parent()).for_each(|d| late.relist(d))
+            },
+        )?;
+        request.allow_rename().map_err(|e| unsuccessful("rename", e))?;
+        self.shared.settle_rename(&asked);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use super::*;
+
+    #[test]
+    fn a_slow_server_gets_a_refusal_in_time() {
+        let ms = Duration::from_millis;
+        assert_eq!(within(ms(5000), || Ok(1), |_| ()), Ok(1));
+        assert_eq!(within(ms(5000), || Err::<u8, _>(Refusal::InUse), |_| ()), Err(Refusal::InUse));
+        let heard = Arc::new(AtomicU32::new(0));
+        let late = heard.clone();
+        let slow = move || {
+            std::thread::sleep(ms(200));
+            Ok(7)
         };
-        let same_folder =
-            paths::parent(&from_rel).map(|p| paths::key(&p)) == paths::parent(&to_rel).map(|p| paths::key(&p));
-        let mut server_from = from_rel.clone();
-        if let Some(original) = self.backup_of(&from_rel, request.identity()) {
-            // A backup put back (the save failed) or moved to another scratch name: nothing changes on the server.
-            if paths::key(&original) == paths::key(&to_rel) || sync_plan::is_local_only(paths::leaf(&to_rel)) {
-                return request.allow_rename().map_err(|e| unsuccessful("rename", e));
-            }
-            server_from = original;
-        } else if same_folder
-            && !from.is_dir()
-            && sync_plan::is_save_backup(paths::leaf(&from_rel), paths::leaf(&to_rel))
-        {
-            log::debug!("[drive] save backup {from_rel} -> {to_rel} stays local");
-            return request.allow_rename().map_err(|e| unsuccessful("rename", e));
+        let started = Instant::now();
+        let answer = within(ms(20), slow, move |came| late.store(came.unwrap_or(0), Ordering::Relaxed));
+        assert_eq!(answer, Err(Refusal::TimedOut));
+        assert!(started.elapsed() < ms(200));
+        while heard.load(Ordering::Relaxed) != 7 {
+            assert!(started.elapsed() < ms(10_000), "the late answer is used");
+            std::thread::sleep(ms(5));
         }
-        // Refuse the rename if the server cannot follow, so both sides stay the same.
-        self.shared
-            .core
-            .rename(&server_from, &to_rel)
-            .map_err(|e| unsuccessful("rename on the server", format!("{e:?}")))?;
-        request.allow_rename().map_err(|e| unsuccessful("rename", e))
     }
 }

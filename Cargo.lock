@@ -6174,6 +6174,7 @@ dependencies = [
  "tma-client",
  "tma-core",
  "tokio",
+ "unicode-normalization",
  "uuid",
  "windows 0.101.0",
 ]

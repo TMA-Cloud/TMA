@@ -7,14 +7,17 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
-use windows::Win32::Foundation::{ERROR_NOT_A_CLOUD_FILE, HANDLE};
+use windows::Win32::Foundation::{ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT, ERROR_NOT_A_CLOUD_FILE, HANDLE};
 use windows::Win32::Storage::CloudFilters::{
-    CF_IN_SYNC_STATE_IN_SYNC, CF_PLACEHOLDER_INFO_STANDARD, CF_PLACEHOLDER_STANDARD_INFO, CF_PLACEHOLDER_STATE_PARTIAL,
-    CF_SET_IN_SYNC_FLAG_NONE, CfGetPlaceholderInfo, CfGetPlaceholderStateFromAttributeTag, CfSetInSyncState,
+    CF_IN_SYNC_STATE_IN_SYNC, CF_PIN_STATE, CF_PIN_STATE_PINNED, CF_PIN_STATE_UNPINNED, CF_PLACEHOLDER_INFO_STANDARD,
+    CF_PLACEHOLDER_STANDARD_INFO, CF_PLACEHOLDER_STATE_PARTIAL, CF_SET_IN_SYNC_FLAG_NONE, CF_SYNC_ROOT_BASIC_INFO,
+    CF_SYNC_ROOT_INFO_BASIC, CfGetPlaceholderInfo, CfGetPlaceholderStateFromAttributeTag, CfGetSyncRootInfoByPath,
+    CfSetInSyncState,
 };
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_TAG_INFO, FileAttributeTagInfo, GetFileInformationByHandleEx,
+    FILE_ATTRIBUTE_TAG_INFO, FileAttributeTagInfo, GetFileInformationByHandleEx, MOVE_FILE_FLAGS, MoveFileExW,
 };
+use windows::core::HSTRING;
 
 /// The largest identity Windows stores with a placeholder.
 const MAX_IDENTITY: usize = 4096;
@@ -28,13 +31,30 @@ pub struct State {
     pub in_sync: bool,
     /// A folder whose contents have not been listed yet (or a file not downloaded).
     pub partial: bool,
+    /// Bytes of a file's contents written here since it was last in sync.
+    pub changed: i64,
+    pub pin: Pin,
+}
+
+/// What Explorer was asked to do with a file or folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pin {
+    Unset,
+    /// "Always keep on this device".
+    Keep,
+    /// "Free up space".
+    Free,
 }
 
 fn read_u32(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_ne_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
 }
 
-fn open(path: &Path) -> std::io::Result<std::fs::File> {
+fn read_i64(bytes: &[u8], at: usize) -> Option<i64> {
+    Some(i64::from_ne_bytes(bytes.get(at..at + 8)?.try_into().ok()?))
+}
+
+pub(super) fn open(path: &Path) -> std::io::Result<std::fs::File> {
     // Attributes only, shared with everyone: never downloads the file or gets in an app's way.
     std::fs::OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
@@ -59,6 +79,43 @@ fn partial(file: &std::fs::File) -> std::io::Result<bool> {
     // SAFETY: a pure function of the two values passed.
     let state = unsafe { CfGetPlaceholderStateFromAttributeTag(tag.FileAttributes, tag.ReparseTag) };
     Ok(state.0 & CF_PLACEHOLDER_STATE_PARTIAL.0 != 0)
+}
+
+/// Whether Windows still treats `folder` as a sync root. Its registration outlives the
+/// folder: one deleted and made again is an ordinary folder that is only registered.
+pub fn is_root(folder: &Path) -> bool {
+    let mut info = CF_SYNC_ROOT_BASIC_INFO::default();
+    // SAFETY: the path is a valid wide string for the call, and `info` is a writable
+    // CF_SYNC_ROOT_BASIC_INFO of the size passed.
+    let asked = unsafe {
+        CfGetSyncRootInfoByPath(
+            &HSTRING::from(folder),
+            CF_SYNC_ROOT_INFO_BASIC,
+            (&mut info as *mut CF_SYNC_ROOT_BASIC_INFO).cast(),
+            size_of::<CF_SYNC_ROOT_BASIC_INFO>() as u32,
+            None,
+        )
+    };
+    !asked.is_err_and(|e| e.code() == ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT.to_hresult())
+}
+
+/// `path` in the form that Windows takes at any length, where it stops at 260 characters otherwise.
+fn at_any_length(path: &Path) -> std::io::Result<HSTRING> {
+    let path = std::path::absolute(path)?.to_string_lossy().into_owned();
+    Ok(match (path.starts_with(r"\\?\"), path.strip_prefix(r"\\")) {
+        (true, _) => path.into(),
+        (_, Some(share)) => format!(r"\\?\UNC\{share}").into(),
+        _ => format!(r"\\?\{path}").into(),
+    })
+}
+
+/// Rename an item unless something has the new name: the standard library's rename puts it in
+/// the place of a file that a program made there a moment ago.
+pub fn rename_to_free(from: &Path, to: &Path) -> std::io::Result<()> {
+    let (from, to) = (at_any_length(from)?, at_any_length(to)?);
+    // SAFETY: both names are NUL-terminated and outlive the call.
+    let moved = unsafe { MoveFileExW(&from, &to, MOVE_FILE_FLAGS::default()) };
+    moved.map_err(std::io::Error::other)
 }
 
 /// Mark a placeholder in sync again. WRITE_DAC is enough for that and, unlike write
@@ -109,5 +166,13 @@ pub fn state(path: &Path) -> std::io::Result<Option<State>> {
     let length = read_u32(&bytes, offset_of!(CF_PLACEHOLDER_STANDARD_INFO, FileIdentityLength)).unwrap_or(0) as usize;
     let end = (start + length).min(returned as usize).min(bytes.len());
     let identity = bytes.get(start..end).unwrap_or_default().to_vec();
-    Ok(Some(State { identity, in_sync, partial: partial(&file)? }))
+    // Unread, it counts as changed, so nothing is thrown away.
+    let changed = read_i64(&bytes, offset_of!(CF_PLACEHOLDER_STANDARD_INFO, ModifiedDataSize)).unwrap_or(i64::MAX);
+    let pin = match read_u32(&bytes, offset_of!(CF_PLACEHOLDER_STANDARD_INFO, PinState)).map(|p| CF_PIN_STATE(p as i32))
+    {
+        Some(CF_PIN_STATE_PINNED) => Pin::Keep,
+        Some(CF_PIN_STATE_UNPINNED) => Pin::Free,
+        _ => Pin::Unset,
+    };
+    Ok(Some(State { identity, in_sync, partial: partial(&file)?, changed, pin }))
 }

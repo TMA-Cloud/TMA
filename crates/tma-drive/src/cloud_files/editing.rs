@@ -39,10 +39,12 @@ impl Shared {
             }
         }
         if !unknown.is_empty() {
-            let Some(server) = self.folder(dir).and_then(|node| self.server(&node)) else { return };
+            let Some(server) = self.folder(dir).ok().flatten().and_then(|node| self.server(&node)) else { return };
             for name in unknown {
                 let server_name = self.core.to_server_name(&name);
-                if let Some(entry) = server.iter().find(|e| !e.is_folder && e.name.eq_ignore_ascii_case(&server_name)) {
+                if let Some(entry) =
+                    server.iter().find(|e| !e.is_folder && crate::paths::same_name(&e.name, &server_name))
+                {
                     open.push((entry.id.clone(), name));
                 }
             }

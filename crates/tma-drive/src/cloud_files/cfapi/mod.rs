@@ -4,19 +4,22 @@
 //! Its shape follows cloud-filter by ok-nick (MIT; see LICENSE in this folder).
 
 mod connect;
+mod identity;
 mod placeholder;
 mod reply;
 mod root;
 mod state;
 
 pub use connect::{Connection, Handler, Request, connect};
+pub use identity::{FileId, file_id, find_file};
 pub use placeholder::{Handle, Metadata, NewPlaceholder, Update, create};
 pub use root::{RootSpec, active_roots, current_user_sid, is_supported, register, registered_path, unregister};
-pub use state::{is_populated, mark_in_sync, state};
+pub use state::{Pin, State, is_populated, is_root, mark_in_sync, rename_to_free, state};
 
 use windows::Win32::Foundation::{
-    NTSTATUS, STATUS_CLOUD_FILE_ACCESS_DENIED, STATUS_CLOUD_FILE_INVALID_REQUEST,
-    STATUS_CLOUD_FILE_NOT_UNDER_SYNC_ROOT, STATUS_CLOUD_FILE_PROVIDER_NOT_RUNNING, STATUS_CLOUD_FILE_UNSUCCESSFUL,
+    NTSTATUS, STATUS_CLOUD_FILE_ACCESS_DENIED, STATUS_CLOUD_FILE_IN_USE, STATUS_CLOUD_FILE_INVALID_REQUEST,
+    STATUS_CLOUD_FILE_NOT_UNDER_SYNC_ROOT, STATUS_CLOUD_FILE_PROVIDER_NOT_RUNNING, STATUS_CLOUD_FILE_REQUEST_TIMEOUT,
+    STATUS_CLOUD_FILE_UNSUCCESSFUL,
 };
 
 /// Why the drive turns down what Windows asked; the app that asked sees the matching error.
@@ -26,8 +29,12 @@ pub enum Refusal {
     NotRunning,
     Unsuccessful,
     AccessDenied,
+    /// Another program has the file open.
+    InUse,
     InvalidRequest,
     NotUnderSyncRoot,
+    /// The server took too long.
+    TimedOut,
 }
 
 impl Refusal {
@@ -36,8 +43,10 @@ impl Refusal {
             Self::NotRunning => STATUS_CLOUD_FILE_PROVIDER_NOT_RUNNING,
             Self::Unsuccessful => STATUS_CLOUD_FILE_UNSUCCESSFUL,
             Self::AccessDenied => STATUS_CLOUD_FILE_ACCESS_DENIED,
+            Self::InUse => STATUS_CLOUD_FILE_IN_USE,
             Self::InvalidRequest => STATUS_CLOUD_FILE_INVALID_REQUEST,
             Self::NotUnderSyncRoot => STATUS_CLOUD_FILE_NOT_UNDER_SYNC_ROOT,
+            Self::TimedOut => STATUS_CLOUD_FILE_REQUEST_TIMEOUT,
         }
     }
 }

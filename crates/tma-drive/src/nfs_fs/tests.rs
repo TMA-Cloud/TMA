@@ -1,8 +1,15 @@
+use std::sync::atomic::Ordering;
+
+use nfsserve::nfs::nfs_fh3;
+use nfsserve::vfs::NFSFileSystem;
+
 use super::gate::{Verdict, judge};
+use super::service::CloudNfs;
 use super::*;
 use crate::backend::Backend;
 use crate::backend::ClientBackend;
 use crate::core::tests::{setup, tempdir};
+use crate::ids::ROOT_ID;
 
 /// Another account on this computer can reach the server's port, but gets nothing from it.
 #[test]
@@ -71,12 +78,46 @@ fn only_the_owner_may_ask() {
     assert_eq!(judge(&[0; 10], 501), Verdict::Hangup);
 }
 
+fn can_mount() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let root = std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0);
+    is_available() && (cfg!(target_os = "macos") || root)
+}
+
+/// See `model.rs`.
+#[cfg(target_os = "linux")]
+#[test]
+fn it_works_like_a_folder() {
+    if !can_mount() {
+        return;
+    }
+    crate::model::run(|| {
+        let (mock, core, dir) = setup();
+        let point = tempdir::Dir::new();
+        let drive = mount(Arc::new(core), "TMA Cloud Test", point.0.to_str()).unwrap();
+        (mock, point, (drive, dir))
+    });
+}
+
+/// See `model/shared.rs`.
+#[cfg(target_os = "linux")]
+#[test]
+fn nobody_loses_a_version() {
+    if !can_mount() {
+        return;
+    }
+    crate::model::shared::run(false, || {
+        let (mock, core, dir) = setup();
+        let (core, point) = (Arc::new(core), tempdir::Dir::new());
+        let drive = mount(core.clone(), "TMA Cloud Test", point.0.to_str()).unwrap();
+        (mock, core, point, (drive, dir))
+    });
+}
+
 /// The system's own client mounts, reads and writes the drive. Linux wants root for that.
 #[test]
 fn the_system_can_mount_it() {
-    use std::os::unix::fs::MetadataExt;
-    let root = std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0);
-    if !is_available() || cfg!(target_os = "linux") && !root {
+    if !can_mount() {
         return;
     }
     let (mock, core, dir) = setup();
@@ -90,3 +131,31 @@ fn the_system_can_mount_it() {
     assert_eq!(mock.bytes(&mock.find(None, "made.txt").unwrap()), b"from here");
     assert!(!point.0.join("there.txt").exists(), "unmounted again");
 }
+
+/// Until it is deleted, what was written to it has to be kept, and that ends with the drive.
+#[test]
+fn a_deletion_ends_before_the_drive_does() {
+    if !can_mount() {
+        return;
+    }
+    let (mock, core, _dir) = setup();
+    crate::core::tests::save(&core, "\\a.txt", b"a");
+    let point = tempdir::Dir::new();
+    let drive = mount(Arc::new(core), "TMA Cloud Test", point.0.to_str()).unwrap();
+    let file = point.0.join("a.txt");
+    let open = std::fs::File::open(&file).unwrap();
+    let ((started, start), (ended, end)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+    *mock.deleted.lock().unwrap() = Some(Box::new(move || {
+        started.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        ended.send(()).unwrap();
+    }));
+    // The system deletes it once it is closed, and nobody waits for that.
+    std::fs::remove_file(file).unwrap();
+    drop(open);
+    start.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    drop(drive);
+    end.try_recv().unwrap();
+}
+
+mod in_use;

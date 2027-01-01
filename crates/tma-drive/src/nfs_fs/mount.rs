@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use nfsserve::tcp::{NFSTcp, NFSTcpListener};
 
-use super::{CloudNfs, Inner, gate};
+use super::service::CloudNfs;
+use super::{Inner, gate};
 use crate::core::Core;
 
 /// The system's NFS client is always there on macOS; nothing to install.
@@ -21,7 +22,7 @@ pub fn default_mount_point() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|h| PathBuf::from(h).join("TMA Cloud"))
 }
 
-/// A mounted drive; dropping it uploads what is pending, unmounts and stops the server.
+/// A mounted drive; dropping it unmounts, stops the server and saves what is pending.
 pub struct Mounted {
     pub mount_point: String,
     pub core: Arc<Core>,
@@ -33,11 +34,13 @@ pub struct Mounted {
 impl Drop for Mounted {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        self.inner.flush_idle(true);
+        // First, as the system may still send what programs have written.
         if let Err(err) = unmount(&self.mount_point) {
             log::warn!("Cloud Drive unmount: {err}");
         }
         self.inner.mounted.store(false, Ordering::Release);
+        drop(self.inner.deleting.write());
+        self.core.keep_all(self.inner.files.all());
         self.server.abort();
     }
 }
@@ -104,7 +107,7 @@ pub fn mount(core: Arc<Core>, _label: &str, at: Option<&str>) -> Result<Mounted,
     let _ = std::thread::Builder::new().name("cloud-drive-flush".into()).spawn(move || {
         while !flag.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(500));
-            flusher.flush_idle(false);
+            flusher.flush_idle();
         }
     });
     let point_str = point.display().to_string();

@@ -49,10 +49,14 @@ fn host() -> Result<(), String> {
         clean_trash(&client)?;
     }
     let backend = Arc::new(tma_drive::ClientBackend::new(client.clone()));
-    let core = Arc::new(
-        tma_drive::Core::new(backend, std::env::temp_dir().join("tma-drive-test"), cfg!(windows))
-            .map_err(|e| e.to_string())?,
-    );
+    let core = || {
+        tma_drive::Core::new(backend.clone(), std::env::temp_dir().join("tma-drive-test"), cfg!(windows))
+            .map(Arc::new)
+            .map_err(|e| e.to_string())
+    };
+    #[cfg(windows)]
+    delete_folder_while_closed(core()?)?;
+    let core = core()?;
     let mounted = mount(core.clone())?;
     println!("mounted at {}", mounted.mount_point);
     // As in the app: a change made anywhere drops the cached listings.
@@ -242,8 +246,7 @@ fn mount(core: std::sync::Arc<tma_drive::Core>) -> Result<Mounted, String> {
     }
     #[cfg(windows)]
     {
-        let at = std::env::temp_dir().join("TMA Cloud Test");
-        let m = tma_drive::cloud_files::mount(core, "TMA Cloud Test", at.to_str())?;
+        let m = tma_drive::cloud_files::mount(core, "TMA Cloud Test", windows_folder().to_str())?;
         return Ok(Mounted { mount_point: m.mount_point.clone(), _guard: Box::new(Forget(Some(m))) });
     }
     #[cfg_attr(windows, expect(unreachable_code, reason = "Windows mounts with Cloud Files above"))]
@@ -251,6 +254,20 @@ fn mount(core: std::sync::Arc<tma_drive::Core>) -> Result<Mounted, String> {
         let m = tma_drive::mount(core, "TMA Cloud Test", None)?;
         Ok(Mounted { mount_point: m.mount_point.clone(), _guard: Box::new(m) })
     }
+}
+
+#[cfg(windows)]
+fn windows_folder() -> std::path::PathBuf {
+    std::env::temp_dir().join("TMA Cloud Test")
+}
+
+/// Someone deletes the drive folder with the app closed. Windows keeps it registered,
+/// and the next mount has to make it a drive folder again.
+#[cfg(windows)]
+fn delete_folder_while_closed(core: std::sync::Arc<tma_drive::Core>) -> Result<(), String> {
+    let folder = windows_folder();
+    drop(tma_drive::cloud_files::mount(core, "TMA Cloud Test", folder.to_str())?);
+    std::fs::remove_dir_all(&folder).map_err(|e| format!("Cannot delete {}: {e}", folder.display()))
 }
 
 /// The test folder leaves no sync root behind in Explorer.

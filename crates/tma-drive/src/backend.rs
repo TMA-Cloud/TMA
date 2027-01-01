@@ -32,7 +32,7 @@ pub const IN_BROWSER: &str = "you, in the browser";
 /// kept its copy, so the caller keeps the local one as a conflicted copy.
 pub const CONFLICT: &str = "conflict: the file was saved by someone else";
 
-/// The error a replace returns when the file is not on the server any more.
+/// The error when a file is not on the server any more, or not in the trash to restore.
 pub const GONE: &str = "gone: the file is no longer on the server";
 
 /// What asking for a file's edit lock came to.
@@ -54,6 +54,7 @@ pub type BackendResult<T> = Result<T, String>;
 
 pub trait Backend: Send + Sync {
     fn list(&self, parent: Option<&str>) -> BackendResult<Vec<Entry>>;
+    /// `GONE` when the server no longer has it.
     fn download(&self, id: &str, dest: &Path) -> BackendResult<()>;
     /// Hand a file's bytes to `sink` as they arrive (Cloud Files writes them into the placeholder).
     fn download_with(&self, id: &str, sink: &mut (dyn FnMut(&[u8]) -> Result<(), String> + Send)) -> BackendResult<()>;
@@ -70,7 +71,7 @@ pub trait Backend: Send + Sync {
     fn current_version(&self, id: &str) -> BackendResult<Option<i64>>;
     /// Move to the trash, as deleting in the app does.
     fn delete(&self, id: &str) -> BackendResult<()>;
-    /// Take back out of the trash.
+    /// Take back out of the trash, or `GONE` when it is not there.
     fn restore(&self, id: &str) -> BackendResult<()>;
     fn space(&self) -> BackendResult<Space>;
     /// Whether the instance only allows saving into the drive.
@@ -133,6 +134,10 @@ fn editor(lock: &FileLock, me: Option<&str>) -> Option<String> {
     }
 }
 
+fn or_gone(err: tma_client::ApiError) -> String {
+    if err.status == 404 { GONE.to_string() } else { err.message }
+}
+
 fn upload_file(name: &str, src: &Path) -> BackendResult<UploadFile> {
     let meta = std::fs::metadata(src).map_err(|e| e.to_string())?;
     let modified_ms =
@@ -175,7 +180,7 @@ impl Backend for ClientBackend {
     }
 
     fn download(&self, id: &str, dest: &Path) -> BackendResult<()> {
-        tma_client::rt::block_on(self.client.download_to(id, dest, Progress::new(0))).map_err(|e| e.message)
+        tma_client::rt::block_on(self.client.download_to(id, dest, Progress::new(0))).map_err(or_gone)
     }
 
     fn download_with(&self, id: &str, sink: &mut (dyn FnMut(&[u8]) -> Result<(), String> + Send)) -> BackendResult<()> {
@@ -194,11 +199,7 @@ impl Backend for ClientBackend {
         let file = upload_file(name, src)?;
         tma_client::rt::block_on(self.client.replace_from(id, &file, base, Progress::new(file.size)))
             .map(|f| f.content_version)
-            .map_err(|e| match e.status {
-                404 => GONE.to_string(),
-                _ if e.is_conflict() => CONFLICT.to_string(),
-                _ => e.message,
-            })
+            .map_err(|e| if e.is_conflict() { CONFLICT.to_string() } else { or_gone(e) })
     }
 
     fn mkdir(&self, parent: Option<&str>, name: &str) -> BackendResult<String> {
@@ -227,7 +228,7 @@ impl Backend for ClientBackend {
     }
 
     fn restore(&self, id: &str) -> BackendResult<()> {
-        tma_client::rt::block_on(self.client.restore(&[id.to_string()])).map(|_| ()).map_err(|e| e.message)
+        tma_client::rt::block_on(self.client.restore(&[id.to_string()])).map(|_| ()).map_err(or_gone)
     }
 
     fn space(&self) -> BackendResult<Space> {

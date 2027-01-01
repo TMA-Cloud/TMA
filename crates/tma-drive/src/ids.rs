@@ -36,13 +36,30 @@ impl IdTable {
         if id == ROOT_ID { Some(ROOT.to_string()) } else { self.paths.get(&id).cloned() }
     }
 
-    /// Point everything under `from` at `to` after a rename.
+    /// What is at or under `path` is deleted or replaced: its ids stand for nothing any more,
+    /// and what gets the name next has another one.
+    pub fn forget(&mut self, path: &str) {
+        self.by_path.retain(|_, id| self.paths.get(id).is_none_or(|p| !paths::is_at_or_under(p, path)));
+        self.paths.retain(|_, p| !paths::is_at_or_under(p, path));
+    }
+
+    /// Item `id` is at `path` from now on, and what is left under its old path is another one.
+    pub fn set_aside(&mut self, id: u64, path: &str) {
+        self.by_path.retain(|_, of| *of != id);
+        self.by_path.insert(paths::key(path), id);
+        self.paths.insert(id, path.to_string());
+    }
+
+    /// Point everything under `from` at `to` after a rename, which replaced what was there.
     pub fn rename(&mut self, from: &str, to: &str) {
+        if !paths::same_name(from, to) {
+            self.forget(to);
+        }
         let moved: Vec<(u64, String)> = self
             .paths
             .iter()
             .filter(|(_, p)| paths::is_at_or_under(p, from))
-            .map(|(i, p)| (*i, format!("{to}{}", &p[from.len().min(p.len())..])))
+            .map(|(i, p)| (*i, paths::moved(p, from, to)))
             .collect();
         for (id, path) in moved {
             self.by_path.retain(|_, v| *v != id);
@@ -69,5 +86,20 @@ mod tests {
         assert_eq!(t.path(note).as_deref(), Some("\\Papers\\note.txt"));
         assert_eq!(t.id("\\Papers\\note.txt"), note);
         assert_eq!(t.path(999), None);
+    }
+
+    /// A program may still have the old one open.
+    #[test]
+    fn an_id_does_not_pass_to_another_file() {
+        let mut t = IdTable::default();
+        let (old, new, other) = (t.id("\\a.txt"), t.id("\\b.txt"), t.id("\\a.txt.old"));
+        t.rename("\\b.txt", "\\a.txt");
+        assert_eq!((t.path(old), t.id("\\a.txt")), (None, new));
+        t.forget("\\a.txt");
+        assert_ne!(t.id("\\a.txt"), new);
+        assert_eq!(t.path(new), None);
+        assert_eq!(t.id("\\a.txt.old"), other);
+        t.rename("\\a.txt.old", "\\A.txt.old");
+        assert_eq!(t.path(other).as_deref(), Some("\\A.txt.old"));
     }
 }

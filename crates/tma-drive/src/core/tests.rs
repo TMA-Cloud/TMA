@@ -27,14 +27,48 @@ pub(crate) struct Mock {
     /// Refuses whatever changes a file while set, as a server out of reach or out of space does.
     failing: std::sync::atomic::AtomicBool,
     /// Runs once an upload has arrived, before the drive hears of it.
-    uploaded: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub(crate) uploaded: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs before an upload or a replace takes effect.
+    pub(crate) sending: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once a replace has arrived, before the drive hears of it.
+    pub(crate) replaced: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs before a download starts.
+    pub(crate) downloading: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Runs once an item is in the trash, before the drive hears of it.
-    deleted: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub(crate) deleted: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once a listing was made, before the drive hears of it.
+    listed: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once an item is renamed, before the drive hears of it.
+    renamed: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// How long replacing a file takes.
+    pub(crate) replacing: Mutex<std::time::Duration>,
+    /// No listing is answered while set.
+    list_fails: std::sync::atomic::AtomicBool,
+    /// What replacing a file's contents is answered with while set.
+    replace_fails: Mutex<Option<String>>,
+    /// The next upload or replace arrives, but its answer does not.
+    lost: Mutex<bool>,
+    download_fails: std::sync::atomic::AtomicBool,
+    /// The time of the file that was sent last.
+    sent_at: Mutex<Option<Timestamp>>,
 }
 
 impl Mock {
-    fn fail(&self, on: bool) {
+    /// Run a hook, once.
+    fn run(hook: &Mutex<Option<Box<dyn FnOnce() + Send>>>) {
+        let hook = hook.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    pub(crate) fn fail(&self, on: bool) {
         self.failing.store(on, Ordering::Relaxed);
+    }
+
+    /// The answer to what has just arrived.
+    fn answer<T>(&self, answer: T) -> BackendResult<T> {
+        if std::mem::take(&mut *self.lost.lock().unwrap()) { Err("no answer".into()) } else { Ok(answer) }
     }
 
     fn up(&self) -> BackendResult<()> {
@@ -62,8 +96,11 @@ impl Mock {
 
 impl Backend for Mock {
     fn list(&self, parent: Option<&str>) -> BackendResult<Vec<Entry>> {
+        if self.list_fails.load(Ordering::Relaxed) {
+            return Err("no answer".into());
+        }
         let hidden = self.hide_once.lock().unwrap().take();
-        Ok(self
+        let listed = self
             .items
             .lock()
             .unwrap()
@@ -79,28 +116,47 @@ impl Backend for Mock {
                 version: self.version(k),
                 editor: self.locks.lock().unwrap().get(k).filter(|h| *h != "me").cloned(),
             })
-            .collect())
+            .collect();
+        Self::run(&self.listed);
+        Ok(listed)
     }
     fn download(&self, id: &str, dest: &Path) -> BackendResult<()> {
+        Self::run(&self.downloading);
+        if self.download_fails.load(Ordering::Relaxed) {
+            return Err("no answer".into());
+        }
+        if !self.items.lock().unwrap().contains_key(id) {
+            return Err(GONE.into());
+        }
         std::fs::write(dest, self.bytes(id)).map_err(|e| e.to_string())
     }
     fn download_with(&self, id: &str, sink: &mut (dyn FnMut(&[u8]) -> Result<(), String> + Send)) -> BackendResult<()> {
         sink(&self.bytes(id))
     }
     fn upload(&self, parent: Option<&str>, name: &str, src: &Path) -> BackendResult<(String, i64)> {
+        Self::run(&self.sending);
         self.up()?;
         *self.uploads.lock().unwrap() += 1;
         let id = self.id();
         let data = std::fs::read(src).map_err(|e| e.to_string())?;
-        self.items.lock().unwrap().insert(id.clone(), (parent.map(String::from), name.into(), false, data));
-        let meanwhile = self.uploaded.lock().unwrap().take();
-        if let Some(meanwhile) = meanwhile {
-            meanwhile();
-        }
-        Ok((id, 1))
+        *self.sent_at.lock().unwrap() = times::of(&src.metadata().map_err(|e| e.to_string())?);
+        let mut items = self.items.lock().unwrap();
+        // The server gives a name that is taken a number.
+        let there: Vec<_> = items.values().filter(|i| i.0.as_deref() == parent).map(|i| i.1.clone()).collect();
+        let name = tma_core::names::first_free(name, there.iter().map(String::as_str), true);
+        items.insert(id.clone(), (parent.map(String::from), name, false, data));
+        drop(items);
+        Self::run(&self.uploaded);
+        self.answer((id, 1))
     }
     fn replace(&self, id: &str, _name: &str, src: &Path, base: Option<i64>) -> BackendResult<i64> {
+        Self::run(&self.sending);
+        let takes = *self.replacing.lock().unwrap();
+        std::thread::sleep(takes);
         self.up()?;
+        if let Some(err) = self.replace_fails.lock().unwrap().clone() {
+            return Err(err);
+        }
         if base.is_some_and(|b| b != self.version(id)) {
             return Err(CONFLICT.into());
         }
@@ -108,7 +164,8 @@ impl Backend for Mock {
         self.items.lock().unwrap().get_mut(id).ok_or(GONE)?.3 = data;
         let next = self.version(id) + 1;
         self.versions.lock().unwrap().insert(id.to_string(), next);
-        Ok(next)
+        Self::run(&self.replaced);
+        self.answer(next)
     }
     fn mkdir(&self, parent: Option<&str>, name: &str) -> BackendResult<String> {
         // As the server: a live sibling's name, in any case, is refused.
@@ -128,6 +185,7 @@ impl Backend for Mock {
     fn rename(&self, id: &str, name: &str) -> BackendResult<()> {
         self.up()?;
         self.items.lock().unwrap().get_mut(id).ok_or("missing")?.1 = name.into();
+        Self::run(&self.renamed);
         Ok(())
     }
     fn move_to(&self, id: &str, parent: Option<&str>) -> BackendResult<()> {
@@ -143,15 +201,13 @@ impl Backend for Mock {
         if let Some(item) = self.items.lock().unwrap().remove(id) {
             self.trash.lock().unwrap().insert(id.to_string(), item);
         }
-        let meanwhile = self.deleted.lock().unwrap().take();
-        if let Some(meanwhile) = meanwhile {
-            meanwhile();
-        }
+        Self::run(&self.deleted);
         // The answer may still get lost.
         self.up()
     }
     fn restore(&self, id: &str) -> BackendResult<()> {
-        let item = self.trash.lock().unwrap().remove(id).ok_or("missing")?;
+        self.up()?;
+        let item = self.trash.lock().unwrap().remove(id).ok_or(GONE)?;
         self.items.lock().unwrap().insert(id.to_string(), item);
         Ok(())
     }
@@ -203,10 +259,10 @@ pub(crate) mod tempdir {
     }
 }
 
-fn save(core: &Core, path: &str, data: &[u8]) {
+pub(crate) fn save(core: &Core, path: &str, data: &[u8]) {
     let h = core.create(path, false).unwrap();
     core.write(&h, 0, data, false, false).unwrap();
-    core.cleanup(&h, false);
+    core.cleanup(&h);
     core.close(&h);
 }
 
@@ -229,7 +285,7 @@ fn create_write_uploads_once() {
 fn empty_create_stays_local_until_written() {
     let (mock, core, _d) = setup();
     let h = core.create("\\new.docx", false).unwrap();
-    core.cleanup(&h, false);
+    core.cleanup(&h);
     core.close(&h);
     assert!(mock.find(None, "new.docx").is_none());
     // The placeholder is listed, and writing to it uploads it.
@@ -237,7 +293,7 @@ fn empty_create_stays_local_until_written() {
     assert!(node.id.is_none());
     let h = core.open("\\new.docx").unwrap();
     core.write(&h, 0, b"doc", false, false).unwrap();
-    core.cleanup(&h, false);
+    core.cleanup(&h);
     assert_eq!(mock.bytes(&mock.find(None, "new.docx").unwrap()), b"doc");
 }
 
@@ -277,7 +333,7 @@ fn a_save_that_fails_is_reported_and_kept() {
         let h = core.open(path).or_else(|_| core.create(path, false)).unwrap();
         core.write(&h, 0, data, false, false).unwrap();
         assert!(matches!(core.flush(&h), Err(FsError::Io(_))), "{path}: close() must not report success");
-        core.cleanup(&h, false);
+        core.cleanup(&h);
         core.close(&h);
     }
     core.retry_unsaved();
@@ -305,13 +361,25 @@ fn a_kept_save_never_overwrites_a_newer_one() {
     let h = core.open("\\a.txt").unwrap();
     core.write(&h, 0, b"mine!", false, false).unwrap();
     mock.fail(true);
-    core.cleanup(&h, false);
+    core.cleanup(&h);
     core.close(&h);
     mock.fail(false);
     someone_else_saves(&mock, &id, b"theirs");
     core.retry_unsaved();
     assert_eq!(mock.bytes(&id), b"theirs");
     assert_eq!(conflicted_copy(&mock).as_deref(), Some(&b"mine!"[..]));
+}
+
+fn read(core: &Core, path: &str) -> Vec<u8> {
+    let h = core.open(path).unwrap();
+    let mut buf = [0u8; 64];
+    let read = match core.read(&h, 0, &mut buf) {
+        Err(FsError::EndOfFile) => 0,
+        read => read.unwrap(),
+    };
+    core.cleanup(&h);
+    core.close(&h);
+    buf[..read].to_vec()
 }
 
 /// Write to a file, new or there already, as an app that opens it for each save does.
@@ -322,7 +390,7 @@ fn save_again(core: &Core, path: &str, data: &[u8], read: bool) {
     }
     core.overwrite(&h).unwrap();
     core.write(&h, 0, data, false, false).unwrap();
-    core.cleanup(&h, false);
+    core.cleanup(&h);
     core.close(&h);
 }
 
@@ -353,7 +421,7 @@ fn the_newest_kept_save_of_a_file_wins() {
 
 #[test]
 fn saves_kept_in_the_same_millisecond_stay_in_order() {
-    let names: Vec<String> = (0..1000).map(|_| super::unsaved::new_name()).collect();
+    let names: Vec<String> = (0..1000).map(|_| super::notes::new_name()).collect();
     assert!(names.is_sorted());
 }
 
@@ -371,7 +439,7 @@ fn a_kept_save_follows_its_file() {
     }
     mock.fail(false);
     let h = core.open("\\Work\\gone.txt").unwrap();
-    core.cleanup(&h, true);
+    core.delete(&h).unwrap();
     core.close(&h);
     core.rename("\\Work", "\\Job").unwrap();
     // Renamed on the server as well, which the drive has not heard of.
@@ -417,7 +485,7 @@ fn a_kept_save_outlives_a_save_that_does_not_hold_it() {
     mock.fail(true);
     save_again(&core, "\\a.txt", b"mine!", false);
     mock.fail(false);
-    core.cleanup(&other, false);
+    core.cleanup(&other);
     core.close(&other);
     assert_eq!(kept(&dir), 1);
     core.retry_unsaved();
@@ -430,7 +498,7 @@ fn a_kept_save_survives_every_kind_of_rename() {
     save(&core, "\\a.txt", b"v1");
     let id = mock.find(None, "a.txt").unwrap();
     let empty = core.create("\\empty.txt", false).unwrap();
-    core.cleanup(&empty, false);
+    core.cleanup(&empty);
     core.close(&empty);
     core.invalidate_all();
     mock.fail(true);
@@ -454,7 +522,7 @@ fn a_file_deleted_while_it_is_sent_stays_deleted() {
     mock.fail(false);
     let deleting = core.clone();
     *mock.uploaded.lock().unwrap() = Some(Box::new(move || {
-        assert!(deleting.drop_unsaved("\\a.txt"));
+        assert!(deleting.drop_unsaved(&deleting.going("\\a.txt", None)));
     }));
     core.retry_unsaved();
     assert_eq!((names(&mock).len(), kept(&dir)), (0, 0));
@@ -468,7 +536,7 @@ fn a_doubtful_save_does_not_replace_a_kept_one() {
     save_again(&core, "\\a.txt", b"safe", false);
     let h = core.create("\\a.txt", false).unwrap();
     core.write(&h, 0, b"doubtful", false, false).unwrap();
-    core.keep_unsaved(&mut h.state.lock().unwrap(), false);
+    core.keep_unsaved(&mut h.state.lock().unwrap(), 0, None, false);
     assert_eq!(kept(&dir), 2);
 }
 
@@ -499,7 +567,7 @@ fn an_unwanted_upload_is_deleted_in_the_end() {
     mock.fail(false);
     let (deleting, server) = (core.clone(), mock.clone());
     *mock.uploaded.lock().unwrap() = Some(Box::new(move || {
-        assert!(deleting.drop_unsaved("\\a.txt"));
+        assert!(deleting.drop_unsaved(&deleting.going("\\a.txt", None)));
         server.fail(true);
     }));
     core.retry_unsaved();
@@ -520,7 +588,7 @@ fn a_kept_save_renamed_while_it_is_sent_goes_by_its_new_name() {
     core.create("\\Dir", true).unwrap();
     // An app creates it empty and writes it later, so the drive shows it already.
     let empty = core.create("\\a.txt", false).unwrap();
-    core.cleanup(&empty, false);
+    core.cleanup(&empty);
     core.close(&empty);
     mock.fail(true);
     save_again(&core, "\\a.txt", b"first", false);
@@ -546,7 +614,7 @@ fn a_save_over_an_upload_no_longer_wanted_stays() {
         let (mock, core, dir) = setup();
         let core = Arc::new(core);
         let empty = core.create("\\a.txt", false).unwrap();
-        core.cleanup(&empty, false);
+        core.cleanup(&empty);
         core.close(&empty);
         mock.fail(true);
         save_again(&core, "\\a.txt", b"older", false);
@@ -652,7 +720,7 @@ fn an_unwanted_upload_is_noted_before_it_is_deleted() {
     let noted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let seen = noted.clone();
     *mock.uploaded.lock().unwrap() = Some(Box::new(move || {
-        assert!(deleting.drop_unsaved("\\a.txt"));
+        assert!(deleting.drop_unsaved(&deleting.going("\\a.txt", None)));
         *server.deleted.lock().unwrap() = Some(Box::new(move || {
             let mut files = std::fs::read_dir(unsaved).unwrap().flatten();
             seen.store(files.any(|f| f.path().extension().is_some_and(|e| e == "del")), Ordering::Relaxed);
@@ -741,7 +809,7 @@ fn flushing_sends_only_what_changed() {
     let id = mock.find(None, "log.txt").unwrap();
     assert_eq!(mock.version(&id), 1);
     core.write(&h, 3, b" two", false, false).unwrap();
-    core.cleanup(&h, false);
+    core.cleanup(&h);
     core.close(&h);
     assert_eq!(mock.bytes(&id), b"one two");
     assert_eq!(names(&mock), ["log.txt"]);
@@ -753,7 +821,7 @@ fn flushing_sends_only_what_changed() {
     someone_else_saves(&mock, &id, b"theirs");
     core.flush(&h).unwrap();
     core.write(&h, 0, b"1", false, false).unwrap();
-    core.cleanup(&h, false);
+    core.cleanup(&h);
     assert_eq!(mock.bytes(&id), b"theirs");
     assert_eq!(names(&mock).len(), 2);
     assert_eq!(conflicted_copy(&mock).as_deref(), Some(&b"1NE two"[..]));
@@ -771,11 +839,11 @@ fn a_failed_rename_leaves_what_it_would_have_replaced() {
 
 fn delete(core: &Core, path: &str) {
     let h = core.open(path).unwrap();
-    core.cleanup(&h, true);
+    let _ = core.delete(&h);
     core.close(&h);
 }
 
-fn names(mock: &Mock) -> Vec<String> {
+pub(crate) fn names(mock: &Mock) -> Vec<String> {
     let mut names: Vec<String> = mock.list(None).unwrap().into_iter().map(|e| e.name).collect();
     names.sort();
     names
@@ -836,7 +904,7 @@ fn backups_can_be_read_put_back_or_deleted_by_hand() {
     let mut buf = [0u8; 8];
     assert_eq!(core.read(&h, 0, &mut buf), Ok(3));
     assert_eq!(&buf[..3], b"old");
-    core.cleanup(&h, false);
+    core.cleanup(&h);
     core.close(&h);
     core.rename("\\~WRL0001.tmp", "\\a.docx").unwrap();
     assert_eq!(names(&mock), ["a.docx"]);
@@ -857,6 +925,11 @@ fn folders_are_reused_and_moves_work() {
     core.rename("\\x.txt", "\\Docs\\y.txt").unwrap();
     let docs = mock.find(None, "Docs").unwrap();
     assert!(mock.find(Some(&docs), "y.txt").is_some());
+    // Over an empty folder that was looked into just now.
+    core.create("\\Empty", true).unwrap();
+    assert!(core.resolve("\\Empty\\y.txt").unwrap().is_none());
+    core.rename("\\Docs", "\\Empty").unwrap();
+    assert!(core.resolve("\\Empty\\y.txt").unwrap().is_some());
 }
 
 #[test]
@@ -881,7 +954,7 @@ fn delete_and_non_empty_folder() {
     let f = core.open("\\F").unwrap();
     assert_eq!(core.can_delete(&f), Err(FsError::NotEmpty));
     let file = core.open("\\F\\in.txt").unwrap();
-    core.cleanup(&file, true);
+    core.delete(&file).unwrap();
     assert!(mock.find(mock.find(None, "F").as_deref(), "in.txt").is_none());
 }
 
@@ -948,7 +1021,7 @@ fn mkdir_after_a_stale_lookup_uses_the_existing_folder() {
 }
 
 /// Another person's save, straight to the server.
-fn someone_else_saves(mock: &Mock, id: &str, data: &[u8]) {
+pub(crate) fn someone_else_saves(mock: &Mock, id: &str, data: &[u8]) {
     let tmp = std::env::temp_dir().join(format!("tma-other-{}", uuid::Uuid::new_v4().simple()));
     std::fs::write(&tmp, data).unwrap();
     mock.replace(id, "other", &tmp, None).unwrap();
@@ -970,11 +1043,11 @@ fn a_save_from_an_outdated_copy_is_kept_beside_the_newer_one() {
     core.invalidate_all();
     let mine = core.open("\\sheet.xlsx").unwrap();
     core.write(&mine, 0, b"mine 1", false, false).unwrap();
-    core.cleanup(&mine, false);
+    core.cleanup(&mine);
     assert_eq!(mock.bytes(&id), b"mine 1", "a save from the current copy lands");
     someone_else_saves(&mock, &id, b"theirs");
     core.write(&mine, 0, b"mine 2", false, false).unwrap();
-    core.cleanup(&mine, false);
+    core.cleanup(&mine);
     core.close(&mine);
     assert_eq!(mock.bytes(&id), b"theirs", "the newer save is not overwritten");
     assert_eq!(conflicted_copy(&mock).as_deref(), Some(&b"mine 2"[..]));
@@ -989,7 +1062,7 @@ fn saving_again_from_one_open_file_never_conflicts_with_itself() {
     let mine = core.open("\\sheet.xlsx").unwrap();
     for data in [b"save 1", b"save 2", b"save 3"] {
         core.write(&mine, 0, data, false, false).unwrap();
-        core.cleanup(&mine, false);
+        core.cleanup(&mine);
     }
     core.close(&mine);
     assert_eq!(mock.bytes(&id), b"save 3");
@@ -1035,7 +1108,7 @@ fn an_open_office_document_is_locked_until_it_closes() {
     core.close(&owner);
     assert_eq!(mock.locks.lock().unwrap().get(&id).map(String::as_str), Some("me"));
     let owner = core.open("\\~$Budget.xlsx").unwrap();
-    core.cleanup(&owner, true);
+    core.delete(&owner).unwrap();
     core.close(&owner);
     assert!(mock.locks.lock().unwrap().is_empty(), "closing the document frees it");
 }
@@ -1053,7 +1126,7 @@ fn a_file_held_for_a_running_program_stays_locked_until_every_program_exits() {
     // An owner file coming and going in the folder does not end the program's hold.
     core.close(&core.create("\\~$other.docx", false).unwrap());
     let owner = core.open("\\~$other.docx").unwrap();
-    core.cleanup(&owner, true);
+    core.delete(&owner).unwrap();
     core.close(&owner);
     assert_eq!(locked().as_deref(), Some("me"));
     core.leases().let_go(&id);
@@ -1104,3 +1177,14 @@ fn volume_space_comes_from_the_account() {
     // No quota: a large synthetic volume, less what the account already uses.
     assert_eq!(core.space(), (1 << 50, (1 << 50) - 10));
 }
+
+mod arriving;
+mod backups;
+mod dates;
+mod elsewhere;
+mod failing;
+mod interrupted;
+mod named;
+mod new_files;
+mod stay_empty;
+mod unseen;

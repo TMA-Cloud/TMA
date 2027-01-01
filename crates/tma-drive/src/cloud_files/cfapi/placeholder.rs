@@ -5,19 +5,21 @@ use std::path::Path;
 
 use windows::Win32::Foundation::{HANDLE, S_FALSE};
 use windows::Win32::Storage::CloudFilters::{
-    CF_CONVERT_FLAG_MARK_IN_SYNC, CF_CREATE_FLAG_NONE, CF_FS_METADATA, CF_OPEN_FILE_FLAG_EXCLUSIVE,
-    CF_OPEN_FILE_FLAG_NONE, CF_OPEN_FILE_FLAG_WRITE_ACCESS, CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC,
-    CF_PLACEHOLDER_CREATE_INFO, CF_PLACEHOLDER_MAX_FILE_IDENTITY_LENGTH, CF_UPDATE_FLAG_CLEAR_IN_SYNC,
-    CF_UPDATE_FLAG_DEHYDRATE, CF_UPDATE_FLAG_DISABLE_ON_DEMAND_POPULATION, CF_UPDATE_FLAG_MARK_IN_SYNC,
-    CF_UPDATE_FLAG_NONE, CF_UPDATE_FLAG_VERIFY_IN_SYNC, CF_UPDATE_FLAGS, CfCloseHandle, CfConvertToPlaceholder,
-    CfCreatePlaceholders, CfOpenFileWithOplock, CfUpdatePlaceholder,
+    CF_CONVERT_FLAG_MARK_IN_SYNC, CF_CREATE_FLAG_NONE, CF_FS_METADATA, CF_HYDRATE_FLAG_NONE, CF_IN_SYNC_STATE_IN_SYNC,
+    CF_OPEN_FILE_FLAG_EXCLUSIVE, CF_OPEN_FILE_FLAG_NONE, CF_OPEN_FILE_FLAG_WRITE_ACCESS, CF_PIN_STATE_PINNED,
+    CF_PIN_STATE_UNPINNED, CF_PIN_STATE_UNSPECIFIED, CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC,
+    CF_PLACEHOLDER_CREATE_INFO, CF_PLACEHOLDER_MAX_FILE_IDENTITY_LENGTH, CF_SET_IN_SYNC_FLAG_NONE,
+    CF_SET_PIN_FLAG_NONE, CF_UPDATE_FLAG_CLEAR_IN_SYNC, CF_UPDATE_FLAG_DEHYDRATE,
+    CF_UPDATE_FLAG_DISABLE_ON_DEMAND_POPULATION, CF_UPDATE_FLAG_MARK_IN_SYNC, CF_UPDATE_FLAG_NONE,
+    CF_UPDATE_FLAG_VERIFY_IN_SYNC, CF_UPDATE_FLAGS, CfCloseHandle, CfConvertToPlaceholder, CfCreatePlaceholders,
+    CfHydratePlaceholder, CfOpenFileWithOplock, CfSetInSyncState, CfSetPinState, CfUpdatePlaceholder,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_BASIC_INFO,
 };
 use windows::core::{HSTRING, PCWSTR};
 
-use super::FileTime;
+use super::{FileTime, Pin};
 
 /// What a placeholder shows before it is opened.
 #[derive(Debug, Clone, Copy)]
@@ -161,6 +163,30 @@ impl Handle {
             )
         }
         .map_err(std::io::Error::other)
+    }
+
+    /// Mark a placeholder in sync; Windows counts what changes in it from here on.
+    pub fn mark_in_sync(&mut self) -> std::io::Result<()> {
+        // SAFETY: the handle is open while `self` lives, and no USN is passed back.
+        unsafe { CfSetInSyncState(self.0, CF_IN_SYNC_STATE_IN_SYNC, CF_SET_IN_SYNC_FLAG_NONE, None) }
+            .map_err(std::io::Error::other)
+    }
+
+    /// Record what is done with a file's or folder's contents from here on (see `Pin`).
+    pub fn set_pin(&mut self, pin: Pin) -> std::io::Result<()> {
+        let state = match pin {
+            Pin::Unset => CF_PIN_STATE_UNSPECIFIED,
+            Pin::Keep => CF_PIN_STATE_PINNED,
+            Pin::Free => CF_PIN_STATE_UNPINNED,
+        };
+        // SAFETY: the handle is open while `self` lives; no overlapped I/O is passed.
+        unsafe { CfSetPinState(self.0, state, CF_SET_PIN_FLAG_NONE, None) }.map_err(std::io::Error::other)
+    }
+
+    /// Download the whole file. Windows asks the engine for it, also when the engine itself asks.
+    pub fn download(&mut self) -> std::io::Result<()> {
+        // SAFETY: the handle is open while `self` lives; a length of -1 is the whole file.
+        unsafe { CfHydratePlaceholder(self.0, 0, -1, CF_HYDRATE_FLAG_NONE, None) }.map_err(std::io::Error::other)
     }
 
     pub fn update(&mut self, update: &Update<'_>) -> std::io::Result<()> {

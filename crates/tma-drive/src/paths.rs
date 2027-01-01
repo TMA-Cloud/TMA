@@ -1,10 +1,33 @@
 //! Drive paths: backslash-separated from the root ("\\Photos\\a.jpg"), compared
 //! without regard to case like Windows does.
 
+#[cfg(windows)]
+use std::path::{Path, PathBuf};
+
 pub const ROOT: &str = "\\";
 
 pub fn key(path: &str) -> String {
     path.to_lowercase()
+}
+
+/// Whether two names are the same one to the server, which lowercases them in full.
+pub fn same_name(a: &str, b: &str) -> bool {
+    key(a) == key(b)
+}
+
+/// Where `path`, at or under `from`, is once `from` is at `to`. Counted in names: the
+/// same name in another case may have another length.
+pub fn moved(path: &str, from: &str, to: &str) -> String {
+    let names = |path: &str| path.split('\\').filter(|p| !p.is_empty()).count();
+    let below = path.split('\\').filter(|p| !p.is_empty()).skip(names(from));
+    below.fold(to.to_string(), |path, name| join(&path, name))
+}
+
+/// As `moved`, for a path on disk, which stays as it is if it is elsewhere.
+#[cfg(windows)]
+pub fn moved_path(path: &Path, from: &Path, to: &Path) -> PathBuf {
+    let [at, from, to] = [path, from, to].map(Path::to_string_lossy);
+    if is_at_or_under(&at, &from) { moved(&at, &from, &to).into() } else { path.to_path_buf() }
 }
 
 pub fn parent(path: &str) -> Option<String> {
@@ -63,6 +86,10 @@ mod tests {
         assert_eq!(normalize("/a//b/"), "\\a\\b");
         assert!(is_at_or_under("\\A\\b", "\\a"));
         assert!(!is_at_or_under("\\ab", "\\a"));
+        assert!(same_name("Äpfel", "äpfel") && !same_name("Apfel", "Äpfel"));
+        // "ẞ" is longer than "ß".
+        assert_eq!(moved("\\Maß\\b\\c.txt", "\\MAẞ", "\\New"), "\\New\\b\\c.txt");
+        assert_eq!(moved("\\a", "\\A", "\\b"), "\\b");
         assert!(!is_safe_name("a:b") && !is_safe_name("a.") && is_safe_name("report.docx"));
     }
 }

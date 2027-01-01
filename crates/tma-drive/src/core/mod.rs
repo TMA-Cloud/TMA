@@ -3,17 +3,30 @@
 //! files, and the bookkeeping that keeps editors' save patterns working
 //! (create-empty-then-write, write-temp-then-rename).
 
+mod arrived;
+mod closing;
+mod contents;
+mod dropped;
+mod empties;
 mod handle;
 mod leases;
+mod listing;
+mod making;
+mod new_files;
+mod notes;
+mod on_the_way;
+mod put_back;
 mod rename;
 mod save;
 mod scratch;
+mod seen;
+pub(crate) mod times;
 mod unsaved;
 
 pub use handle::Handle;
 pub use leases::Leases;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
@@ -21,12 +34,9 @@ use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
 
-use crate::backend::{Backend, Entry};
+use crate::backend::Backend;
 use crate::paths::{self, ROOT};
 
-/// Listings are reused this long, so a save dialog's burst of lookups costs one request.
-const DIR_TTL: Duration = Duration::from_secs(5);
-const MAX_TRACKED: usize = 4096;
 /// Free space reported when the account has no limit (1 PiB), never below 1 GiB.
 const SYNTHETIC_CAPACITY: u64 = 1 << 50;
 const MIN_FREE: u64 = 1 << 30;
@@ -43,6 +53,12 @@ pub enum FsError {
     AccessDenied,
     #[error("directory not empty")]
     NotEmpty,
+    #[error("already exists")]
+    Exists,
+    #[error("the server takes no such name")]
+    InvalidName,
+    #[error("name too long")]
+    NameTooLong,
     #[error("end of file")]
     EndOfFile,
     #[error("{0}")]
@@ -67,27 +83,6 @@ pub struct Node {
     pub editor: Option<String>,
 }
 
-impl Node {
-    fn root() -> Self {
-        Self {
-            id: None,
-            name: String::new(),
-            is_folder: true,
-            size: 0,
-            modified: Timestamp::now(),
-            accessed: None,
-            path: ROOT.into(),
-            version: 0,
-            editor: None,
-        }
-    }
-}
-
-struct Listing {
-    children: Arc<Vec<Node>>,
-    fetched: Instant,
-}
-
 /// An adapter that puts a folder's items on disk when asked (see `Core::populate`).
 pub trait Populate: Send + Sync {
     /// Make sure the folders down to `dir` (a drive path) hold their items.
@@ -99,17 +94,21 @@ pub struct Core {
     staging: PathBuf,
     /// Map server names to names Windows accepts (reserved characters to private-use ones).
     windows_names: bool,
-    dirs: Mutex<HashMap<String, Listing>>,
-    /// Ids of items this drive created or renamed, by path, until a listing shows them.
-    created: Mutex<HashMap<String, String>>,
-    /// Empty files an app created but never wrote: shown locally, never uploaded.
-    local_empty: Mutex<HashSet<String>>,
+    dirs: Mutex<listing::Listings>,
+    /// Empty files an app created and has not written yet, by path (see `empties.rs`).
+    local_empty: Mutex<HashMap<String, empties::Empty>>,
     /// Scratch files apps keep while saving, by path; never uploaded.
     scratch: Mutex<HashMap<String, scratch::Scratch>>,
-    /// The content version each file was at when an app opened it, by path key.
-    opened: Mutex<HashMap<String, i64>>,
-    /// Server files an app renamed to a backup name, by path: (id, path).
-    hidden: Mutex<HashMap<String, (String, String)>>,
+    /// What each program has seen of each file here, by path key.
+    opened: Mutex<HashMap<String, Vec<seen::Opened>>>,
+    /// Each file renamed here, by id.
+    renamed: Mutex<HashMap<String, rename::Renamed>>,
+    /// The file that was last renamed away from a path here, by id and version.
+    away: Mutex<HashMap<String, (String, i64)>>,
+    /// The time each file saved, renamed or dated here shows, at which version, by id.
+    times: Mutex<HashMap<String, (i64, Timestamp)>>,
+    /// Server files an app renamed to a backup name, by path.
+    hidden: Mutex<HashMap<String, scratch::Hidden>>,
     path_locks: Vec<Mutex<()>>,
     id_locks: Vec<Mutex<()>>,
     leases: Arc<Leases>,
@@ -129,6 +128,7 @@ pub struct Core {
     account: OnceLock<String>,
     run: String,
     unsaved: unsaved::Unsaved,
+    making: Mutex<making::Making>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -151,11 +151,13 @@ impl Core {
             unsaved: unsaved::Unsaved::new(staging.join("unsaved")),
             staging,
             windows_names,
-            dirs: Mutex::new(HashMap::new()),
-            created: Mutex::new(HashMap::new()),
-            local_empty: Mutex::new(HashSet::new()),
+            dirs: Mutex::default(),
+            local_empty: Mutex::new(HashMap::new()),
             scratch: Mutex::new(HashMap::new()),
             opened: Mutex::new(HashMap::new()),
+            renamed: Mutex::new(HashMap::new()),
+            away: Mutex::new(HashMap::new()),
+            times: Mutex::new(HashMap::new()),
             hidden: Mutex::new(HashMap::new()),
             path_locks: (0..64).map(|_| Mutex::new(())).collect(),
             id_locks: (0..64).map(|_| Mutex::new(())).collect(),
@@ -168,6 +170,7 @@ impl Core {
             free: AtomicU64::new(SYNTHETIC_CAPACITY),
             space_checked: Mutex::new(None),
             populate: Mutex::new(None),
+            making: Mutex::default(),
             account: OnceLock::new(),
             run: format!("run {}", uuid::Uuid::new_v4().simple()),
         };
@@ -218,9 +221,20 @@ impl Core {
         let mut path = ROOT.to_string();
         for part in folders.iter().map(String::as_str).chain(std::iter::once(name)) {
             let part = self.to_local_name(part);
-            path = paths::is_safe_name(&part).then(|| paths::join(&path, &part))?;
+            path = self.check_name(&part).is_ok().then(|| paths::join(&path, &part))?;
         }
         Some(path)
+    }
+
+    /// Whether an item here can have this name: anything Windows can hold there, and elsewhere
+    /// anything the server takes.
+    pub fn check_name(&self, name: &str) -> FsResult<()> {
+        if name.encode_utf16().count() > tma_core::names::MAX_ITEM_NAME_LENGTH {
+            return Err(FsError::NameTooLong);
+        }
+        let valid =
+            if self.windows_names { paths::is_safe_name(name) } else { tma_core::names::is_valid_item_name(name) };
+        if valid { Ok(()) } else { Err(FsError::InvalidName) }
     }
 
     fn to_local_name(&self, server: &str) -> String {
@@ -229,115 +243,6 @@ impl Core {
 
     pub(crate) fn to_server_name(&self, local: &str) -> String {
         if self.windows_names { tma_core::names::windows_to_server(local) } else { local.to_string() }
-    }
-
-    fn node_from(&self, entry: Entry, parent: &str) -> Option<Node> {
-        let name = self.to_local_name(&entry.name);
-        paths::is_safe_name(&name).then(|| Node {
-            path: paths::join(parent, &name),
-            id: Some(entry.id),
-            name,
-            is_folder: entry.is_folder,
-            size: entry.size,
-            modified: entry.modified,
-            accessed: entry.accessed,
-            version: entry.version,
-            editor: entry.editor,
-        })
-    }
-
-    fn list_dir(&self, folder: &Node) -> FsResult<Arc<Vec<Node>>> {
-        let key = paths::key(&folder.path);
-        if let Some(listing) = lock(&self.dirs).get(&key).filter(|l| l.fetched.elapsed() < DIR_TTL) {
-            return Ok(listing.children.clone());
-        }
-        let entries = self.backend.list(folder.id.as_deref()).map_err(FsError::Io)?;
-        let children: Arc<Vec<Node>> =
-            Arc::new(entries.into_iter().filter_map(|e| self.node_from(e, &folder.path)).collect());
-        let mut dirs = lock(&self.dirs);
-        if dirs.len() >= 1024 && !dirs.contains_key(&key) {
-            dirs.clear();
-        }
-        dirs.insert(key, Listing { children: children.clone(), fetched: Instant::now() });
-        Ok(children)
-    }
-
-    /// A folder's children, plus empty placeholder and scratch files apps created
-    /// here, less documents an app renamed to a backup name.
-    pub fn children(&self, folder: &Node) -> FsResult<Vec<Node>> {
-        let mut children = (*self.list_dir(folder)?).clone();
-        children.retain(|c| !self.is_hidden(&c.path));
-        for node in self.scratch_nodes(&folder.path) {
-            if !children.iter().any(|c| c.name.eq_ignore_ascii_case(&node.name)) {
-                children.push(node);
-            }
-        }
-        let empties: Vec<String> = lock(&self.local_empty).iter().cloned().collect();
-        for path in empties {
-            if paths::parent(&path).map(|p| paths::key(&p)) != Some(paths::key(&folder.path)) {
-                continue;
-            }
-            let name = paths::leaf(&path).to_string();
-            if children.iter().any(|c| c.name.eq_ignore_ascii_case(&name)) {
-                continue;
-            }
-            children.push(Node {
-                id: None,
-                name,
-                is_folder: false,
-                size: 0,
-                modified: Timestamp::now(),
-                accessed: None,
-                path,
-                version: 0,
-                editor: None,
-            });
-        }
-        Ok(children)
-    }
-
-    pub fn resolve(&self, path: &str) -> FsResult<Option<Node>> {
-        let path = paths::normalize(path);
-        let mut current = Node::root();
-        if path == ROOT {
-            return Ok(Some(current));
-        }
-        for part in path.split('\\').filter(|p| !p.is_empty()) {
-            if !current.is_folder {
-                return Ok(None);
-            }
-            match self.children(&current)?.into_iter().find(|c| c.name.eq_ignore_ascii_case(part)) {
-                Some(next) => current = next,
-                None => return Ok(None),
-            }
-        }
-        Ok(Some(current))
-    }
-
-    fn find_child(&self, parent_id: Option<&str>, name: &str, folder: bool) -> FsResult<Option<Entry>> {
-        let entries = self.backend.list(parent_id).map_err(FsError::Io)?;
-        // Lowercased in full, as the server compares names, not only ASCII letters.
-        let wanted = self.to_server_name(name).to_lowercase();
-        Ok(entries.into_iter().find(|e| e.is_folder == folder && e.name.to_lowercase() == wanted))
-    }
-
-    pub fn invalidate(&self, dir: &str) {
-        lock(&self.dirs).remove(&paths::key(dir));
-    }
-
-    /// Forget every listing (a change was made elsewhere).
-    pub fn invalidate_all(&self) {
-        lock(&self.dirs).clear();
-        self.generation.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Someone changed files elsewhere (a server event).
-    pub fn changed_elsewhere(&self) {
-        if self.follows_changes.load(Ordering::Relaxed) {
-            self.generation.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.invalidate_all();
-        }
     }
 
     /// Cloud Files never asks the drive to list a folder for the drive's own process,
@@ -358,62 +263,32 @@ impl Core {
         self.follows_changes.store(true, Ordering::Relaxed);
     }
 
+    /// Whether this is Cloud Files, which keeps the time and version of each file itself.
+    fn is_synced(&self) -> bool {
+        self.follows_changes.load(Ordering::Relaxed)
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Relaxed)
     }
 
-    fn track_created(&self, path: &str, id: &str) {
-        let mut created = lock(&self.created);
-        if created.len() >= MAX_TRACKED {
-            created.clear();
-        }
-        created.insert(paths::key(path), id.to_string());
-    }
-
-    /// The folder `name` under `parent_id`, reused rather than duplicated: one an app
-    /// just made at `path`, one the server already has, or a new one. The server
-    /// refuses a name taken since the lookup, and the folder found then is the one.
-    fn folder_for(&self, path: &str, parent_id: Option<&str>, name: &str) -> FsResult<String> {
-        if let Some(id) = self.created_id(path) {
-            return Ok(id);
-        }
-        if let Some(found) = self.find_child(parent_id, name, true)? {
-            return Ok(found.id);
-        }
-        match self.backend.mkdir(parent_id, &self.to_server_name(name)) {
-            Ok(id) => Ok(id),
-            Err(e) => self.find_child(parent_id, name, true)?.map(|found| found.id).ok_or_else(|| {
-                log::warn!("mkdir failed: {e}");
-                FsError::AccessDenied
-            }),
-        }
-    }
-
-    fn created_id(&self, path: &str) -> Option<String> {
-        lock(&self.created).get(&paths::key(path)).cloned()
-    }
-
-    fn track_empty(&self, path: &str) {
-        let mut empties = lock(&self.local_empty);
-        if empties.len() >= MAX_TRACKED {
-            empties.clear();
-        }
-        empties.insert(path.to_string());
-    }
-
-    fn untrack_empty(&self, path: &str) {
-        lock(&self.local_empty).retain(|p| paths::key(p) != paths::key(path));
-    }
-
     fn forget_subtree(&self, root: &str) {
-        lock(&self.created).retain(|k, _| !paths::is_at_or_under(k, root));
-        lock(&self.hidden).retain(|k, _| !paths::is_at_or_under(k, root));
+        // What was renamed away from `root` itself has nothing to do with what was there since.
+        let away = lock(&self.hidden).get(&paths::key(root)).map(|hidden| hidden.id.clone());
+        lock(&self.opened).retain(|k, openers| {
+            openers.retain(|o| {
+                !paths::is_at_or_under(k, root) || (paths::same_name(k, root) && Some(&o.id) == away.as_ref())
+            });
+            !openers.is_empty()
+        });
+        lock(&self.hidden).retain(|k, _| paths::same_name(k, root) || !paths::is_at_or_under(k, root));
+        lock(&self.away).retain(|k, _| !paths::is_at_or_under(k, root));
         lock(&self.scratch).retain(|k, _| !paths::is_at_or_under(k, root));
-        lock(&self.local_empty).retain(|k| !paths::is_at_or_under(k, root));
-        lock(&self.dirs).retain(|k, _| !paths::is_at_or_under(k, root));
+        lock(&self.local_empty).retain(|k, _| !paths::is_at_or_under(k, root));
+        lock(&self.dirs).forget(root);
     }
 
-    #[cfg_attr(not(windows), expect(dead_code, reason = "only Cloud Files keeps more there"))]
+    #[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "only Cloud Files keeps more there"))]
     pub(crate) fn staging(&self) -> &std::path::Path {
         &self.staging
     }
@@ -422,13 +297,14 @@ impl Core {
         self.staging.join(format!("{}.tmp", uuid::Uuid::new_v4().simple()))
     }
 
-    /// Remove staging files left by a crash (older than an hour), or all of them.
+    /// Remove staging files left by a crash (older than an hour), or all of them, but not
+    /// those that were being saved.
     pub fn clean_staging(&self, all: bool) {
         let Ok(entries) = std::fs::read_dir(&self.staging) else { return };
         let cutoff = std::time::SystemTime::now() - Duration::from_secs(3600);
         for entry in entries.flatten() {
             let old = entry.metadata().and_then(|m| m.modified()).map(|m| m < cutoff).unwrap_or(true);
-            if all || old {
+            if (all || old) && !on_the_way::is_noted(&entry.path()) {
                 let _ = std::fs::remove_file(entry.path());
             }
         }

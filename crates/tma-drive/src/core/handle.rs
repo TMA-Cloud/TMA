@@ -1,102 +1,379 @@
-//! Open files and folders. File contents live in a local staging file from the
-//! first read or write; a changed file uploads when its last handle cleans up.
+//! Open files and folders: what is known of each, and how it is opened.
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
-use jiff::Timestamp;
-
-use super::{Core, FsError, FsResult, Node, lock, scratch};
+use super::on_the_way::Noted;
+use super::seen::Unseen;
+use super::{Core, FsError, FsResult, Node, lock, scratch, times};
 use crate::paths;
+
+/// How often a file is looked for that is on its way from here to the server.
+pub(super) const LOOKS: usize = 10;
 
 #[derive(Debug)]
 pub struct State {
     pub node: Node,
     pub(super) local: Option<PathBuf>,
-    file: Option<File>,
-    dirty: bool,
+    pub(super) file: Option<File>,
+    pub(super) dirty: bool,
     /// Created here and not yet on the server.
     pub(super) is_new: bool,
+    /// So new that nothing but this open file has it.
+    pub(super) made: bool,
+    /// A program emptied it although it had contents, which the server may have got since.
+    pub(super) emptied: bool,
     /// Received at least one write (a bare create is only a placeholder).
-    written: bool,
-    deleted: bool,
+    pub(super) written: bool,
+    /// Deleted while it was open: what is written to it goes nowhere.
+    pub(super) deleted: bool,
+    /// The drive was closed under it (see `Core::keep`).
+    pub(super) shut: bool,
+    /// Read from the server for a write only: a save-only drive does not hand it out.
+    pub(super) sealed: bool,
     /// Holds all its app has to save: nothing was read from the server for it.
     pub(super) whole: bool,
-    /// Its saves go to a conflicted copy, no longer to the file at its path.
-    pub(super) copied: bool,
+    /// Read from the server while a save of it waited here: that is not in it.
+    pub(super) behind: bool,
+    /// Written without what the server has having been seen: both are to stay.
+    pub(super) unseen: Option<Unseen>,
+    /// The path of the conflicted copy that its save has gone to.
+    pub(super) copy_at: Option<String>,
+    /// It is that copy now (see `Handle::went_aside`).
+    pub(super) aside: bool,
     pub(super) parent: Option<Node>,
     /// A scratch file (see `scratch.rs`): its contents stay here and never upload.
+    pub(super) scratch: bool,
+    /// What was kept of a new file, until its contents are staged.
+    pub(super) kept: Option<File>,
+    /// Says what the staged contents are for, should the app be killed. It goes before they change.
+    pub(super) noted: Option<Noted>,
+}
+
+impl State {
+    /// A bare create: apps create an empty file and then write the real one.
+    pub(super) fn is_placeholder(&self) -> bool {
+        let staged = self.local.as_ref().and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len());
+        self.is_new && !self.written && staged == 0
+    }
+
+    /// Its scratch file got the real name `to` and is that file on the server now: what is
+    /// written to it from then on is saved there. `None` for one that is only here.
+    pub(super) fn leave_scratch(&mut self, to: &str, id: Option<String>, version: i64) {
+        (self.node.path, self.node.name) = (to.to_string(), paths::leaf(to).to_string());
+        (self.scratch, self.dirty, self.is_new, self.made) = (false, false, id.is_none(), false);
+        (self.node.id, self.node.version) = (id, version);
+    }
+
+    /// Whether there is something to save, if only that a program emptied it.
+    pub(super) fn has_changes(&self) -> bool {
+        self.dirty && (self.emptied || !self.is_placeholder())
+    }
+
+    /// It was only here when it was opened, and is file `id` on the server by now. What it holds
+    /// comes from this version of that.
+    pub(super) fn has_arrived(&mut self, id: &str, version: i64) {
+        if self.node.id.is_some() || self.made || self.scratch || self.deleted {
+            return;
+        }
+        (self.dirty, self.is_new) = (self.has_changes(), false);
+        (self.node.id, self.node.version) = (Some(id.to_string()), version);
+        if self.file.is_none() {
+            (self.whole, self.kept) = (false, None);
+        }
+    }
+
+    /// The other way round: it is only here from now on, at `to`. The contents, once staged.
+    pub(super) fn become_scratch(&mut self, to: &str) -> Option<PathBuf> {
+        (self.node.path, self.node.name) = (to.to_string(), paths::leaf(to).to_string());
+        (self.scratch, self.dirty, self.is_new) = (true, false, false);
+        self.local.clone().filter(|_| self.file.is_some())
+    }
+
+    /// The file on the server that this is an open copy of, and nothing else yet.
+    pub(super) fn on_server(&self) -> Option<&str> {
+        self.node.id.as_deref().filter(|_| !(self.is_new || self.scratch || self.deleted || self.unseen.is_some()))
+    }
+
+    /// It was saved: it is the conflicted copy from now on, if it went there.
+    pub(super) fn follow_copy(&mut self) {
+        if let Some(at) = self.copy_at.take() {
+            self.node.name = paths::leaf(&at).to_string();
+            (self.node.path, self.aside) = (at, true);
+        }
+    }
+
+    /// The size of the staged file, or what the listing says.
+    pub(super) fn size(&self) -> u64 {
+        self.file.as_ref().and_then(|f| f.metadata().ok()).map_or(self.node.size, |m| m.len())
+    }
+
+    /// Let go of the staged file. Whoever asks for the size until the file is closed gets this one.
+    pub(super) fn let_go(&mut self) -> Option<File> {
+        self.node.size = self.size();
+        self.file.take()
+    }
+
+    pub(super) fn refuse_if_shut(&self) -> FsResult<()> {
+        if self.shut { Err(FsError::Io("Cloud Drive was closed".into())) } else { Ok(()) }
+    }
+}
+
+/// What others are told of an open file while it waits for the network.
+#[derive(Debug)]
+struct Seen {
+    node: Node,
+    size: u64,
+    unsaved: bool,
     scratch: bool,
+    deleted: bool,
+    /// Its new path, if it was renamed since its state was last looked at.
+    moved: Option<String>,
+    aside: bool,
 }
 
 /// One open file or folder.
 #[derive(Debug)]
 pub struct Handle {
     pub is_dir: bool,
-    pub state: Mutex<State>,
+    /// The program it was opened by, 0 when the system does not say.
+    pub(super) by: u32,
+    pub(super) state: Mutex<State>,
+    seen: Mutex<Seen>,
+}
+
+/// An open file in use. The others see what became of it once this is dropped.
+pub(super) struct Held<'a> {
+    state: MutexGuard<'a, State>,
+    seen: &'a Mutex<Seen>,
+}
+
+impl std::ops::Deref for Held<'_> {
+    type Target = State;
+    fn deref(&self) -> &State {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for Held<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.state
+    }
+}
+
+impl Held<'_> {
+    /// Go by its new path, if it was renamed since its state was last looked at.
+    pub(super) fn follow_rename(&mut self) {
+        if let Some(path) = lock(self.seen).moved.take() {
+            self.state.node.name = paths::leaf(&path).to_string();
+            self.state.node.path = path;
+            // Another folder may have the name of the one it was in by now.
+            self.state.parent = None;
+        }
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        let state = &mut *self.state;
+        let meta = state.file.as_ref().and_then(|f| f.metadata().ok());
+        if let Some(at) = meta.as_ref().and_then(times::of) {
+            state.node.modified = at;
+        }
+        let mut seen = lock(self.seen);
+        if std::mem::take(&mut state.aside) {
+            (seen.aside, seen.moved) = (true, None);
+        }
+        let mut node = state.node.clone();
+        if let Some(path) = &seen.moved {
+            node.name = paths::leaf(path).to_string();
+            node.path.clone_from(path);
+        }
+        seen.size = meta.map_or(node.size, |m| m.len());
+        seen.node = node;
+        seen.unsaved = state.dirty && !state.deleted;
+        (seen.scratch, seen.deleted) = (state.scratch, state.deleted);
+    }
 }
 
 impl Handle {
-    fn new(node: Node, parent: Option<Node>, is_new: bool) -> Self {
+    pub(super) fn new(node: Node, parent: Option<Node>, is_new: bool) -> Self {
         Self {
             is_dir: node.is_folder,
+            by: 0,
+            seen: Mutex::new(Seen {
+                node: node.clone(),
+                size: node.size,
+                unsaved: is_new,
+                scratch: false,
+                deleted: false,
+                moved: None,
+                aside: false,
+            }),
             state: Mutex::new(State {
                 node,
                 local: None,
                 file: None,
                 dirty: is_new,
                 is_new,
+                made: false,
+                emptied: false,
                 written: false,
                 deleted: false,
+                shut: false,
+                sealed: false,
                 whole: is_new,
-                copied: false,
+                behind: false,
+                unseen: None,
+                copy_at: None,
+                aside: false,
                 parent,
                 scratch: false,
+                kept: None,
+                noted: None,
             }),
         }
     }
 
+    /// Note the program that created it.
+    pub fn opened_by(mut self, by: u32) -> Self {
+        self.by = by;
+        self
+    }
+
+    /// Use the file, once whoever is using it has finished, transfers and all.
+    pub(super) fn hold(&self) -> Held<'_> {
+        let mut held = Held { state: lock(&self.state), seen: &self.seen };
+        held.follow_rename();
+        held
+    }
+
+    pub(super) fn is_busy(&self) -> bool {
+        matches!(self.state.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+    }
+
     pub fn node(&self) -> Node {
-        lock(&self.state).node.clone()
+        lock(&self.seen).node.clone()
     }
 
     /// The current size: the staged file's while open, else the listing's.
     pub fn size(&self) -> u64 {
-        let state = lock(&self.state);
-        state.file.as_ref().and_then(|f| f.metadata().ok()).map(|m| m.len()).unwrap_or(state.node.size)
+        lock(&self.seen).size
+    }
+
+    /// Whether it holds something the server does not have, like a file just created.
+    pub fn is_unsaved(&self) -> bool {
+        lock(&self.seen).unsaved
+    }
+
+    /// Whether it is a scratch file, which only exists here.
+    pub fn is_scratch(&self) -> bool {
+        lock(&self.seen).scratch
+    }
+
+    /// Whether its file is gone from the drive while programs still use it.
+    pub fn is_deleted(&self) -> bool {
+        lock(&self.seen).deleted
+    }
+
+    /// The path of the conflicted copy it has become, once after it did: someone else had saved
+    /// the file first, and that is what its old path stands for.
+    pub fn went_aside(&self) -> Option<String> {
+        let mut seen = lock(&self.seen);
+        std::mem::take(&mut seen.aside).then(|| seen.node.path.clone())
+    }
+
+    /// It, or a folder it is in, was renamed. Never waits: a transfer may be under way.
+    pub fn renamed(&self, from: &str, to: &str) {
+        let mut seen = lock(&self.seen);
+        if paths::is_at_or_under(&seen.node.path, from) {
+            let path = paths::moved(&seen.node.path, from, to);
+            seen.node.name = paths::leaf(&path).to_string();
+            seen.node.path.clone_from(&path);
+            seen.moved = Some(path);
+        }
     }
 }
 
-fn io(err: std::io::Error) -> FsError {
+pub(super) fn io(err: std::io::Error) -> FsError {
     FsError::Io(err.to_string())
 }
 
 impl Core {
     pub fn open(&self, path: &str) -> FsResult<Handle> {
+        self.open_by(path, 0)
+    }
+
+    /// Open a file for program `by`.
+    pub fn open_by(&self, path: &str, by: u32) -> FsResult<Handle> {
+        self.open_for(path, Some(by))
+    }
+
+    /// `None` for a file that no program gets to see.
+    pub(super) fn open_for(&self, path: &str, by: Option<u32>) -> FsResult<Handle> {
+        for _ in 0..LOOKS {
+            if let Some(handle) = self.try_open(path, by)? {
+                return Ok(handle);
+            }
+            self.invalidate(&paths::parent(&paths::normalize(path)).unwrap_or_else(|| paths::ROOT.into()));
+        }
+        Err(FsError::Io(format!("{path} could not be found where it was listed")))
+    }
+
+    /// `None` if it was listed as a file that is only here and has got to the server since.
+    fn try_open(&self, path: &str, program: Option<u32>) -> FsResult<Option<Handle>> {
+        let by = program.unwrap_or(0);
         if let Some(s) = self.scratch(&paths::normalize(path)) {
             let mut node = self.resolve(path)?.ok_or(FsError::NotFound)?;
             node.id = s.backup_of.clone();
-            let handle = Handle::new(node, None, s.backup_of.is_none());
+            let handle = Handle::new(node, None, s.backup_of.is_none()).opened_by(by);
             {
-                let mut state = lock(&handle.state);
+                let mut state = handle.hold();
                 state.local = s.staging;
                 state.scratch = true;
                 state.dirty = false;
             }
-            return Ok(handle);
+            return Ok(Some(handle));
         }
         let node = self.resolve(path)?.ok_or(FsError::NotFound)?;
-        // A local empty placeholder opens as a new file: writing to it uploads it.
         if !node.is_folder && node.id.is_none() {
-            let parent = paths::parent(&node.path).and_then(|p| self.resolve(&p).ok().flatten());
-            return Ok(Handle::new(node, parent, true));
+            return self.open_here(node, program);
         }
-        if !node.is_folder {
-            self.remember_opened(&node.path, node.version);
+        if let (false, Some(id), Some(by)) = (node.is_folder, &node.id, program) {
+            // Nobody has to read an empty file to know it.
+            let note = if node.size == 0 { Self::note_seen } else { Self::note_opened };
+            note(self, &node.path, by, id, node.version);
         }
-        Ok(Handle::new(node, None, false))
+        Ok(Some(Handle::new(node, None, false).opened_by(by)))
+    }
+
+    /// A file that is only here opens as a new one: writing to it uploads it.
+    fn open_here(&self, node: Node, program: Option<u32>) -> FsResult<Option<Handle>> {
+        let parent = paths::parent(&node.path).and_then(|p| self.resolve(&p).ok().flatten());
+        let kept = self.new_file_at(&node.path);
+        if kept.is_none() && !self.open_empty(&node.path) {
+            return Ok(None);
+        }
+        if let Some(by) = program {
+            // Once it is sent, what someone else saves over it is news to this program.
+            self.note_made(&node.path, by);
+        }
+        let handle = Handle::new(node, parent, true).opened_by(program.unwrap_or(0));
+        if let Some(kept) = kept {
+            let contents = match File::open(kept.with_extension("data")) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    self.kept_changed();
+                    return Ok(None);
+                }
+                contents => contents.map_err(io)?,
+            };
+            let mut state = handle.hold();
+            state.kept = Some(contents);
+            state.dirty = false;
+            self.opened_kept(&state.node.path, kept);
+        }
+        Ok(Some(handle))
     }
 
     pub fn create(&self, path: &str, is_dir: bool) -> FsResult<Handle> {
@@ -104,264 +381,28 @@ impl Core {
         let parent_path = paths::parent(&path).ok_or(FsError::AccessDenied)?;
         let name = paths::leaf(&path).to_string();
         let parent = self.resolve(&parent_path)?.filter(|p| p.is_folder).ok_or(FsError::PathNotFound)?;
-        if !paths::is_safe_name(&name) {
-            return Err(FsError::AccessDenied);
-        }
+        self.check_name(&name)?;
         if is_dir {
             let _guard = self.path_lock(&path);
-            let id = self.folder_for(&path, parent.id.as_deref(), &name)?;
-            self.track_created(&path, &id);
+            let id = self.folder_for(parent.id.as_deref(), &name)?;
             self.invalidate(&parent_path);
-            let node = Node {
-                id: Some(id),
-                name,
-                is_folder: true,
-                size: 0,
-                modified: Timestamp::now(),
-                accessed: None,
-                path,
-                version: 0,
-                editor: None,
-            };
+            let node = Node::new(path, Some(id), true);
             return Ok(Handle::new(node, None, false));
         }
         let local = self.new_staging_file();
         let file = OpenOptions::new().read(true).write(true).create_new(true).open(&local).map_err(io)?;
-        let node = Node {
-            id: None,
-            name,
-            is_folder: false,
-            size: 0,
-            modified: Timestamp::now(),
-            accessed: None,
-            path,
-            version: 0,
-            editor: None,
-        };
+        let node = Node::new(path, None, false);
         let scratch = scratch::is_scratch_name(&node.path);
         if scratch {
             self.add_scratch(&node.path, local.clone());
         }
         let handle = Handle::new(node, Some(parent), true);
         {
-            let mut state = lock(&handle.state);
+            let mut state = handle.hold();
             state.local = Some(local);
             state.file = Some(file);
-            state.scratch = scratch;
+            (state.scratch, state.made) = (scratch, true);
         }
         Ok(handle)
-    }
-
-    /// Download (or create) the staging file on first use.
-    fn ensure_file(&self, state: &mut State) -> FsResult<()> {
-        if state.file.is_some() {
-            return Ok(());
-        }
-        if state.scratch {
-            // Shared by every handle on the scratch file, and kept after they close.
-            let local = match state.local.clone() {
-                Some(local) => local,
-                None => {
-                    let local = self.new_staging_file();
-                    match &state.node.id {
-                        Some(id) => self.backend.download(id, &local).map_err(FsError::Io)?,
-                        None => drop(File::create(&local).map_err(io)?),
-                    }
-                    self.keep_scratch(&state.node.path, local.clone());
-                    local
-                }
-            };
-            let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&local);
-            state.file = Some(file.map_err(io)?);
-            state.local = Some(local);
-            return Ok(());
-        }
-        let local = state.local.clone().unwrap_or_else(|| self.new_staging_file());
-        match &state.node.id {
-            Some(id) => {
-                self.backend.download(id, &local).map_err(|e| {
-                    log::warn!("download failed: {e}");
-                    FsError::NotFound
-                })?;
-                self.read_again(&state.node.path);
-            }
-            None => {
-                File::create(&local).map_err(io)?;
-            }
-        }
-        let file = OpenOptions::new().read(true).write(true).open(&local).map_err(io)?;
-        state.local = Some(local);
-        state.file = Some(file);
-        Ok(())
-    }
-
-    /// Truncate for an app that replaces a file's contents.
-    pub fn overwrite(&self, handle: &Handle) -> FsResult<()> {
-        let mut state = lock(&handle.state);
-        match &state.file {
-            Some(file) => file.set_len(0).map_err(io)?,
-            None => {
-                let local = state.local.clone().unwrap_or_else(|| self.new_staging_file());
-                let file =
-                    OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&local).map_err(io)?;
-                if state.scratch {
-                    self.keep_scratch(&state.node.path, local.clone());
-                }
-                state.local = Some(local);
-                state.file = Some(file);
-                state.whole = true;
-            }
-        }
-        state.dirty = true;
-        state.node.modified = Timestamp::now();
-        state.node.accessed = None;
-        Ok(())
-    }
-
-    pub fn read(&self, handle: &Handle, offset: u64, buf: &mut [u8]) -> FsResult<usize> {
-        let mut state = lock(&handle.state);
-        // Save-only drives refuse to open what is already in the cloud, except what TMA Cloud
-        // opened or copied; new files stay readable.
-        if !state.is_new && state.file.is_none() && !self.may_read(&state.node.path) {
-            return Err(FsError::AccessDenied);
-        }
-        self.ensure_file(&mut state)?;
-        let Some(file) = state.file.as_mut() else { return Err(FsError::Io("no staging file".into())) };
-        let size = file.metadata().map_err(io)?.len();
-        if offset >= size {
-            return Err(FsError::EndOfFile);
-        }
-        file.seek(SeekFrom::Start(offset)).map_err(io)?;
-        let want = buf.len().min((size - offset) as usize);
-        let mut read = 0;
-        while read < want {
-            match file.read(&mut buf[read..want]).map_err(io)? {
-                0 => break,
-                n => read += n,
-            }
-        }
-        Ok(read)
-    }
-
-    /// Write at `offset` (or the end); `constrained` writes never grow the file.
-    pub fn write(&self, handle: &Handle, offset: u64, data: &[u8], to_end: bool, constrained: bool) -> FsResult<usize> {
-        let mut state = lock(&handle.state);
-        // Someone else is editing it: read-only here until they close it.
-        if state.node.editor.is_some() && !state.is_new {
-            return Err(FsError::AccessDenied);
-        }
-        self.ensure_file(&mut state).map_err(|_| FsError::AccessDenied)?;
-        let Some(file) = state.file.as_mut() else { return Err(FsError::Io("no staging file".into())) };
-        let size = file.metadata().map_err(io)?.len();
-        let offset = if to_end { size } else { offset };
-        let mut len = data.len();
-        if constrained {
-            if offset >= size {
-                return Ok(0);
-            }
-            len = len.min((size - offset) as usize);
-        }
-        file.seek(SeekFrom::Start(offset)).map_err(io)?;
-        file.write_all(&data[..len]).map_err(io)?;
-        state.dirty = true;
-        state.written = true;
-        Ok(len)
-    }
-
-    pub fn set_size(&self, handle: &Handle, size: u64) -> FsResult<()> {
-        let mut state = lock(&handle.state);
-        self.ensure_file(&mut state)?;
-        if let Some(file) = &state.file {
-            file.set_len(size).map_err(io)?;
-        }
-        state.dirty = true;
-        Ok(())
-    }
-
-    pub fn can_delete(&self, handle: &Handle) -> FsResult<()> {
-        let node = handle.node();
-        if handle.is_dir && node.id.is_none() {
-            return Err(FsError::AccessDenied);
-        }
-        if handle.is_dir && self.children(&node).map(|c| !c.is_empty()).unwrap_or(false) {
-            return Err(FsError::NotEmpty);
-        }
-        Ok(())
-    }
-
-    /// An app closed the file: upload what it wrote, so it hears if that fails. Other
-    /// descriptors may still have it open; a file not written yet waits for `cleanup`.
-    pub fn flush(&self, handle: &Handle) -> FsResult<()> {
-        let mut state = lock(&handle.state);
-        if handle.is_dir || state.scratch || state.deleted || !state.dirty || !state.written {
-            return Ok(());
-        }
-        if let Some(file) = &state.file {
-            file.sync_all().map_err(io)?;
-        }
-        self.upload_back(&mut state).map_err(FsError::Io)?;
-        state.dirty = false;
-        self.saved(&mut state);
-        Ok(())
-    }
-
-    /// The last handle closed: delete if asked, else upload changes.
-    pub fn cleanup(&self, handle: &Handle, delete: bool) {
-        let mut state = lock(&handle.state);
-        if state.scratch {
-            if delete {
-                state.deleted = true;
-                self.delete_scratch(&state.node.path);
-            } else if let (Some(file), Some(local)) = (&state.file, &state.local) {
-                let _ = file.sync_all();
-                self.keep_scratch(&state.node.path, local.clone());
-            }
-            state.dirty = false;
-            return;
-        }
-        if delete {
-            let path = state.node.path.clone();
-            // First, or one sent just after the file is gone would make it again.
-            let kept = self.set_aside(&path);
-            let deleted = state.node.id.as_ref().map_or(Ok(()), |id| self.backend.delete(id));
-            if let Err(err) = &deleted {
-                log::warn!("delete failed: {err}");
-            }
-            self.settle(kept, deleted.is_ok());
-            state.deleted = true;
-            self.forget_subtree(&path);
-            self.invalidate(&paths::parent(&path).unwrap_or_else(|| paths::ROOT.into()));
-            return;
-        }
-        if !state.dirty || state.deleted {
-            return;
-        }
-        let synced = state.file.take().is_none_or(|file| file.sync_all().is_ok());
-        let staged = state.local.as_ref().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0);
-        let path = state.node.path.clone();
-        if state.is_new && !state.written && staged == 0 {
-            // Apps create an empty file and then write the real one; never upload the empty one.
-            self.track_empty(&path);
-        } else {
-            match self.upload_back(&mut state) {
-                Ok(()) => self.saved(&mut state),
-                Err(err) => {
-                    log::warn!("upload failed for {path}: {err}");
-                    self.keep_unsaved(&mut state, synced);
-                }
-            }
-        }
-        state.dirty = false;
-    }
-
-    pub fn close(&self, handle: &Handle) {
-        let mut state = lock(&handle.state);
-        state.file = None;
-        if state.scratch {
-            return;
-        }
-        if let Some(local) = state.local.take() {
-            let _ = std::fs::remove_file(local);
-        }
     }
 }

@@ -3,13 +3,24 @@
 //! of placeholders that download when opened and upload when changed.
 
 mod cfapi;
+mod deletes;
 mod editing;
 mod feed;
 mod filter;
+mod follow;
 mod local;
+mod pins;
+mod refusals;
+mod renames;
 mod saves;
+mod seen;
+mod turns;
 mod uploads;
+mod watching;
 mod worker;
+
+#[cfg(test)]
+mod tests;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -46,11 +57,12 @@ pub struct Mounted {
 
 impl Drop for Mounted {
     fn drop(&mut self) {
-        self.watcher.take();
         self.shared.stop();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+        // Only now: it still reports the last saves.
+        self.watcher.take();
         self.connection.take();
     }
 }
@@ -99,6 +111,10 @@ fn same_path(a: &Path, b: &Path) -> bool {
 
 /// Remove a folder's synced copies, keeping anything made or changed locally.
 fn clear(folder: &Path) -> Result<(), String> {
+    // Deleted with the app closed and made again: nothing in it was ever synced.
+    if !cfapi::is_root(folder) {
+        return Ok(());
+    }
     // A running app would take these deletes as the user's and trash the files on the server.
     let idle = cfapi::connect(folder, Arc::new(filter::Idle))
         .map_err(|e| format!("Close TMA Cloud before removing its folder ({e})"))?;
@@ -151,7 +167,7 @@ fn release_folder(folder: &Path, keep: &str) -> Result<(), String> {
 
 fn register(id: &str, folder: &Path, label: &str) -> Result<(), String> {
     match cfapi::registered_path(id) {
-        Ok(Some(path)) if same_path(&path, folder) => return Ok(()),
+        Ok(Some(path)) if same_path(&path, folder) && cfapi::is_root(folder) => return Ok(()),
         Ok(Some(_)) => cfapi::unregister(id)?,
         _ => {}
     }
@@ -179,25 +195,16 @@ pub fn mount(core: Arc<Core>, label: &str, at: Option<&str>) -> Result<Mounted, 
     register(&id, &folder, label)?;
 
     core.follow_changes();
+    // What a failed rename left in the trash is put back.
+    core.keep_retrying();
     let shared = Arc::new(Shared::new(core.clone(), folder.clone()));
     shared.load_synced();
     let weak = Arc::downgrade(&shared);
     core.set_populate(weak);
-    let connection = cfapi::connect(&folder, Arc::new(Filter { shared: shared.clone() }))
+    let connection = cfapi::connect(&folder, Arc::new(Filter::new(shared.clone())))
         .map_err(|e| format!("Cannot connect the drive folder: {e}"))?;
     let events = shared.clone();
-    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-        let Ok(event) = event else { return };
-        for path in event.paths {
-            if path.is_dir() {
-                events.changed(path.clone());
-            }
-            if let Some(parent) = path.parent() {
-                events.changed(parent.to_path_buf());
-            }
-        }
-    })
-    .map_err(|e| e.to_string())?;
+    let mut watcher = notify::recommended_watcher(move |event| events.watched(event)).map_err(|e| e.to_string())?;
     watcher.watch(&folder, notify::RecursiveMode::Recursive).map_err(|e| e.to_string())?;
     // Windows never asks for the sync root's own contents, so list it before showing it.
     shared.resync_folder(&folder);
@@ -208,6 +215,12 @@ pub fn mount(core: Arc<Core>, label: &str, at: Option<&str>) -> Result<Mounted, 
     let worker = std::thread::Builder::new()
         .name("cloud-drive-sync".into())
         .spawn(move || runner.run())
+        .map_err(|e| e.to_string())?;
+    let keeper = shared.clone();
+    // Not waited for as the drive stops: the server may leave a download hanging.
+    std::thread::Builder::new()
+        .name("cloud-drive-keep".into())
+        .spawn(move || keeper.serve_pins())
         .map_err(|e| e.to_string())?;
     Ok(Mounted {
         mount_point: folder.display().to_string(),
