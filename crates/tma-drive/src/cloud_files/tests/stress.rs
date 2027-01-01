@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::real::{Drive, nap};
 use crate::backend::Backend;
@@ -40,7 +40,8 @@ struct Run {
     /// The server went away before it was told of a delete or move, or that Windows refused one:
     /// what it has then comes back here. Nothing is lost by it, but names differ.
     loose: bool,
-    refused: Option<Instant>,
+    /// Folder renames that failed here, as (from, to).
+    refused: Vec<(String, String)>,
     open: Option<String>,
     made: usize,
     told: Vec<String>,
@@ -163,8 +164,9 @@ impl Run {
         }
         let done = self.drive.move_to(&from, &to);
         self.say(format!("move folder {from} -> {to}: {}", brief(&done)));
-        self.refused = done.is_err().then(Instant::now).or(self.refused);
-        if done.is_ok() {
+        if done.is_err() {
+            self.refused.push((from, to));
+        } else {
             self.folders.retain(|f| *f != from);
             self.folders.push(to.clone());
             let inside = format!("{from}\\");
@@ -199,7 +201,7 @@ impl Run {
 
     fn outage(&mut self) {
         let down = !self.drive.cloud.down.fetch_xor(true, Ordering::Relaxed);
-        self.loose |= down && self.refused.is_some_and(|at| at.elapsed() < Duration::from_secs(2));
+        self.loose |= down && self.refused.iter().any(|(from, to)| untold(&self.drive, from, to));
         self.say(format!("server {}", if down { "down" } else { "up" }));
     }
 
@@ -328,6 +330,11 @@ impl Run {
     }
 }
 
+/// Whether the server followed the rename of a folder that Windows refused, and was not told yet.
+fn untold(drive: &Drive, from: &str, to: &str) -> bool {
+    drive.stamp(from).is_some_and(|id| drive.cloud.id(to) == Some(id))
+}
+
 fn brief(done: &Result<String, String>) -> &str {
     done.as_ref().map_or_else(String::as_str, |_| "ok")
 }
@@ -359,7 +366,7 @@ fn run(seed: u64) -> Option<Result<(), String>> {
         needed,
         colleague,
         loose: false,
-        refused: None,
+        refused: Vec::new(),
         open: None,
         made: 0,
         told: Vec::new(),
