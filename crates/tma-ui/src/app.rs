@@ -58,7 +58,8 @@ pub enum Section {
 pub struct Instance {
     pub hide_extensions: bool,
     pub is_first_user: bool,
-    pub storage_configured: bool,
+    /// Whether a bucket is connected, once the server has said so.
+    pub storage_configured: Option<bool>,
     pub max_upload: i64,
     pub usage: Option<StorageUsage>,
 }
@@ -444,7 +445,7 @@ pub fn load_instance(tasks: &Tasks, client: &Client, generation: u64) {
                 main.instance.is_first_user = s.can_toggle;
             }
             if let Ok(s) = storage {
-                main.instance.storage_configured = s.configured;
+                main.instance.storage_configured = Some(s.configured);
                 main.instance.is_first_user |= s.can_configure;
             }
             main.instance.max_upload = max;

@@ -138,6 +138,20 @@ fn storage_opened_before_the_first_user_is_known_still_loads() {
     window.click("Storage");
     window.see("of 1 GB used");
     assert!(!window.shows("Storage bucket"), "only the first user sets it up");
+    assert!(!window.shows("set up yet") && !window.shows("Your admin"), "nothing is known about either yet");
     server.state().held.clear();
     window.see("a-long-account-name");
+}
+
+#[test]
+fn a_member_is_told_when_storage_is_not_set_up() {
+    for storage in [false, true] {
+        let server = Server::start();
+        (server.state().storage, server.state().first_user) = (storage, false);
+        let mut window = Window::signed_in(HostKind::Web, &server);
+        window.click("Settings");
+        window.click("Storage");
+        window.see("Your admin manages storage limits");
+        assert_eq!(window.shows("Storage isn't set up yet"), !storage);
+    }
 }
