@@ -899,7 +899,8 @@ SHIPPED
       }' "$shipped" "${staging}/.env.example" .env >"$out" || return 0
     cmp -s "$out" .env && return 0
     # The same lines for every setting, in the same order where one is set twice.
-    settings_of() { LC_ALL=C grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$1" | LC_ALL=C sort -s -t= -k1,1; }
+    # The = is an argument of its own: the sort of Ubuntu 25.10 and 26.04 takes -t= for none.
+    settings_of() { LC_ALL=C grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$1" | LC_ALL=C sort -s -t '=' -k1,1; }
     if [[ "$(settings_of .env)" != "$(settings_of "$out")" ]]; then
       warn "The comments in .env were left as they are; .env.example has the current ones"
       return 0
