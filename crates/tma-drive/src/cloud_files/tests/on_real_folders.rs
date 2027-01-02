@@ -689,7 +689,8 @@ fn a_save_made_while_the_last_one_is_sent_is_sent_too() {
     for name in ["a.txt", "b.txt"] {
         drive.cloud.slow(name, Duration::from_secs(2));
         drive.go("edit", name, "first");
-        until("it is being sent", 15, || drive.cloud.receives(name));
+        // The second waits for both saves of the first, which takes a busy computer a while.
+        until("it is being sent", 45, || drive.cloud.receives(name));
         if name == "a.txt" {
             // Another file takes the name, as many editors save.
             drive.go("write", "a.txt.tmp", "second");

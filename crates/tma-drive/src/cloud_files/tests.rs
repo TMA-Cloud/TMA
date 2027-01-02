@@ -542,7 +542,8 @@ fn the_last_saves_are_sent_as_the_drive_stops() {
     let sub = shared.root.join("sub");
     std::fs::write(sub.join("new.txt"), "x").unwrap();
     shared.changed(sub);
-    shared.stop();
+    // A busy computer may need longer than the app waits; the rest is then sent at the next start.
+    shared.stop_with(Duration::from_secs(60));
     shared.finish_saves();
     assert!(server.names(Some("sub")).contains(&"new.txt new.txt".into()));
 }

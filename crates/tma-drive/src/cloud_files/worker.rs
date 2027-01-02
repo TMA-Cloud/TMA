@@ -36,6 +36,7 @@ const RETRY_MAX: Duration = Duration::from_secs(30);
 /// The last saves are sent until this long after the drive was told to stop, then the last
 /// deletes (see `LAST_DELETES`); the app waits 15 seconds for all of it.
 const LAST_SAVES: Duration = Duration::from_secs(9);
+const _: () = assert!(LAST_SAVES.as_millis() > QUIET.as_millis(), "a folder is sent once it is quiet");
 /// What the watcher still has to say about the last save comes within this.
 const LAST_EVENTS: Duration = Duration::from_millis(300);
 
@@ -192,6 +193,12 @@ impl Shared {
 
     pub(super) fn is_dirty(&self, dir: &Path) -> bool {
         lock(&self.dirty).contains_key(dir)
+    }
+
+    /// Stop, with this much added to `LAST_SAVES`.
+    #[cfg(test)]
+    pub(super) fn stop_with(&self, more: Duration) {
+        let _ = self.stop.set(Instant::now() + more);
     }
 
     #[cfg(test)]
